@@ -8,6 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
+- Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
 
 The script is dry-run by default. Real filesystem changes require `--apply`.
@@ -62,6 +63,11 @@ memories adopt              DEPRECATED: copy local .codex/memories into .codex-s
 memories link               DEPRECATED: connect local .codex/memories to an existing .codex-shared/memories without copying local reader memories over shared memories.
 memories publish            Copy local .codex/memories into .codex-shared/memories-published/current and keep a snapshot.
 memories consume            Replace local .codex/memories with a validated copy of .codex-shared/memories-published/current.
+memories notes add FILE --project PROJECT --id RECORD
+                            Register an explicit prepared note; updates create revisions.
+memories notes publish      Publish registered local-origin notes only.
+memories notes consume      Deliver notes into initialized local memory, without triggering consolidation.
+memories status             Inspect note delivery and native job state; incorporation is not verified.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
 version                     Print the tool version.
 self-test                   Run the script's temporary-directory test suite.
@@ -212,6 +218,79 @@ codex-shared skills publish decision-brainstorming --apply
 The command argument is the skill slug. It must match both the local directory name and the `name` field in `SKILL.md`; skills do not have a separate UUID. The command copies the skill into `.codex-shared/skills-user`, backs up the original local directory under `.codex/skills-backups`, and replaces it with a link to the shared copy.
 
 Publishing refuses an existing shared skill by default. Use `--force` only when you intend to replace it; the previous shared version is preserved under `.codex-shared/skills-backups`.
+
+## Prepared Source Notes
+
+This opt-in flow is separate from whole-directory snapshot `memories publish/consume`.
+Each machine keeps its own generated memory. Syncthing transports only published
+source records under `.codex-shared/memory-notes/`. The existing one-writer rule
+still applies to snapshot publication, not to independent local note aggregation.
+
+Register a prepared UTF-8 Markdown file outside `.codex` and `.codex-shared`:
+
+```bash
+codex-shared memories notes add ./refund-policy.md --project cedar --id refund-policy
+codex-shared memories notes add ./refund-policy.md --project cedar --id refund-policy --apply
+codex-shared memories notes publish --apply
+```
+
+After Syncthing finishes, run on the receiving machine (and on the origin to
+deliver its own registered notes):
+
+```bash
+codex-shared memories notes consume
+codex-shared memories notes consume --apply
+codex-shared memories status
+```
+
+Project and record IDs are stable lowercase slugs, up to 64 characters. To correct
+a note, edit the original external file and repeat `add` with the same IDs, then
+publish and consume. Unchanged content is a no-op. Different records may contain
+complementary facts for one project. Explain supersession and scope in the body;
+the tool cannot identify contradictions between differently named records.
+
+Requirements and safety:
+
+- Consume requires already generated `MEMORY.md` and `memory_summary.md`, a real
+  local memory Git repository, and a recognized native `memories_1.sqlite` jobs
+  schema (validated against Codex 0.154.0). The tool does not initialize native
+  memory or change its Git history. Legacy live links are refused.
+- Status/dry-run do not modify either configured root. Native database inspection
+  uses a private temporary copy of the database and WAL, removed after inspection,
+  to avoid SQLite creating sidecars in the original profile. Files above 128 MiB
+  or changing during repeated reads block inspection/delivery.
+  The system temporary directory must be outside both configured roots;
+  unsafe `TMPDIR`/`TEMP` settings block inspection before any database copy.
+- Deliver while Codex sessions are idle. An observed running consolidation blocks
+  delivery; the check cannot prevent another Codex process from starting later.
+- Commands never enable generation, change roles, write native databases, or
+  bypass cooldown. A later eligible Codex turn consolidates delivered notes only
+  if local configuration, quota, and cooldown permit it. `delivered` and a native
+  job's last success do not prove that an individual fact has been incorporated.
+- Local tool state lives in `.codex/shared-memory-notes/`; do not sync or clone it.
+  A persisted random origin ID owns its registered records. Only those records
+  are published, not imported notes or generated summaries.
+- Revisions are immutable, chained JSON envelopes with SHA-256 checks. Partial
+  chains, corrupt files, conflicting origins, links, and local edits block delivery
+  before target changes. Do not hand-edit managed `shared-*.md` extension notes.
+- Publication requires a filesystem supporting atomic hard links (for example
+  ext4 or NTFS). Unsupported filesystems fail closed instead of overwriting files.
+- A pending delivery journal blocks further mutation. An applied consume first
+  restores its before-images, then asks you to rerun for new delivery. Recovery
+  refuses files changed outside that transaction. This handles process interruption;
+  it is not a distributed transaction or a guarantee against storage/power failure.
+- If Codex prunes a delivered note, status reports it missing. Re-delivery of the
+  same revision will not resurrect it. A genuinely newer revision can be delivered.
+- The shared folder is a trust boundary: hashes are not signatures. Only exchange
+  reviewed content with trusted devices. No automatic extraction, semantic merge,
+  origin takeover, or deletion propagation is implemented.
+
+Bodies are limited to 256 KiB; a delivery transaction is limited to 8 MiB including
+its recovery data. Receipts retain metadata and hashes, not accumulated source
+bodies. Consume validates the full queue, then delivers one bounded atomic batch
+per invocation. When `remaining` is nonzero, repeat `memories notes consume --apply`.
+`doctor` includes the same read-only note-status summary. The
+installed shared policy skill is not automatically updated by this feature.
 
 ## First Machine / Writer
 
