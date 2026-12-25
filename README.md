@@ -77,7 +77,7 @@ memories extract            Propose facts from completed turns.
 memories review             Inspect, approve or discard proposals.
 memories sync               Publish approved facts and refresh the index.
 memories consolidate        Group published sources in the local index.
-memories daemon             Repeat extraction, exchange and consolidation in the foreground.
+memories daemon             Repeat extraction, exchange and grouping. --native can also start a Codex turn.
 memories search             Search one project or the private migration archive.
 memories forget             Hide or restore a topic locally.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
@@ -299,10 +299,10 @@ Requirements and safety:
   Unsafe `TMPDIR`/`TEMP` settings block inspection before any database copy.
 - Deliver while Codex sessions are idle. A running consolidation in either store
   blocks delivery, recovery and migration. Another process can still start later.
-- Commands never enable generation, change roles, write native databases, or
-  bypass cooldown. A later eligible Codex turn consolidates delivered notes only
-  if local configuration, quota, and cooldown permit it. `delivered` and a native
-  job's last success do not prove that an individual fact has been incorporated.
+- Shared leaves generation settings and roles unchanged. It reads private copies
+  of native databases. Only Codex updates those databases and its Git baseline.
+  Both `delivered` and a successful native job leave incorporation of any
+  particular fact unverified.
 - Local tool state lives in `.codex/shared-memory-notes/`; do not sync or clone it.
   A persisted random origin ID owns its registered records. Only those records
   are published, not imported notes or generated summaries.
@@ -329,9 +329,50 @@ per invocation. When `remaining` is nonzero, repeat `memories notes consume --ap
 `doctor` includes the same read-only note-status summary. The
 installed shared policy skill is not automatically updated by this feature.
 
-## Upgrading from 0.4.0 to 0.7.2
+### Deferred native consolidation
 
-Already migrated with 0.7.0 or 0.7.1? Replace the script and run
+Starting in 0.7.3, **`daemon --native --apply` can spend model quota**.
+Keep this command running on each receiving device that should start Codex
+automatically after delivery. Check the plan and the selected profile first.
+
+```bash
+codex-shared memories daemon --native --once
+codex-shared memories status
+codex-shared memories daemon --native --apply
+```
+
+Use `daemon --native --no-native-wake --apply` for the earlier delivery-only
+behavior. Standalone `notes consume --apply` and `sync --native --apply` only
+deliver. The next native daemon cycle also sees those deliveries, including
+ones made before a restart. `--once` checks now and exits if it is too early.
+No scheduled task or background service is installed.
+
+- Set `memories = true` under `[features]` in an initialized receiving profile.
+  `generate_memories = false` may stay in place. The worker checks the selected
+  V1 or V2 receipts against the raw Git baseline for `extensions/ad_hoc/notes/`.
+  Only present, unchanged Shared deliveries count. Standalone notes without a
+  receipt do not trigger a turn. Ordinary Codex sessions can clear pending work.
+- `memories status` reports `native_wake`, the pending count and, while waiting,
+  `next_local`. The daemon groups outstanding deliveries in one turn on the first
+  eligible cycle. It respects the [six-hour interval after a successful pass](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/state/src/runtime/memories.rs#L26),
+  active jobs, quota and native retry deadlines. Startup attempts are spaced
+  at least 30 minutes apart per version. Only the retry time is kept in
+  `native-wake.json` beside the local receipts. Keep it off Syncthing.
+- The worker uses `codex app-server` in the **receiving `--codex-dir` profile**,
+  including its provider and potentially its global `AGENTS.md` instructions.
+  `--model-home` applies only to Shared extraction and grouping. One short
+  read-only service turn (`gpt-6-luna`, low) starts the built-in pipeline.
+  Its prompt contains no source text. Hooks and MCP servers are disabled.
+  The service thread cannot supply new memories, and the startup scan excludes
+  other conversations. Native consolidation uses the profile's own model
+  settings and can process other pending changes in that memory workspace.
+- The daemon waits for the native job, then tries to archive the service chat.
+  A failed or skipped run leaves the pending files available for another cycle.
+  Use `memories search` for immediate lookup of indexed sources during the wait.
+
+## Upgrading from 0.4.0 to 0.7.3
+
+Already migrated with 0.7.0 through 0.7.2? Replace the script and run
 `codex-shared memories status` and `codex-shared memories notes consume`
 without `--apply`. No repeat migration or archive import is required.
 The 0.4 whole-directory commands and layout migration are for V1. They refuse
@@ -672,7 +713,8 @@ and its result will be discarded.
   separate `notes publish`. Syncthing transfers offline changes after reconnecting.
 - Search uses a local index by default. Optional `--native` on `sync` or
   `daemon` also delivers to initialized local Codex memory under the rules of
-  `notes consume`. Use the default with legacy junctions. Whole-directory
+  `notes consume`. Review [deferred native consolidation](#deferred-native-consolidation)
+  before enabling it on a daemon. Use the default with legacy junctions. Whole-directory
   replacement via `memories consume` refuses snapshots that would remove or
   change an active `extensions/ad_hoc/notes/*.md` file.
 - `memories forget --project shop --id returns --apply` hides the topic on this

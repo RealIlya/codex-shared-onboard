@@ -16,6 +16,7 @@ import json
 import ntpath
 import os
 import platform
+import queue
 import re
 import shutil
 import shlex
@@ -25,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -35,12 +37,12 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.7.2"
+APP_VERSION = "0.7.3"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -112,7 +114,9 @@ MEMORIES_HELP_EPILOG = """Memory sharing commands:
   Opt-in automatic exchange (separate from whole-directory copies)
     1. project enable NAME --root PATH (--session ID | --all-sessions | --receive-only) [--apply]
     2. hooks install [--apply]  (review and trust in Codex)
-    3. daemon [--once] [--apply]  (runs extract, sync and consolidate in the foreground)
+    3. daemon [--native [--no-native-wake]] [--once] [--apply]
+       Run extraction, exchange and consolidation. With --native, also start a
+       local Codex turn for pending deliveries when eligible (uses model quota).
     4. review [--approve ID | --reject ID] [--apply]
     5. search --project NAME [QUERY] [--all] [--raw]
     6. project consolidation NAME (on | off) [--apply]
@@ -1438,9 +1442,19 @@ def notes_lock(store: Path, apply: bool) -> Iterable[None]:
     notes_safe_path(store)
     store.mkdir(parents=True, exist_ok=True)
     path = notes_safe_path(store / "lock")
+    with memory_file_lock(path, "Another memory notes operation holds the local lock", seed_byte=True):
+        yield
+
+
+@contextlib.contextmanager
+def memory_file_lock(path: Path, busy: str, *, seed_byte: bool = False) -> Iterable[None]:
     # OS locks are released on process death; the file itself is persistent state.
+    notes_safe_path(path)
+    existing = migrate_lstat(path)
+    if existing is not None:
+        migrate_regular(path, existing)
     with path.open("a+b") as stream:
-        if path.stat().st_size == 0:
+        if seed_byte and path.stat().st_size == 0:
             stream.write(b"0")
             stream.flush()
         stream.seek(0)
@@ -1452,7 +1466,7 @@ def notes_lock(store: Path, apply: bool) -> Iterable[None]:
                 import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ValueError("Another memory notes operation holds the local lock") from exc
+            raise ValueError(busy) from exc
         try:
             yield
         finally:
@@ -1588,6 +1602,13 @@ class NativeJob:
     status: str
     last_success: int | None = None
     max_threads: int | None = None
+    retry_at: int | None = None
+    lease_until: int | None = None
+
+    def busy(self) -> bool:
+        # Keep older schemas without a known deadline conservative. A stale row
+        # alone cannot block the other version forever after a crashed process.
+        return self.status == "running" and (self.lease_until is None or self.lease_until > time.time())
 
 
 def native_db_files(home: Path) -> dict[Path, tuple]:
@@ -1623,8 +1644,11 @@ def native_read_job(copied: Path) -> NativeJob:
         if (not {"kind", "job_key", "status", "finished_at", "last_error"}.issubset(cols)
                 or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()):
             raise ValueError("Native memory jobs schema unknown")
-        rows = db.execute("SELECT kind,job_key,status,finished_at FROM jobs "
-                          "WHERE kind IS NOT 'memory_stage1' LIMIT 2").fetchall()
+        # Older installations omit one or both scheduling columns.
+        retry = "retry_at" if "retry_at" in cols else "NULL"
+        lease = "lease_until" if "lease_until" in cols else "NULL"
+        rows = db.execute(f"SELECT kind,job_key,status,finished_at,last_error IS NULL,{retry},{lease} "
+                          "FROM jobs WHERE kind IS NOT 'memory_stage1' LIMIT 2").fetchall()
         count = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidation_progress'").fetchone():
             progress = db.execute("SELECT singleton,max_thread_count FROM consolidation_progress LIMIT 2").fetchall()
@@ -1633,12 +1657,13 @@ def native_read_job(copied: Path) -> NativeJob:
             count = progress[0][1]
     if not rows:
         return NativeJob("idle", max_threads=count)
-    kind, key, status, finished = rows[0]
+    kind, key, status, finished, succeeded, retry_at, lease_until = rows[0]
     if (len(rows) != 1 or (kind, key) != ("memory_consolidate_global", "global")
             or status not in {"pending", "running", "done", "error"}
-            or (finished is not None and type(finished) is not int)):
+            or any(v is not None and (type(v) is not int or v < 0) for v in (finished, retry_at, lease_until))):
         raise ValueError("Native memory consolidation status unknown")
-    return NativeJob(status, finished if status == "done" else None, count)
+    # A new phase-1 input may set status=pending but retain the last success.
+    return NativeJob(status, finished if succeeded else None, count, retry_at, lease_until)
 
 
 def native_jobs(ctx: Context, profile: NativeProfile) -> dict[str, NativeJob]:
@@ -1672,14 +1697,21 @@ def native_jobs(ctx: Context, profile: NativeProfile) -> dict[str, NativeJob]:
     raise ValueError("Native memory database changed during inspection. Retry while Codex is idle")
 
 
-def native_require_idle(jobs: dict[str, NativeJob]) -> None:
+def native_require_idle(jobs: dict[str, NativeJob], *, allow_expired: bool = False) -> None:
     for version, job in jobs.items():
-        if job.status == "running":
+        if job.status == "running" and (not allow_expired or job.busy()):
             raise ValueError(f"Native {version} consolidation is running. Retry while Codex is idle")
 
 
 def native_target(ctx: Context, version: str) -> Path:
     return ctx.codex_dir / NATIVE_LAYOUTS[version][0] / "extensions/ad_hoc/notes"
+
+
+def native_delivery_lock(ctx: Context, version: str) -> contextlib.AbstractContextManager:
+    # Same stable sibling and non-blocking OS lock as Codex MemoryWorkspaceLock.
+    # Do not let Phase 2 take a baseline between writing a note and its receipt.
+    path = ctx.codex_dir / (NATIVE_LAYOUTS[version][0] + ".lock")
+    return memory_file_lock(path, f"Native {version} memory workspace is busy. Retry after Codex finishes")
 
 
 def native_workspace(ctx: Context, version: str, jobs: dict[str, NativeJob]) -> None:
@@ -1715,7 +1747,7 @@ def notes_native(ctx: Context, profile: NativeProfile, version: str) -> None:
     if native_profile(ctx) != profile:
         raise ValueError("Native memory settings changed during delivery. Repeat the preview")
     jobs = native_jobs(ctx, profile)
-    native_require_idle(jobs)
+    native_require_idle(jobs, allow_expired=True)
     native_workspace(ctx, version, jobs)
     if native_profile(ctx) != profile:
         raise ValueError("Native memory settings changed during inspection. Repeat the preview")
@@ -1732,7 +1764,7 @@ def native_status(ctx: Context, profile: NativeProfile) -> None:
              f"v1_max_threads={v1.max_threads} v2_max_threads={v2.max_threads} "
              f"target={native_target(ctx, profile.version)}")
     ctx.info(f"memory_notes native_job={selected.status} last_success={selected.last_success} incorporation=unverified")
-    native_require_idle(jobs)
+    native_require_idle(jobs, allow_expired=True)
     native_workspace(ctx, profile.version, jobs)
 
 
@@ -1860,6 +1892,340 @@ def notes_inspect(ctx: Context, version: str | None = None) -> dict:
             "receipts": histories[version] if version else latest, "missing": missing}
 
 
+# A receipt plus a change against Codex's own Git baseline is the durable queue.
+# Native Phase 2 checks the same baseline and resets it after a successful pass.
+# This is evidence of processing, never a guarantee that the model kept a fact.
+NATIVE_WAKE_COOLDOWN = 6 * 3600
+NATIVE_WAKE_RETRY = 30 * 60
+
+
+def native_dirty_count(ctx: Context, profile: NativeProfile, receipts: dict) -> int:
+    root = profile.root(ctx)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    # Codex reads raw blobs against HEAD. Its baseline ignores Git's working
+    # index, exclude files and clean filters, so 'git status' is not equivalent.
+    result = subprocess.run(["git", "-C", str(root), "--no-replace-objects", "ls-tree", "-rz", "HEAD",
+                             "--", "extensions/ad_hoc/notes/"], env=env, capture_output=True, timeout=15)
+    if result.returncode:
+        raise ValueError("Cannot check the local Codex Git baseline for pending notes")
+    baseline = {}
+    for line in result.stdout.split(b"\0"):
+        entry = re.fullmatch(rb"(\d+) blob ([0-9a-f]{40}|[0-9a-f]{64})\t"
+                             rb"extensions/ad_hoc/notes/shared-([0-9a-f]{64})\.md", line)
+        if entry:
+            baseline[entry[3].decode("ascii")] = (entry[1], entry[2].decode("ascii"))
+    pending = 0
+    for key, receipt in receipts.items():
+        path = notes_safe_path(native_target(ctx, profile.version) / f"shared-{key}.md")
+        info = migrate_lstat(path)
+        if info is None:  # Native pruning or an intentional deletion. Never recreate it.
+            continue
+        migrate_regular(path, info)
+        with path.open("rb") as stream:
+            raw = stream.read(NOTE_BODY_LIMIT + 4097)
+        if notes_hash(raw) != receipt["rendered_digest"] or len(raw) > NOTE_BODY_LIMIT + 4096:
+            raise ValueError(f"Local managed note edited: {path}")
+        if key in baseline:
+            mode, oid = baseline[key]
+            hashed = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+            hashed.update(f"blob {len(raw)}\0".encode("ascii"))
+            hashed.update(raw)
+            expected = b"100755" if not is_windows() and info.st_mode & 0o111 else b"100644"
+            if mode == expected and hashed.hexdigest() == oid:
+                continue
+        pending += 1
+    return pending
+
+
+def native_wake_retry(ledger: Path) -> Path:
+    return notes_safe_path(ledger / "native-wake.json")
+
+
+def native_wake_time(ledger: Path, job: NativeJob) -> int:
+    due = max(job.retry_at or 0, job.last_success + NATIVE_WAKE_COOLDOWN if job.last_success is not None else 0)
+    path = native_wake_retry(ledger)
+    if path.exists():
+        migrate_regular(path, path.lstat())
+        data = notes_json(path)
+        retry = data.get("retry_at")
+        if set(data) != {"retry_at"} or type(retry) is not int or retry < 0:
+            raise ValueError("Invalid local native wake retry timestamp")
+        due = max(due, retry)
+    return due
+
+
+def native_wake(ctx: Context, *, launch: bool = False) -> None:
+    """Check once per native daemon cycle, including cycles without a new delivery."""
+    store, _ = notes_roots(ctx)
+    migrate_guard(ctx)
+    if notes_pending(store):
+        raise ValueError("Recover interrupted note delivery before native consolidation")
+    profile = native_profile(ctx)
+    ledger = notes_ledger(store, profile.version)
+    receipts = notes_history(store)[profile.version]
+    label = f"native_wake version={profile.version}"
+    if not receipts:
+        ctx.info(f"{label} pending=0 state=idle")
+        return
+    jobs = native_jobs(ctx, profile)
+    native_workspace(ctx, profile.version, jobs)
+    count = native_dirty_count(ctx, profile, receipts)
+    label += f" pending={count}"
+    if not count:
+        ctx.info(f"{label} state=idle")
+        return
+    if native_config(ctx).get("features", {}).get("memories") is not True:
+        ctx.info(f"{label} state=disabled (requires features.memories=true)")
+        return
+    now = int(time.time())
+    job = jobs[profile.version]
+    if any(j.busy() for j in jobs.values()):
+        ctx.info(f"{label} state=running")
+        return
+    due = native_wake_time(ledger, job)
+    if now < due:
+        try:
+            local = dt.datetime.fromtimestamp(due).astimezone().isoformat(timespec="seconds")
+        except (ValueError, OSError, OverflowError):
+            raise ValueError("Invalid native consolidation deadline") from None
+        ctx.info(f"{label} state=waiting next_attempt={due} next_local={local}")
+        return
+    ctx.info(f"{label} state=ready")
+    if not launch:
+        return
+    ctx.plan("start one read-only Codex service turn for native consolidation "
+             "(uses recipient model quota and may include its global AGENTS.md)")
+    if not ctx.apply:
+        return
+    # A short, atomic reservation covers concurrent daemons, failures before
+    # a job is claimed, and restarts. Never wait for Codex under a delivery lock.
+    with notes_lock(store, True):
+        migrate_guard(ctx)
+        if notes_pending(store) or native_profile(ctx) != profile:
+            raise ValueError("Delivery or native configuration changed. Retry on the next cycle")
+        if native_wake_time(ledger, job) > int(time.time()):
+            return
+        notes_atomic(native_wake_retry(ledger), notes_bytes({"retry_at": int(time.time()) + NATIVE_WAKE_RETRY}))
+    native_start_session(ctx, profile, job)
+    native_wake(ctx)
+
+
+NativeCall = Callable[[str, dict], dict]
+
+
+@contextlib.contextmanager
+def native_app_server(ctx: Context, profile: NativeProfile) -> Iterable[tuple[NativeCall, subprocess.Popen, str, dict]]:
+    """A private stdio server using the receiving profile. Do not log RPC data."""
+    roots = _auto_workspace_roots(ctx)
+    paths = _auto_absolute_paths(roots)
+    binary = _auto_codex_executable(paths, roots)
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in {"PATH", "BASH_ENV", "ENV", "NODE_PATH", "NODE_OPTIONS", "RUST_LOG",
+                                "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_THREAD_ID"}
+           and not k.upper().startswith("GIT_")}
+    env.update(PATH=os.pathsep.join(map(str, paths)), CODEX_HOME=str(notes_safe_path(ctx.codex_dir)),
+               CODEX_SQLITE_HOME=str(profile.sqlite_home), CODEX_SHARED_EXTRACTING="1")
+    if is_windows():
+        env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    # Unlike extraction, this must use the native profile and its configured provider.
+    # A zero age window excludes other conversations from phase 1. Generation=false
+    # only protects the new service thread. Do not change the user's config file.
+    options = {
+        "memories.version": profile.version, "memories.dual_write": False,
+        "memories.generate_memories": False, "memories.use_memories": False,
+        "memories.max_rollout_age_days": 0, "memories.max_rollouts_per_startup": 1,
+        "features.hooks": False, "features.apps": False, "features.plugins": False,
+        "project_doc_max_bytes": 0, "web_search": "disabled", "check_for_update_on_startup": False,
+        "notify": [], "skills.include_instructions": False, "skills.bundled.enabled": False,
+    }
+    servers = native_config(ctx).get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Invalid MCP server configuration")
+    for server in servers:
+        if not re.fullmatch(r"[\w-]+", server):
+            raise ValueError("Cannot disable a custom MCP server for native startup")
+        options[f"mcp_servers.{server}.enabled"] = False
+    command = [str(binary), "app-server", "--listen", "stdio://"]
+    for key, value in options.items():
+        command.extend(["-c", f"{key}={json.dumps(value)}"])
+    with tempfile.TemporaryDirectory(prefix="codex-native-", dir=_auto_scratch_root(roots)) as directory:
+        with subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW if is_windows() else 0) as proc:
+            responses: queue.Queue = queue.Queue()
+            request_id = 0
+
+            def drain() -> None:
+                try:
+                    for line in proc.stdout:
+                        event = json.loads(line)
+                        # Drain notifications even while polling the native database.
+                        if isinstance(event, dict) and "id" in event:
+                            responses.put(event)
+                except (OSError, ValueError, RecursionError):
+                    pass
+                finally:
+                    responses.put(None)
+
+            def call(method: str, params: dict) -> dict:
+                nonlocal request_id
+                request_id += 1
+                message = {"jsonrpc": "2.0", "method": method, "params": params}
+                if method != "initialized":
+                    message["id"] = request_id
+                proc.stdin.write(notes_bytes(message) + b"\n")
+                proc.stdin.flush()
+                if method == "initialized":
+                    return {}
+                until = time.monotonic() + 60
+                while True:
+                    try:
+                        reply = responses.get(timeout=max(0, until - time.monotonic()))
+                    except queue.Empty:
+                        raise ValueError(f"Codex app-server timed out during {method}") from None
+                    if reply is None:
+                        raise ValueError(f"Codex app-server disconnected during {method}")
+                    if "method" in reply:
+                        # Never supply credentials, client tools or interactive approvals.
+                        raise ValueError("Unexpected client request during native startup")
+                    if reply["id"] == request_id:
+                        if "error" in reply or not isinstance(reply.get("result"), dict):
+                            raise ValueError(f"Codex refused {method}; check the local CLI and sign-in")
+                        return reply["result"]
+
+            reader = threading.Thread(target=drain, daemon=True)
+            reader.start()
+            try:
+                call("initialize", {"clientInfo": {"name": "codex_shared_memory", "version": APP_VERSION},
+                                    "capabilities": {"experimentalApi": True}})
+                call("initialized", {})
+                config = call("config/read", {}).get("config") or {}
+                if (config.get("features", {}).get("memories") is not True
+                        or any(config.get("memories", {}).get(key.split(".")[1]) != value
+                               for key, value in options.items() if key.startswith("memories."))
+                        or any(config.get("features", {}).get(k) is not False for k in ("apps", "plugins", "hooks"))
+                        or config.get("notify")
+                        or any(s.get("enabled", True) for s in (config.get("mcp_servers") or {}).values())):
+                    raise ValueError("Codex did not confirm the requested native startup settings")
+                yield call, proc, directory, config
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                reader.join(timeout=2)
+
+
+def native_quota_available(call: NativeCall, config: dict) -> bool:
+    """Avoid a billable foreground turn when the native startup guard would skip."""
+    if config.get("model_provider") not in (None, "openai"):
+        return True
+    account = call("account/read", {"refreshToken": False}).get("account")
+    if not account:
+        raise ValueError("Sign in to the receiving Codex profile to process pending notes")
+    if account.get("type") != "chatgpt":
+        return True
+    limits = call("account/rateLimits/read", {}).get("rateLimits") or {}
+    minimum = config["memories"].get("min_rate_limit_remaining_percent")
+    minimum = 25 if minimum is None else min(100, max(0, minimum))
+    return not limits.get("rateLimitReachedType") and not any(
+        (limits.get(window) or {}).get("usedPercent", 0) > 100 - minimum for window in ("primary", "secondary")
+    )
+
+
+def native_wait_for_job(ctx: Context, profile: NativeProfile, previous: NativeJob,
+                        process: subprocess.Popen) -> None:
+    """Keep the server alive after the short foreground answer, until phase 2 finishes."""
+    began = time.monotonic()
+    running = False
+    unreadable_since = None
+    stamp = None
+    refresh_at = began
+    job = previous
+    while True:
+        if process.poll() is not None:
+            raise ValueError("Codex closed before native consolidation finished")
+        try:
+            # Avoid repeatedly copying large, idle WALs. Still force periodic
+            # reads on filesystems that delay timestamps until the writer closes.
+            files = native_db_files(profile.sqlite_home)
+            if not running or not files or files != stamp or time.monotonic() >= refresh_at:
+                job = native_jobs(ctx, profile).get(profile.version)
+                stamp = files
+                refresh_at = time.monotonic() + 30
+        except (OSError, ValueError, sqlite3.Error):
+            # A writer can rotate the WAL as it updates a lease. Don't tear down
+            # its server just because we couldn't take a stable snapshot.
+            if unreadable_since is None:
+                unreadable_since = time.monotonic()
+            if time.monotonic() - unreadable_since > 60:
+                raise
+            time.sleep(2)
+            continue
+        unreadable_since = None
+        if job is None:
+            raise ValueError("Native job database disappeared")
+        if job.last_success is not None and job.last_success != previous.last_success:
+            ctx.info(f"native_wake version={profile.version} state=completed last_success={job.last_success} "
+                     "incorporation=unverified")
+            return
+        if job.busy():
+            running = True
+        elif job.status == "error" and (running or job != previous):
+            raise ValueError("Native job failed; pending notes remain eligible for retry")
+        elapsed = time.monotonic() - began
+        if elapsed > (3600 if running else 90):
+            raise ValueError("Native consolidation did not finish in time; check memories status")
+        time.sleep(5 if running else 2)
+
+
+def native_still_pending(ctx: Context, profile: NativeProfile, job: NativeJob) -> bool:
+    # A regular chat may have processed the delivery while the server initialized.
+    store, _ = notes_roots(ctx)
+    with notes_lock(store, True), native_delivery_lock(ctx, profile.version):
+        migrate_guard(ctx)
+        if (notes_pending(store) or native_profile(ctx) != profile
+                or native_config(ctx).get("features", {}).get("memories") is not True):
+            raise ValueError("Native profile or delivery changed during startup")
+        current = native_jobs(ctx, profile)
+        if current.get(profile.version) != job or any(j.busy() for j in current.values()):
+            return False
+        native_workspace(ctx, profile.version, current)
+        return bool(native_dirty_count(ctx, profile, notes_history(store)[profile.version]))
+
+
+def native_start_session(ctx: Context, profile: NativeProfile, job: NativeJob) -> None:
+    if not ctx.apply:
+        raise ValueError("A native service turn requires --apply")
+    with native_app_server(ctx, profile) as (call, process, directory, config):
+        if not native_quota_available(call, config):
+            ctx.info("Native consolidation deferred by the receiving account's memory quota threshold")
+            return
+        model, effort = AUTO_MODELS["extract"]
+        result = call("thread/start", {"cwd": directory, "model": model, "ephemeral": False,
+                                       "approvalPolicy": "never", "sandbox": "read-only"})
+        thread = result.get("thread") or {}
+        if (thread.get("ephemeral") is not False or not thread.get("id")
+                or (result.get("sandbox") or {}).get("type") != "readOnly"):
+            raise ValueError("Codex did not provide a read-only service thread")
+        if not native_still_pending(ctx, profile, job):
+            return
+        # Non-ephemeral turn/start is the native startup hook. No note, transcript,
+        # project path or prompt supplied by a peer is copied into this request.
+        try:
+            call("turn/start", {"threadId": thread["id"], "model": model, "effort": effort, "input": [
+                {"type": "text", "text": "Reply only OK. Do not use any tools or record memories."}]})
+            native_wait_for_job(ctx, profile, job, process)
+        finally:
+            try:
+                call("thread/archive", {"threadId": thread["id"]})
+            except (ValueError, OSError):
+                ctx.warn("The Codex service chat may still be visible")
+
+
 def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
     try:
         auto_status(ctx)
@@ -1877,6 +2243,11 @@ def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
             ctx.warn(f"Native delivery blocked: {exc}")
         state = notes_inspect(ctx, profile.version if profile else None)
+        if profile:
+            try:
+                native_wake(ctx)
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                ctx.warn(f"Cannot inspect deferred native consolidation: {exc}")
         ctx.info(f"memory_notes local={len(state['own'])} published={len(state['published'])} delivered={len(state['receipts'])} missing={len(state['missing'])} recovery_pending=False incorporation=unverified")
         if not doctor:
             for key in sorted(set(state["combined"]) | set(state["receipts"])):
@@ -1918,8 +2289,9 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                 migrate_guard(ctx)
                 if notes_pending(store) != pending:
                     raise ValueError("Pending transaction changed. Retry recovery")
-                notes_native(ctx, profile, version)
-                notes_recover(ledger, targets)
+                with native_delivery_lock(ctx, version):
+                    notes_native(ctx, profile, version)
+                    notes_recover(ledger, targets)
             ctx.info("Recovered interrupted delivery. Rerun consume to deliver new revisions")
             return 0
         notes_inspect(ctx, version)
@@ -2000,8 +2372,8 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     receipts = next_receipts
                     selected += 1
                     ctx.plan(f"deliver note {record['project']}/{record['record_id']} revision={record['revision']} incorporation=unverified")
-                if changes:
-                    if ctx.apply:
+                if changes and ctx.apply:
+                    with native_delivery_lock(ctx, version):
                         notes_native(ctx, profile, version)
                         if getattr(args, "delivery_digests", None) is not None:
                             auto_deliver(ctx, ledger, targets, changes, args.delivery_digests)
@@ -2009,9 +2381,11 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                             notes_deliver(ledger, targets, changes)
                 ctx.info(f"Delivery batch selected={selected} remaining={len(pending) - selected}")
                 if selected < len(pending):
+                    args.more_batches = True
                     ctx.info("Repeat memories notes consume --apply to deliver the remaining notes")
-                ctx.info("Delivery only; native Codex consolidation remains subject to configuration, cooldown and quota. incorporation=unverified")
-                ctx.warn("Memory generation is not enabled by this command; check generate_memories in your Codex configuration")
+                if selected:
+                    ctx.info("Native processing: memories daemon --native --apply checks pending deliveries when "
+                             "permitted by configuration, cooldown and quota. incorporation=unverified")
         return 0
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         ctx.error(f"Memory notes operation refused: {exc}")
@@ -3148,12 +3522,13 @@ def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path
         db.execute("DELETE FROM candidates WHERE id=?", (row["id"],))
 
 
-def auto_sync(ctx: Context, native: bool) -> None:
+def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
+    """Return whether another delivery batch is needed before waking native memory."""
     store, shared = notes_roots(ctx)
     with auto_database(ctx) as db:
         if db is None or not db.execute("SELECT 1 FROM projects").fetchone():
             ctx.info("No projects enabled for memory exchange")
-            return
+            return False
     delivery = {}
     with notes_lock(store, ctx.apply):
         if notes_pending(store):
@@ -3210,7 +3585,13 @@ def auto_sync(ctx: Context, native: bool) -> None:
     ctx.plan(f"index {len(delivery)} published note(s) for enabled projects")
     if native and delivery and not conflicts:
         # Filter by the exact reviewed digest. 'combined' can contain newer private manual drafts.
-        command_memory_notes(ctx, argparse.Namespace(notes_command="consume", delivery_digests=delivery))
+        if daemon and any(j.busy() for j in native_jobs(ctx, native_profile(ctx)).values()):
+            ctx.info("Native delivery deferred while Codex is consolidating")
+            return False
+        request = argparse.Namespace(notes_command="consume", delivery_digests=delivery, more_batches=False)
+        command_memory_notes(ctx, request)
+        return request.more_batches
+    return False
 
 
 def auto_deliver(ctx: Context, store: Path, targets: Path, changes: dict, expected: dict[str, str]) -> None:
@@ -3598,12 +3979,18 @@ def add_auto_parsers(commands: argparse._SubParsersAction) -> None:
         if parser in (extract, daemon):
             parser.add_argument("--idle-seconds", default=600, type=int, help="Minimum inactivity before extraction (600).")
         if parser is not sync:
-            parser.add_argument("--model-home", type=Path, help="Separate signed-in Codex home without global AGENTS "
-                                "files for model requests. Otherwise use the current --codex-dir profile.")
+            parser.add_argument("--model-home", type=Path, help="Separate login for Shared extraction and grouping. "
+                                "Native processing always uses the receiving --codex-dir profile.")
         if parser in (sync, daemon):
             parser.add_argument("--native", action="store_true",
-                                help="Also deliver indexed revisions to initialized local Codex memory while idle.")
-    daemon.add_argument("--once", action="store_true", help="Run one cycle, then exit. Always implied in preview.")
+                                help="Also deliver to local Codex memory. " +
+                                ("When eligible, start a service turn with this profile's model quota and "
+                                 "global instructions." if parser is daemon else "No service turn is started."))
+    daemon.add_argument("--no-native-wake", action="store_true",
+                        help="With --native, deliver only. By default a pending delivery starts one local "
+                             "Codex service turn when eligible. This can consume model quota in --codex-dir.")
+    daemon.add_argument("--once", action="store_true",
+                        help="Run one cycle, then exit. Never sleep until a future native deadline.")
     daemon.add_argument("--interval", type=int, default=60, help="Seconds between cycles (60).")
     review = commands.add_parser("review", help="Inspect, approve or discard proposed knowledge locally.")
     action = review.add_mutually_exclusive_group()
@@ -3632,6 +4019,7 @@ def add_auto_parsers(commands: argparse._SubParsersAction) -> None:
 
 def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
     action = args.memories_command
+    wake = False
     if action in {"extract", "daemon"}:
         # Serialize model calls without holding the note lock or the queue transaction.
         try:
@@ -3645,8 +4033,11 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
         except AUTO_ERRORS as exc:
             ctx.error(f"Memory extraction unavailable: {exc}")
     if action in {"sync", "daemon"}:
+        prior_errors = len(ctx.errors)
         try:
-            auto_sync(ctx, args.native)
+            backlog = auto_sync(ctx, args.native, daemon=action == "daemon")
+            wake = (action == "daemon" and args.native and not args.no_native_wake
+                    and not backlog and len(ctx.errors) == prior_errors)
         except AUTO_ERRORS as exc:
             ctx.error(f"Memory exchange paused: {exc}")
             return
@@ -3664,6 +4055,13 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
                 ctx.info("No projects enabled for consolidation")
         except AUTO_ERRORS as exc:
             ctx.error(f"Memory consolidation unavailable: {exc}")
+    # Native processing owns its service process until completion. Finish
+    # local indexing and grouping first, outside that process's lifetime.
+    if wake:
+        try:
+            native_wake(ctx, launch=True)
+        except AUTO_ERRORS as exc:
+            ctx.error(f"Native consolidation deferred: {exc}")
 
 
 def command_auto(ctx: Context, args: argparse.Namespace) -> int:
@@ -3702,6 +4100,8 @@ def command_auto(ctx: Context, args: argparse.Namespace) -> int:
         elif action in {"search", "forget"}:
             auto_recall(ctx, args)
         else:
+            if action == "daemon" and args.no_native_wake and not args.native:
+                raise ValueError("--no-native-wake requires --native")
             if not 0 <= getattr(args, "idle_seconds", 600) < 86400 or not 1 <= getattr(args, "interval", 60) <= 86400:
                 raise ValueError("Use idle-seconds in [0, 86399] and interval in [1, 86400]")
             while True:
@@ -7411,6 +7811,220 @@ def self_test_memory_notes(root: Path) -> None:
     print("self-test: memory notes PASS")
 
 
+def self_test_native_wake(root: Path) -> None:
+    """Exercise real delivery and Git baselines without launching a user's Codex."""
+    from unittest.mock import patch
+
+    home, shared, sender = root / "reader", root / "exchange", root / "sender"
+    memory = home / "memories"
+    memory.mkdir(parents=True)
+    for name in MEMORY_KEY_FILES:
+        (memory / name).write_text("fixture\n", encoding="utf-8")
+    settings = home / "config.toml"
+    enabled = "[features]\nmemories=true\n[memories]\ngenerate_memories=false\n"
+    settings.write_text(enabled, encoding="utf-8")
+    database = home / "memories_1.sqlite"
+    now = 2_000_000_000
+
+    def git(folder: Path, *args: str) -> None:
+        # Nested Windows test directories can put a shared note past MAX_PATH.
+        subprocess.run(["git", "-C", str(folder), "-c", "core.autocrlf=false", "-c", "core.longpaths=true",
+                        "-c", "user.name=Test", "-c", "user.email=fixture@invalid", "-c", "commit.gpgSign=false", *args],
+                       capture_output=True, check=True)
+
+    def baseline(folder: Path) -> None:
+        git(folder, "add", "-f", ".")
+        git(folder, "commit", "--allow-empty", "-qm", "Native baseline fixture")
+
+    git(memory, "init", "-q")
+    (memory / ".git/info/exclude").write_text("shared-*.md\n", encoding="utf-8")
+    baseline(memory)
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE jobs(kind,job_key,status,finished_at,last_error,retry_at,lease_until)")
+        db.execute("INSERT INTO jobs VALUES('memory_consolidate_global','global','done',?,NULL,NULL,NULL)", (now,))
+
+    def invoke(*args: str, local: Path = home, ok: bool = True) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            result = main(["--codex-dir", str(local), "--shared-dir", str(shared), "memories", *args])
+        assert_true((result == 0) == ok, f"native wake {args} unexpected result: {out.getvalue()}")
+        return out.getvalue()
+
+    def publish(topic: str, value: str) -> None:
+        note = root / "input.md"
+        note.write_text(value, encoding="utf-8")
+        invoke("notes", "add", str(note), "--project", "atlas", "--id", topic, "--apply", local=sender)
+        invoke("notes", "publish", "--apply", local=sender)
+
+    def tree() -> dict[str, bytes]:
+        return {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+    cmd = ("daemon", "--native", "--once")
+    run = (*cmd, "--apply")
+    launches = []
+
+    def worker(ctx: Context, profile: NativeProfile, job: NativeJob) -> None:
+        launches.append(profile.version)
+        assert_true(ctx.codex_dir == home, "native service uses recipient, never --model-home")
+        assert_true("state=waiting" in invoke(*run), "a second daemon must honor the persisted claim")
+        baseline(profile.root(ctx))
+        with contextlib.closing(sqlite3.connect(profile.sqlite_home / NATIVE_LAYOUTS[profile.version][1])) as db, db:
+            db.execute("UPDATE jobs SET status='done',finished_at=?,last_error=NULL,retry_at=NULL", (int(time.time()),))
+
+    with (patch("time.time", return_value=now + 10) as clock,
+          patch(f"{__name__}.native_start_session", side_effect=worker) as start):
+        before = tree()
+        invoke(*run)
+        assert_true(before == tree() and not launches, "empty native queue must not initialize a profile")
+        publish("gate", "one\n")
+        with native_delivery_lock(Context(home, shared, True), "v1"):
+            invoke("notes", "consume", "--apply", ok=False)
+            assert_true(not list(memory.rglob("shared-*.md")), "respect an active native workspace lock")
+        invoke("notes", "consume", "--apply")
+        assert_true("pending=1" in invoke("status"), "ignored files still enter the raw native baseline")
+        publish("bridge", "two\n")
+        project = root / "project"
+        project.mkdir()
+        invoke("project", "enable", "atlas", "--root", str(project), "--receive-only", "--apply")
+        invoke("sync", "--native", "--apply")
+        assert_true("pending=2" in invoke("status") and not launches, "sync delivers without a foreground request")
+        clock.return_value = now + 21599
+        out = invoke(*run)
+        assert_true("state=waiting" in out and str(now + 21600) in out and not launches, "respect the full cooldown")
+        clock.return_value += 1
+        before = tree()
+        assert_true("state=ready" in invoke(*cmd) and tree() == before and not launches, "preview cannot write or launch")
+        invoke(*run, "--no-native-wake")
+        invoke("daemon", "--once", "--apply")
+        assert_true(not launches, "explicit delivery only and ordinary daemon cannot wake Codex")
+        invoke(*run, "--model-home", str(root / "different-login"))
+        assert_true(launches == ["v1"], "one startup should cover both notes")
+        invoke(*run)
+        assert_true("pending=0" in invoke("status") and len(launches) == 1, "no repeated startup after success")
+        publish("gate", "revised\n")
+        invoke(*run)
+        assert_true("pending=1" in invoke("status"), "a revised tracked file must become pending")
+        baseline(memory)
+        clock.return_value += 21601
+        invoke(*run)
+        assert_true(len(launches) == 1, "a regular Codex session already covered the revision")
+        publish("gate", "changed\n")
+        invoke("sync", "--native", "--apply")
+        settings.write_text("[features]\nmemories=false\n", encoding="utf-8")
+        assert_true("state=disabled" in invoke(*run) and len(launches) == 1, "respect disabled native memories")
+        settings.write_text(enabled, encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE jobs SET status='error',last_error='error',retry_at=?", (int(clock.return_value) + 100,))
+        assert_true("state=waiting" in invoke(*run) and len(launches) == 1, "respect native retry_at")
+        clock.return_value += 100
+        start.side_effect = ValueError("synthetic startup failure")
+        invoke(*run, ok=False)
+        start.side_effect = worker
+        assert_true("state=waiting" in invoke(*run) and len(launches) == 1, "failed startup must back off on restart")
+        clock.return_value += NATIVE_WAKE_RETRY
+        invoke(*run)
+        assert_true(launches == ["v1", "v1"], "retry pending work when permitted")
+
+        # The second workspace has independent receipts, Git baseline and cooldown.
+        v2 = home / "memories_v2"
+        v2.mkdir()
+        (v2 / "memory_summary.md").write_text(
+            "v1\n## User Profile\n## User preferences\n## General Tips\n## What's in Memory\n", encoding="utf-8")
+        git(v2, "init", "-q")
+        baseline(v2)
+        second = home / "memories_v2_1.sqlite"
+        shutil.copyfile(database, second)
+        with contextlib.closing(sqlite3.connect(second)) as db, db:
+            db.execute("DELETE FROM jobs")
+        settings.write_text(enabled + 'version="v2"\ndual_write=true\n', encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE jobs SET status='running',finished_at=NULL,lease_until=?", (int(clock.return_value) + 10,))
+        invoke(*run)
+        assert_true(len(launches) == 2 and not list(v2.rglob("shared-*.md")), "hold delivery for a live V1 lease")
+        clock.return_value += 11
+        invoke(*run)
+        assert_true(launches == ["v1", "v1", "v2"], "V2 must not inherit an expired V1 lease")
+        publish("gate", "pending in both workspaces\n")
+        invoke("notes", "consume", "--apply")
+        clock.return_value += 21601
+        target = next(p for p in v2.rglob("shared-*.md") if "pending in both" in p.read_text(encoding="utf-8"))
+        original = target.read_bytes()
+        target.write_bytes(b"locally edited")
+        invoke(*run, ok=False)
+        target.write_bytes(original)
+        journal = notes_journal_path(home / "shared-memory-notes/native-v2")
+        journal.write_bytes(notes_transaction_data(journal.parent.parent, target.parent, {target.name: b"other"}))
+        invoke(*run, ok=False)
+        journal.unlink()
+        target.unlink()
+        invoke(*run)
+        assert_true(len(launches) == 3 and not target.exists(), "edits, recovery or pruning must never start a pass")
+        invoke("daemon", "--once", "--no-native-wake", ok=False)
+    print("self-test: deferred native consolidation PASS")
+
+
+def self_test_native_session(root: Path) -> None:
+    """Check the paid-turn boundary and job monitor without a real login."""
+    from unittest.mock import Mock, patch
+
+    ctx = Context(root / "local", root / "shared", True)
+    profile = NativeProfile("v1", "config", ctx.codex_dir, False, False)
+    config = {"model_provider": "openai", "memories": {"min_rate_limit_remaining_percent": 25}}
+    process = Mock()
+    process.poll.return_value = None
+    calls = []
+    used = 76
+
+    def call(method: str, params: dict) -> dict:
+        calls.append(method)
+        if method == "account/read":
+            return {"account": {"type": "chatgpt"}}
+        if method == "account/rateLimits/read":
+            return {"rateLimits": {"secondary": {"usedPercent": used}}}
+        if method == "thread/start":
+            assert_true(params["approvalPolicy"] == "never" and params["sandbox"] == "read-only"
+                        and not params["ephemeral"], "service thread must be read-only and trigger startup")
+            return {"thread": {"id": "service", "ephemeral": False}, "sandbox": {"type": "readOnly"}}
+        if method == "turn/start":
+            assert_true(params["threadId"] == "service" and params["input"] == [
+                {"type": "text", "text": "Reply only OK. Do not use any tools or record memories."}],
+                "the service turn has a fixed prompt")
+        elif method == "thread/archive":
+            assert_true(params == {"threadId": "service"}, "only archive our service thread")
+        else:
+            raise AssertionError(f"Unexpected native call {method}")
+        return {}
+
+    def session(*args: object) -> contextlib.AbstractContextManager:
+        return contextlib.nullcontext((call, process, str(root), config))
+
+    initial = NativeJob("idle")
+    with (patch(f"{__name__}.native_app_server", side_effect=session),
+          patch(f"{__name__}.native_still_pending", return_value=False) as pending,
+          patch(f"{__name__}.native_jobs") as jobs, patch("time.sleep"),
+          contextlib.redirect_stdout(io.StringIO())):
+        native_start_session(ctx, profile, initial)
+        assert_true("thread/start" not in calls, "check the secondary quota before creating a chat")
+        used = 75
+        native_start_session(ctx, profile, initial)
+        assert_true("thread/start" in calls and "turn/start" not in calls,
+                    "a late external pass should cancel the foreground turn")
+        pending.return_value = True
+        jobs.side_effect = [{"v1": NativeJob("running")}, ValueError("WAL moved"), {"v1": NativeJob("done", 101)}]
+        native_start_session(ctx, profile, initial)
+        assert_true(jobs.call_count == 3 and calls[-1] == "thread/archive", "keep the server alive during WAL churn")
+        jobs.side_effect = [{"v1": NativeJob("error", retry_at=201)}]
+        try:
+            native_start_session(ctx, profile, initial)
+        except ValueError as exc:
+            assert_true("failed" in str(exc), "report a native failure without claiming success")
+        else:
+            raise AssertionError("A failed consolidation must not count as success")
+        assert_true(calls[-1] == "thread/archive" and calls.count("thread/archive") == 2,
+                    "cleanup also runs for failed paid turns")
+    print("self-test: native service session PASS")
+
+
 def self_test_auto_hooks(root: Path) -> None:
     from types import SimpleNamespace
 
@@ -10120,10 +10734,13 @@ def command_self_test() -> int:
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
         self_test_memory_notes(case_dir / "notes-tests")
+        self_test_native_wake(case_dir / "native-wake-tests")
+        self_test_native_session(case_dir / "native-session-tests")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
         from unittest.mock import patch
-        with (patch(f"{__name__}.auto_model", side_effect=AssertionError("Unexpected extraction in self-test")),
+        with (patch(f"{__name__}.native_app_server", side_effect=AssertionError("Unexpected service in self-test")),
+              patch(f"{__name__}.auto_model", side_effect=AssertionError("Unexpected extraction in self-test")),
               patch(f"{__name__}.auto_infer", side_effect=AssertionError("Unexpected inference in self-test"))):
             self_test_automatic_memory(case_dir / "exchange-tests")
             self_test_consolidation(case_dir / "consolidation-tests")
