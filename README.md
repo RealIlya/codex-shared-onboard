@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-070).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-071).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -70,7 +70,7 @@ memories notes add FILE --project PROJECT --id RECORD
 memories notes publish      Publish registered local-origin notes only.
 memories notes consume      Deliver notes into initialized local memory, without triggering consolidation.
 memories status             Inspect the queue, index, delivery and native job status.
-memories migrate            Inspect and migrate 0.4.0 memory or undo the latest migration.
+memories migrate            Migrate 0.4.0 memory, import its archive or undo the latest migration.
 memories project            Enable, disable or list projects on this device.
 memories hooks              Install or remove local Codex hooks.
 memories extract            Propose facts from completed turns.
@@ -78,7 +78,7 @@ memories review             Inspect, approve or discard proposals.
 memories sync               Publish approved facts and refresh the index.
 memories consolidate        Group published sources in the local index.
 memories daemon             Repeat extraction, exchange and consolidation in the foreground.
-memories search             Retrieve notes and summaries for one project.
+memories search             Search one project or the private migration archive.
 memories forget             Hide or restore a topic locally.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
 version                     Print the tool version.
@@ -305,7 +305,7 @@ per invocation. When `remaining` is nonzero, repeat `memories notes consume --ap
 `doctor` includes the same read-only note-status summary. The
 installed shared policy skill is not automatically updated by this feature.
 
-## Upgrading from 0.4.0 to 0.7.0
+## Upgrading from 0.4.0 to 0.7.1
 
 Update `codex_shared_onboard.py` at its original local path on each device.
 Check `codex-shared-onboard memories migrate --help`. An existing launcher
@@ -338,11 +338,14 @@ For custom profiles pass the same `--codex-dir` and `--shared-dir` before
   and SHA-256 hashes against the manifest, including `.git/index`. A failed
   source check stops the operation without substituting another snapshot.
   Integrity checks cannot authenticate the author. Use only trusted devices.
-- Selecting a snapshot also carries over missing local Markdown notes under
-  `extensions/ad_hoc/notes/`. Different versions at the same path, Syncthing
-  conflicts, unsafe links or a busy repository require attention. Other
-  active files remain in the backup while the selected snapshot supplies
-  their replacements. A missing active directory requires a verified snapshot.
+- For a publication, the verified snapshot and missing local source notes
+  go into a private ZIP. Only missing direct Markdown source notes under
+  `extensions/ad_hoc/notes/` are added to local memory. Delivered `shared-*.md`
+  files are excluded from this transfer. Your local generated files, Git
+  metadata and summaries remain local. With no active memory a verified
+  publication can initialize a directory containing just the source notes.
+  Conflicting versions at one path, unsafe links, locks and synchronization
+  conflicts require attention before applying.
 
 ### Apply and verify
 
@@ -361,21 +364,22 @@ codex-shared-onboard memories status
 
 Before switching, the command independently copies existing memory to
 `.codex/shared-memory-notes/migrations/<id>/backup/` and checks its SHA-256
-hashes. Allow space for the backup and staging directory. Keep this directory
+hashes. It also writes and verifies `installed-<source>.zip` beside the backup.
+Allow space for the archive, backup and staging directories. Keep this directory
 local. It can contain sensitive information. `previous` may be the old link.
 Syncthing files, Codex settings, old snapshots and `memories_1.sqlite` stay
 unchanged. Migration checks the final directory and the local exchange
 database. Repeating the same completed request has no effect.
 
 Local processing prepares up to 48 drafts from source notes. Without a
-project they stay in `review.json` beside the backup. You can migrate the
-current directory again with `--project` later. New projects default to no
+project they stay in `review.json` beside the backup. You can register a
+project separately later. New projects default to no
 conversation capture or consolidation. Specify `--session SESSION_ID` or
 `--all-sessions` at registration to enable capture. This also enables Terra
 consolidation unless you pass `--no-consolidation`. Existing project
 permissions stay intact. Set up hooks and the daemon separately after verification.
 
-Only with `--project`, `--use-model` and `--apply` can migration call
+During this initial switch, only with `--project`, `--use-model` and `--apply` can migration call
 `gpt-6-luna` at `low` through Codex CLI once to select existing passages from
 `MEMORY.md` and `memory_summary.md`. Filtered excerpts can include other
 projects. `--project` selects the review queue and does not restrict the
@@ -391,6 +395,78 @@ folder can read it. Approve a given topic on one device to avoid competing
 authors. Leave old whole-directory `consume` jobs disabled after switching.
 See [automatic exchange](#automatic-extraction-and-exchange) for ongoing setup.
 
+### Import historical knowledge from a migration ZIP
+
+Already migrated with 0.7.0? If the last completed migration has a matching
+`installed-<source>.zip` and receipt, start here. Do not repeat the directory
+switch.
+
+Version 0.7.0 did not create a ZIP automatically. If it is missing, preview
+`codex-shared-onboard memories migrate --rebuild-archive`, then repeat with
+`--apply`. For `active`, recovery requires the original backup. A publication
+also requires the original `current` or named snapshot recorded in the receipt.
+When `current` changes, recovery also checks named snapshots with the same
+manifest as the original publication. If there was no active directory,
+the verified publication alone is sufficient.
+Recovery checks the entire reconstructed tree against the receipt before
+installing a missing ZIP. It makes no model calls and never replaces an
+existing archive. Preserve the snapshot and receipt if verification fails.
+Once recovered, preview the import.
+
+```bash
+codex-shared-onboard memories migrate --import-archive
+codex-shared-onboard memories migrate --import-archive --use-model --apply
+codex-shared-onboard memories status
+codex-shared-onboard memories search --archive "контракт"
+codex-shared-onboard memories search --archive --raw --all
+codex-shared-onboard memories search --archive --summary FILENAME.md
+```
+
+The preview verifies the archive and reports document, passage and batch
+counts. Input includes `rollout_summaries/*.md`, `MEMORY.md`, `memory_summary.md`,
+`raw_memories.md` and direct source notes. Hidden and previously delivered
+`shared-*.md` notes are skipped. Session JSONL and Git metadata are excluded.
+The command reads from the verified ZIP without extracting it into Codex.
+A source is limited to 4 MiB and all knowledge sources together to 32 MiB.
+The import stops on unsupported sizes or invalid UTF-8.
+
+With `--use-model --apply`, Codex CLI sends filtered passages from multiple
+projects to `gpt-6-luna` (low) in batches. `gpt-6.1-terra` (medium) then groups
+related drafts within each inferred context. A large archive can incur many
+model calls. Filters cannot guarantee redaction of every sensitive detail.
+Use a trusted provider and optionally `--model-home PATH`. Treat historical
+material as untrusted evidence. Verify it before using or sharing it.
+
+For a separate, trusted inference workflow use
+`memories migrate --import-archive --batch-mode --apply` instead. This command
+makes no provider calls. It writes private UTF-8 JSON requests to
+`knowledge-import/requests/<request_id>.json` in the migration directory.
+Use the specified model, effort, prompt, payload and output schema. Write
+`responses/<request_id>.json` in the same working directory with exactly
+`request_id`, `model`, `effort` copied from the request and `output` containing
+the structured answer. The caller is responsible for the actual provider.
+Repeat the command after extraction and again after consolidation. A pending
+count means the import is incomplete. All request, response and cache files
+may contain sensitive data. Keep them on this device.
+
+Validated batches survive interruptions. Resume with the same command.
+An existing completed import returns its counts without new inference.
+`summaries_processed` counts documents with eligible passages in processed
+batches. `summaries_cited` counts those cited by a retained fact. The private
+`knowledge-import/index.json` and `review.txt` keep the drafts and source line
+numbers outside native memory. Normal search shows grouped results. Use
+`--raw` or `--id ID` for originals and `--summary FILENAME.md` to read one
+archived summary by basename. These commands refer to the latest completed
+migration. Keep earlier migration directories if you need their reports.
+
+Import does not enable projects, write native memory, approve drafts, publish
+notes or add the archive to automatic retrieval. To propose one eligible
+original for an enabled project, preview
+`memories review --from-archive ID --project shop`, then repeat with `--apply`.
+Review it separately before approval. Conflicting drafts and uncertain
+numbers stay local. Native consolidation may remove local summaries again.
+`memories status` reports missing references and availability in the ZIP.
+
 ### Rollback
 
 ```bash
@@ -401,7 +477,7 @@ codex-shared-onboard memories migrate --rollback --apply
 Undo the latest migration before new edits, review decisions or activity in
 the new project. Rollback verifies the backup and restores the old directory
 or link when safe. It undoes only its own proposals and registration. Backup
-files, the journal and the initialized local database remain. In a conflict,
+files, the archive, private import, journal and local database remain. In a conflict,
 keep them and reconcile the changes manually.
 
 After interruption use the same commands before other memory operations. If
