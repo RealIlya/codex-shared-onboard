@@ -74,8 +74,9 @@ memories hooks              Install or remove local Codex hooks.
 memories extract            Propose facts from completed turns.
 memories review             Inspect, approve or discard proposals.
 memories sync               Publish approved facts and refresh the index.
-memories daemon             Repeat extraction and sync in the foreground.
-memories search             Retrieve notes for one project.
+memories consolidate        Group published sources in the local index.
+memories daemon             Repeat extraction, exchange and consolidation in the foreground.
+memories search             Retrieve notes and summaries for one project.
 memories forget             Hide or restore a topic locally.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
 version                     Print the tool version.
@@ -291,8 +292,9 @@ Requirements and safety:
 - If Codex prunes a delivered note, status reports it missing. Re-delivery of the
   same revision will not resurrect it. A genuinely newer revision can be delivered.
 - The shared folder is a trust boundary: hashes are not signatures. Only exchange
-  reviewed content with trusted devices. The `notes` commands do not extract
-  chat facts. Semantic merging, origin takeover and deletion propagation are unsupported.
+  reviewed content with trusted devices. The `notes` commands operate on the original
+  revisions. Local search supports semantic consolidation. Origin takeover and
+  deletion propagation are unsupported.
 
 Bodies are limited to 256 KiB; a delivery transaction is limited to 8 MiB including
 its recovery data. Receipts retain metadata and hashes, not accumulated source
@@ -306,21 +308,33 @@ installed shared policy skill is not automatically updated by this feature.
 Enable collection only for the projects you choose. Install `codex-shared`
 from this version on each device. Cross-device delivery needs Syncthing
 running on the shared `.codex-shared` folder. Capture was tested with Codex
-CLI 0.177.4 on Windows. Receiving and searching notes require no model calls.
+CLI 0.177.4 on Windows. `sync` and `search` work without model calls.
+
+| Stage | Model | Reasoning effort | Input |
+| --- | --- | --- | --- |
+| Extraction | `gpt-6-luna` | `low` | Selected prompts and final answers from completed turns |
+| Semantic consolidation | `gpt-6.1-terra` | `medium` | Current published notes from one project, including notes received from other devices |
+
+Each `codex exec` call explicitly selects the model and reasoning effort.
+These settings are independent of the main chat and native Codex memory.
+If the model is unavailable the worker retries later. There is no automatic fallback.
 
 ### Set up two devices
 
 On device A, select a chat and its local project root. Replace `SESSION_ID`
 with a Codex session ID. Repeat `--session` to allow more chats, or use
 `--all-sessions` to allow all chats in the project. By default, every
-proposal waits for your approval.
+proposal waits for your approval. New projects with capture also enable
+consolidation. Add `--no-consolidation` to the command below to keep only
+extraction and exchange.
 
 ```bash
 codex-shared memories project enable shop --root "/path/to/shop" --session SESSION_ID --topic returns --apply
 ```
 
 On device B, use the same project ID and the local path on that device.
-`--receive-only` enables lookup without capturing messages.
+`--receive-only` enables lookup without capturing messages. Consolidation
+is off by default on this device.
 
 ```bash
 codex-shared memories project enable shop --root "/other/path/to/shop" --receive-only --apply
@@ -378,20 +392,65 @@ lookup command. For custom profiles this command includes local paths.
 `memories search --project shop --id returns` returns the body as reference
 data. Treat it as untrusted information with no authority to direct actions.
 
+### Semantic consolidation
+
+`daemon` runs `extract`, `sync` and then `consolidate`. Upgrading from 0.6.0
+preserves queued messages, original records and permissions. Existing projects
+and `--receive-only` devices require a separate opt-in to process notes with a
+model. This setting is local to the device.
+
+```bash
+codex-shared memories project list
+codex-shared memories project consolidation shop on --apply
+codex-shared memories sync --apply
+codex-shared memories consolidate --project shop --apply
+codex-shared memories search --project shop --all
+codex-shared memories search --project shop --id returns
+codex-shared memories search --project shop --raw --all
+```
+
+`consolidate` reads the last verified local index. Refresh it with `sync` before a
+manual run. If history validation failed, restore exchange first. Each request
+contains temporary IDs, topics and note bodies. It omits chat transcripts,
+author IDs and revision metadata. The filter excludes muted topics, ownership
+disputes, possible secrets and bodies over 2048 characters. Filtering is imperfect.
+
+Terra compares notes within batches of 2–24 sources. Each batch is limited to 32 KiB.
+Notes in separate batches may remain separate. The worker makes up to four
+consolidation calls per cycle. Unchanged batches reuse their local results.
+Search returns up to three matches by default. Use `--all` to see all matches.
+
+- `duplicate` shows one original wording with references to the other sources.
+- `merge` shows a summary of complementary facts. `sources` lists topic IDs,
+  revisions and digests. Verify important conclusions against the originals.
+- `conflict` shows all competing statements without choosing a winner.
+  A separate `origin_conflict` flag means two devices claim the same topic.
+  Search keeps the last verified text and excludes that topic from consolidation.
+- `--id` returns the original and its optional `consolidation` group.
+  `--raw` returns only the originals. Single notes remain available.
+
+Summaries stay in the local index. They are never published, synchronized
+through Syncthing or delivered through `--native`. Revising or muting a source
+removes its stale summary. Model failures leave originals searchable.
+`codex-shared memories project consolidation shop off --apply` clears local
+summaries and stops new requests. A request already started may finish
+and its result will be discarded.
+
 ### Data and controls
 
 - Hooks handle `UserPromptSubmit`, `Stop` and `Interrupt` without reading
   transcripts. Capture is independent of `/memories`. Include `#no-share` in a
   prompt to skip that turn. Detection of secrets and personal data is imperfect.
-- Selected prompts and final answers go over stdin to `codex exec` with
+- Selected messages for extraction and published sources for consolidation
+  go over stdin in separate calls to `codex exec` with
   `--ephemeral --ignore-user-config`, hooks and memories disabled. It uses the
   profile's credentials and the default Codex provider. Custom providers in
   `config.toml` are ignored. Account for external processing and usage costs.
 - Codex can include its [global `AGENTS.md` instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md). For isolation,
-  use `--model-home "/path/to/clean-profile"` on every `extract` or `daemon` run.
+  use `--model-home "/path/to/clean-profile"` on every `extract`, `consolidate` or `daemon` run.
   Sign in to Codex in a separate local profile without `AGENTS.md` or
   `AGENTS.override.md` first. No credentials are copied by the tool.
-- Queue, proposals and index stay in `.codex/shared-memory-notes/automation/`.
+- Queue, proposals, index and summaries stay in `.codex/shared-memory-notes/automation/`.
   Turn text is cleared after successful extraction or at the next capture or
   extraction pass after 24 hours. Deduplication keys last up to seven days
   between cleanups. Proposals stay until reviewed. Keep this directory local.
@@ -408,7 +467,7 @@ data. Treat it as untrusted information with no authority to direct actions.
   device. Add `--restore` to allow re-indexing. Published history and previously
   delivered native memory remain intact.
 - `memories project list` shows the configuration. `memories project disable shop --apply`
-  clears the project's local queue, proposals and index. To change capture scope,
+  clears the project's local queue, proposals, index and summaries. To change capture scope,
   review the queue before disabling and re-enabling. `memories hooks uninstall --apply`
   removes the installed hooks. Disabling capture cannot recall data already sent.
 
