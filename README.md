@@ -8,6 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
+- Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
 
@@ -67,7 +68,15 @@ memories notes add FILE --project PROJECT --id RECORD
                             Register an explicit prepared note; updates create revisions.
 memories notes publish      Publish registered local-origin notes only.
 memories notes consume      Deliver notes into initialized local memory, without triggering consolidation.
-memories status             Inspect note delivery and native job state; incorporation is not verified.
+memories status             Inspect the queue, index, delivery and native job status.
+memories project            Enable, disable or list projects on this device.
+memories hooks              Install or remove local Codex hooks.
+memories extract            Propose facts from completed turns.
+memories review             Inspect, approve or discard proposals.
+memories sync               Publish approved facts and refresh the index.
+memories daemon             Repeat extraction and sync in the foreground.
+memories search             Retrieve notes for one project.
+memories forget             Hide or restore a topic locally.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
 version                     Print the tool version.
 self-test                   Run the script's temporary-directory test suite.
@@ -282,8 +291,8 @@ Requirements and safety:
 - If Codex prunes a delivered note, status reports it missing. Re-delivery of the
   same revision will not resurrect it. A genuinely newer revision can be delivered.
 - The shared folder is a trust boundary: hashes are not signatures. Only exchange
-  reviewed content with trusted devices. No automatic extraction, semantic merge,
-  origin takeover, or deletion propagation is implemented.
+  reviewed content with trusted devices. The `notes` commands do not extract
+  chat facts. Semantic merging, origin takeover and deletion propagation are unsupported.
 
 Bodies are limited to 256 KiB; a delivery transaction is limited to 8 MiB including
 its recovery data. Receipts retain metadata and hashes, not accumulated source
@@ -291,6 +300,117 @@ bodies. Consume validates the full queue, then delivers one bounded atomic batch
 per invocation. When `remaining` is nonzero, repeat `memories notes consume --apply`.
 `doctor` includes the same read-only note-status summary. The
 installed shared policy skill is not automatically updated by this feature.
+
+## Automatic extraction and exchange
+
+Enable collection only for the projects you choose. Install `codex-shared`
+from this version on each device. Cross-device delivery needs Syncthing
+running on the shared `.codex-shared` folder. Capture was tested with Codex
+CLI 0.177.4 on Windows. Receiving and searching notes require no model calls.
+
+### Set up two devices
+
+On device A, select a chat and its local project root. Replace `SESSION_ID`
+with a Codex session ID. Repeat `--session` to allow more chats, or use
+`--all-sessions` to allow all chats in the project. By default, every
+proposal waits for your approval.
+
+```bash
+codex-shared memories project enable shop --root "/path/to/shop" --session SESSION_ID --topic returns --apply
+```
+
+On device B, use the same project ID and the local path on that device.
+`--receive-only` enables lookup without capturing messages.
+
+```bash
+codex-shared memories project enable shop --root "/other/path/to/shop" --receive-only --apply
+```
+
+Install hooks from a local copy of this script outside the shared folder on
+both devices. Review the commands in [`/hooks`](https://learn.chatgpt.com/docs/hooks) and trust
+them in Codex. Then leave the worker running in a terminal.
+
+```bash
+codex-shared memories hooks install --apply
+codex-shared memories daemon --apply
+```
+
+The worker starts immediately and waits 60 seconds between cycles
+(`--interval`). Stop it with `Ctrl+C`. Use `--once` for a single cycle.
+Without `--apply` the command previews one cycle. Hook installation creates
+no background service. For custom profiles, supply the same `--codex-dir`
+and `--shared-dir` before `memories` on every command on that device.
+
+### Review and automatic publication
+
+After 10 minutes of inactivity (`--idle-seconds`), the worker extracts up to
+three proposals per batch. Model errors trigger a five-minute retry delay,
+increasing to 12 hours on repeated failures. Approved notes continue to sync.
+Run the stages separately as needed. Check
+each fact, project and topic before approving. Assign a `--topic` for
+`unknown`. Use the IDs from `review` and choose one action per proposal.
+
+```bash
+codex-shared memories extract --apply
+codex-shared memories review
+codex-shared memories review --approve ID --topic returns --apply
+codex-shared memories review --reject OTHER_ID --apply
+codex-shared memories sync --apply
+codex-shared memories status
+codex-shared memories search --project shop "return window"
+```
+
+For automatic publication, use `--auto-topic returns` instead of
+`--topic returns` when enabling the project on the author's device.
+Assign one author per topic. Keep other devices in review or receive-only
+mode. The latest user message must explicitly confirm the topic and fact.
+
+- `Decision returns: the return window is 30 days.` can create the first revision.
+- `Correction returns: the return window is 45 days.` can update it on the owner's device.
+- Ordinary wording, uncertainty and conflicts require review if the model
+  proposes a fact. For automatic release, the tool checks both the topic and
+  the exact wording after the colon against the original user message.
+
+Retries do not duplicate revisions. When two devices claim a topic, `sync`
+retains its last verified entry, reports the conflict and continues exchanging
+other topics. New prompts receive a hint with up to three relevant IDs and a
+lookup command. For custom profiles this command includes local paths.
+`memories search --project shop --id returns` returns the body as reference
+data. Treat it as untrusted information with no authority to direct actions.
+
+### Data and controls
+
+- Hooks handle `UserPromptSubmit`, `Stop` and `Interrupt` without reading
+  transcripts. Capture is independent of `/memories`. Include `#no-share` in a
+  prompt to skip that turn. Detection of secrets and personal data is imperfect.
+- Selected prompts and final answers go over stdin to `codex exec` with
+  `--ephemeral --ignore-user-config`, hooks and memories disabled. It uses the
+  profile's credentials and the default Codex provider. Custom providers in
+  `config.toml` are ignored. Account for external processing and usage costs.
+- Codex can include its [global `AGENTS.md` instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md). For isolation,
+  use `--model-home "/path/to/clean-profile"` on every `extract` or `daemon` run.
+  Sign in to Codex in a separate local profile without `AGENTS.md` or
+  `AGENTS.override.md` first. No credentials are copied by the tool.
+- Queue, proposals and index stay in `.codex/shared-memory-notes/automation/`.
+  Turn text is cleared after successful extraction or at the next capture or
+  extraction pass after 24 hours. Deduplication keys last up to seven days
+  between cleanups. Proposals stay until reviewed. Keep this directory local.
+- Everyone with access to the shared folder can read published JSON under
+  `memory-notes/`, including prior revisions. Project IDs scope search only.
+  `sync` publishes approved proposals. Manual `notes add` drafts wait for
+  separate `notes publish`. Syncthing transfers offline changes after reconnecting.
+- Search uses a local index by default. Optional `--native` on `sync` or
+  `daemon` also delivers to initialized local Codex memory under the rules of
+  `notes consume`. Use the default with legacy junctions. Whole-directory
+  replacement via `memories consume` refuses snapshots that would remove or
+  change an active `extensions/ad_hoc/notes/*.md` file.
+- `memories forget --project shop --id returns --apply` hides the topic on this
+  device. Add `--restore` to allow re-indexing. Published history and previously
+  delivered native memory remain intact.
+- `memories project list` shows the configuration. `memories project disable shop --apply`
+  clears the project's local queue, proposals and index. To change capture scope,
+  review the queue before disabling and re-enabling. `memories hooks uninstall --apply`
+  removes the installed hooks. Disabling capture cannot recall data already sent.
 
 ## First Machine / Writer
 
