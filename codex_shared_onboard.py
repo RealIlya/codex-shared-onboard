@@ -40,7 +40,7 @@ from typing import Iterable
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.7.2"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -1135,8 +1135,9 @@ def command_memories_consume(ctx: Context) -> int:
         store = notes_safe_path(ctx.codex_dir / "shared-memory-notes")
         with notes_lock(store, ctx.apply and store.exists()):
             migrate_guard(ctx)
-            if notes_journal_path(store).exists():
+            if notes_pending(store):
                 raise ValueError("Recover interrupted delivery with memories notes consume --apply first")
+            native_legacy_guard(ctx, native_profile(ctx))
             return consume_memory_snapshot(ctx)
     except (OSError, ValueError) as exc:
         ctx.error(f"Memory snapshot replacement refused: {exc}")
@@ -1220,12 +1221,12 @@ def notes_safe_path(path: Path) -> Path:
     return path
 
 
-def notes_roots(ctx: Context) -> tuple[Path, Path, Path]:
+def notes_roots(ctx: Context) -> tuple[Path, Path]:
     local = notes_safe_path(ctx.codex_dir)
     shared = notes_safe_path(ctx.shared_dir)
     if local.is_relative_to(shared) or shared.is_relative_to(local):
         raise ValueError("Codex and shared roots must be separate, non-overlapping directories")
-    return local / "shared-memory-notes", shared / "memory-notes", local / "memories/extensions/ad_hoc/notes"
+    return local / "shared-memory-notes", shared / "memory-notes"
 
 
 def notes_json(path: Path) -> dict:
@@ -1462,70 +1463,301 @@ def notes_lock(store: Path, apply: bool) -> Iterable[None]:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def notes_read_native_jobs(db_path: Path, shared_dir: Path) -> list[tuple]:
-    wal = Path(str(db_path) + "-wal")
-    scratch = notes_safe_path(Path(tempfile.gettempdir()))
-    protected = (db_path.parent, notes_safe_path(shared_dir))
-    if any(scratch == root or root in scratch.parents for root in protected):
-        raise ValueError("Set TMPDIR/TEMP outside Codex and shared storage before native inspection")
+# Separate native roots and job stores. Merely checking Desktop readiness can
+# create the V2 database, even when V1 is still the selected memory workspace.
+NATIVE_LAYOUTS = {
+    "v1": ("memories", "memories_1.sqlite"),
+    "v2": ("memories_v2", "memories_v2_1.sqlite"),
+}
 
-    def fingerprint() -> list[tuple | None]:
-        result = []
-        for path in (db_path, wal):
-            notes_safe_path(path)
-            try:
-                info = path.stat()
-                if info.st_size > 128 * 1024 * 1024:
-                    raise ValueError("Native memory database/WAL exceeds the 128 MiB inspection limit")
-                result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
-            except FileNotFoundError:
-                result.append(None)
-        return result
 
-    # Even mode=ro may create or update WAL sidecars. Query a private temporary
-    # copy instead; copy committed WAL frames too, so a running job is not hidden.
+@dataclass(frozen=True)
+class NativeProfile:
+    version: str
+    source: str
+    sqlite_home: Path
+    dual_write: bool | None
+    generate: bool | None
+
+    def root(self, ctx: Context) -> Path:
+        return ctx.codex_dir / NATIVE_LAYOUTS[self.version][0]
+
+
+def native_simple_config(text: str) -> dict:
+    """Python 3.10 fallback for simple sections and literal local memory settings."""
+    if "'" * 3 in text or '"' * 3 in text:
+        raise ValueError("Use Python 3.11+ to inspect multiline Codex configuration")
+    data: dict = {"features": {}, "memories": {}}
+    keys = {"features.memories", "memories.version", "memories.dual_write",
+            "memories.generate_memories", "memories.use_memories", "sqlite_home"}
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            header = re.fullmatch(r"\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(?:#.*)?", line)
+            if not header and re.match(r"""\[\s*(?:memories|features|['"](?:memories|features|\\))""", line):
+                raise ValueError("Use Python 3.11+ to inspect complex Codex configuration")
+            section = header[1] if header else "<other>"
+            continue
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = re.sub(r"\s*\.\s*", ".", name.strip())
+        key = f"{section}.{name}" if section else name
+        if key not in keys:
+            if key in data or (section in ("", "features", "memories") and re.search(r"""['"\\]""", name)):
+                raise ValueError("Use Python 3.11+ to inspect inline or quoted Codex configuration")
+            continue
+        match = re.fullmatch(r"""(true|false|'[^']*'|"(?:[^"\\]|\\.)*")\s*(?:#.*)?""", value.strip())
+        table, _, field_name = key.rpartition(".")
+        dest = data[table] if table else data
+        if not match or field_name in dest:
+            raise ValueError(f"Cannot safely inspect {key} in config.toml")
+        literal = match[1]
+        dest[field_name] = literal[1:-1] if literal.startswith("'") else json.loads(literal)
+    return data
+
+
+def native_config(ctx: Context) -> dict:
+    path = notes_safe_path(ctx.codex_dir / "config.toml")
+    info = migrate_lstat(path)
+    if info is None:
+        return {}
+    migrate_regular(path, info)
+    with path.open("rb") as stream:
+        content = stream.read(1024 * 1024 + 1)
+    if len(content) > 1024 * 1024:
+        raise ValueError("Codex config exceeds local inspection limit")
+    try:
+        text = content.decode("utf-8-sig")
+        try:
+            import tomllib
+        except ImportError:
+            config = native_simple_config(text)
+        else:
+            config = tomllib.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Cannot safely parse Codex config.toml. Check TOML syntax or use Python 3.11+") from exc
+    for section, flags in (("features", ("memories",)), ("memories", ("use_memories", "generate_memories", "dual_write"))):
+        table = config.get(section, {})
+        if not isinstance(table, dict) or any(key in table and type(table[key]) is not bool for key in flags):
+            raise ValueError(f"Invalid memory settings under [{section}] in config.toml")
+    return config
+
+
+def native_profile(ctx: Context) -> NativeProfile:
+    config = native_config(ctx)
+    settings = config.get("memories", {})
+    dual = settings.get("dual_write")
+    version = settings.get("version")
+    source = "config"
+    if version is None:
+        # Match the local CLI selection. Desktop and per-session overrides are not on disk.
+        fresh = (config.get("features", {}).get("memories") is True and dual is not False
+                 and not ctx.memories_dir.exists())
+        version = "v2" if fresh else "v1"
+        source = "default"
+    if not isinstance(version, str) or version not in NATIVE_LAYOUTS:
+        raise ValueError("Unknown memories.version in config.toml. Expected v1 or v2")
+    override = config.get("sqlite_home")
+    if override is None and os.environ.get("CODEX_SQLITE_HOME"):
+        env_home = Path(os.environ.get("CODEX_HOME") or default_codex_dir())
+        if notes_safe_path(env_home) != notes_safe_path(ctx.codex_dir):
+            raise ValueError("CODEX_SQLITE_HOME belongs to a different profile. Match CODEX_HOME to --codex-dir "
+                             "or set sqlite_home in this profile's config.toml")
+        override = os.environ["CODEX_SQLITE_HOME"]
+    if override is not None and (not isinstance(override, str) or not Path(override).is_absolute()):
+        raise ValueError("Native inspection requires an absolute sqlite_home or CODEX_SQLITE_HOME")
+    sqlite_home = notes_safe_path(Path(override) if override else ctx.codex_dir)
+    if override and not sqlite_home.is_dir():
+        raise ValueError("Configured native SQLite directory is missing")
+    if sqlite_home.is_relative_to(notes_safe_path(ctx.shared_dir)):
+        raise ValueError("Native SQLite storage must be outside shared storage")
+    return NativeProfile(version, source, sqlite_home, dual, settings.get("generate_memories"))
+
+
+def native_legacy_guard(ctx: Context, profile: NativeProfile) -> None:
+    # A new V1 directory changes the default on an established V2 profile.
+    # Keep archive search/import and old snapshot recovery on blank profiles available.
+    if profile.version == "v2" and (profile.source == "config" or migrate_lstat(profile.root(ctx)) is not None):
+        raise ValueError("Legacy memory directory operations require V1. Use memories sync or notes consume for V2")
+
+
+@dataclass(frozen=True)
+class NativeJob:
+    status: str
+    last_success: int | None = None
+    max_threads: int | None = None
+
+
+def native_db_files(home: Path) -> dict[Path, tuple]:
+    """Fingerprint both recognized databases and their committed WAL inputs together."""
+    if migrate_lstat(home) is None:
+        return {}
+    names = {name for _, name in NATIVE_LAYOUTS.values()}
+    files = {}
+    for path in home.iterdir():
+        if not re.fullmatch(r"memories_.*\.sqlite(?:-wal|-shm|-journal)?", path.name, re.IGNORECASE):
+            continue
+        base, _, suffix = path.name.partition(".sqlite")
+        if base + ".sqlite" not in names or suffix not in ("", "-wal", "-shm", "-journal"):
+            raise ValueError(f"Unrecognized native memory database: {path.name}")
+        info = notes_safe_path(path).lstat()
+        migrate_regular(path, info)
+        if suffix == "-journal" and info.st_size:
+            raise ValueError("Native memory database has a rollback journal. Retry when Codex is idle")
+        if suffix in ("", "-wal"):
+            if info.st_size > 128 * 1024 * 1024:
+                raise ValueError("Native memory database/WAL exceeds the 128 MiB inspection limit")
+            files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if suffix and not (home / (base + ".sqlite")).is_file():
+            raise ValueError(f"Missing native database for sidecar: {path.name}")
+    return files
+
+
+def native_read_job(copied: Path) -> NativeJob:
+    with contextlib.closing(sqlite3.connect(copied, timeout=1)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+        if (not {"kind", "job_key", "status", "finished_at", "last_error"}.issubset(cols)
+                or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()):
+            raise ValueError("Native memory jobs schema unknown")
+        rows = db.execute("SELECT kind,job_key,status,finished_at FROM jobs "
+                          "WHERE kind IS NOT 'memory_stage1' LIMIT 2").fetchall()
+        count = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidation_progress'").fetchone():
+            progress = db.execute("SELECT singleton,max_thread_count FROM consolidation_progress LIMIT 2").fetchall()
+            if len(progress) != 1 or progress[0][0] != 1 or type(progress[0][1]) is not int or progress[0][1] < 0:
+                raise ValueError("Native memory consolidation progress unknown")
+            count = progress[0][1]
+    if not rows:
+        return NativeJob("idle", max_threads=count)
+    kind, key, status, finished = rows[0]
+    if (len(rows) != 1 or (kind, key) != ("memory_consolidate_global", "global")
+            or status not in {"pending", "running", "done", "error"}
+            or (finished is not None and type(finished) is not int)):
+        raise ValueError("Native memory consolidation status unknown")
+    return NativeJob(status, finished if status == "done" else None, count)
+
+
+def native_jobs(ctx: Context, profile: NativeProfile) -> dict[str, NativeJob]:
+    # Even mode=ro may create WAL sidecars. Query private copies, including
+    # committed WAL frames. Recheck both versions so a new store cannot slip in.
+    home = profile.sqlite_home
     for _ in range(3):
-        before = fingerprint()
-        with tempfile.TemporaryDirectory(prefix="codex-notes-inspect-", dir=scratch) as directory:
-            copied = Path(directory) / "snapshot.sqlite"
-            try:
-                shutil.copyfile(db_path, copied)
-                if before[1] is not None:
-                    shutil.copyfile(wal, Path(str(copied) + "-wal"))
-            except FileNotFoundError:
-                continue
-            if before != fingerprint():
-                continue
-            with contextlib.closing(sqlite3.connect(copied, timeout=1)) as db:
-                cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
-                if not {"kind", "job_key", "status", "finished_at", "last_error"}.issubset(cols):
-                    raise ValueError("Native memory jobs schema unknown; delivery blocked")
-                rows = db.execute("SELECT status, finished_at, last_error FROM jobs WHERE kind='memory_consolidate_global' AND job_key='global'").fetchall()
-            if before == fingerprint():
-                return rows
-    raise ValueError("Native memory database changed during inspection; retry while Codex is idle")
+        try:
+            before = native_db_files(home)
+            if not before:
+                return {}
+            scratch = notes_safe_path(Path(tempfile.gettempdir()))
+            if any(scratch.is_relative_to(notes_safe_path(d)) for d in (home, ctx.codex_dir, ctx.shared_dir)):
+                raise ValueError("Set TMPDIR/TEMP outside Codex, SQLite and shared storage before native inspection")
+            with tempfile.TemporaryDirectory(prefix="codex-notes-inspect-", dir=scratch) as directory:
+                for path in before:
+                    shutil.copyfile(notes_safe_path(path), Path(directory) / path.name)
+                if before != native_db_files(home):
+                    continue
+                jobs = {}
+                for version, (_, name) in NATIVE_LAYOUTS.items():
+                    if home / name in before:
+                        try:
+                            jobs[version] = native_read_job(Path(directory) / name)
+                        except (ValueError, sqlite3.Error) as exc:
+                            raise ValueError(f"Cannot verify {name}: {exc}") from exc
+                if before == native_db_files(home):
+                    return jobs
+        except FileNotFoundError:
+            continue
+    raise ValueError("Native memory database changed during inspection. Retry while Codex is idle")
 
 
-def notes_native(ctx: Context) -> dict:
-    memory = notes_safe_path(ctx.memories_dir)
-    for name in ("MEMORY.md", "memory_summary.md", ".git"):
-        notes_safe_path(memory / name)
-    if not all((memory / name).is_file() for name in ("MEMORY.md", "memory_summary.md")) or not (memory / ".git").is_dir():
-        raise ValueError("Native memory is not initialized; let Codex generate local memory first")
+def native_require_idle(jobs: dict[str, NativeJob]) -> None:
+    for version, job in jobs.items():
+        if job.status == "running":
+            raise ValueError(f"Native {version} consolidation is running. Retry while Codex is idle")
+
+
+def native_target(ctx: Context, version: str) -> Path:
+    return ctx.codex_dir / NATIVE_LAYOUTS[version][0] / "extensions/ad_hoc/notes"
+
+
+def native_workspace(ctx: Context, version: str, jobs: dict[str, NativeJob]) -> None:
+    if version not in jobs:
+        raise ValueError(f"Native {version} database missing: {NATIVE_LAYOUTS[version][1]}")
+    memory = notes_safe_path(ctx.codex_dir / NATIVE_LAYOUTS[version][0])
+    notes_safe_path(native_target(ctx, version))
+    summary = notes_safe_path(memory / "memory_summary.md")
+    required = (summary, notes_safe_path(memory / "MEMORY.md")) if version == "v1" else (summary,)
+    if not all(path.is_file() for path in required) or not notes_safe_path(memory / ".git").is_dir():
+        raise ValueError(f"Native {version} memory is not initialized. Let Codex generate local memory first")
+    for path in required:
+        migrate_regular(path, path.lstat())
+    if version == "v2":
+        # The format marker is still "v1" in the V2 writer and readiness check.
+        with summary.open("rb") as stream:
+            data = stream.read(10_000)
+        lines = data.decode("utf-8").splitlines()
+        headings = {"## User Profile", "## User preferences", "## General Tips", "## What's in Memory"}
+        if len(data) >= 10_000 or lines[:1] != ["v1"] or not headings.issubset(line.strip() for line in lines):
+            raise ValueError("Native v2 memory_summary.md is incomplete or unsupported. Let Codex finish consolidation")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    result = subprocess.run(["git", "-C", str(memory), "rev-parse", "--show-toplevel", "--verify", "HEAD"], env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(["git", "-C", str(memory), "rev-parse", "--show-toplevel", "--verify", "HEAD"],
+                            env=env, capture_output=True, text=True, timeout=10)
+    if result.returncode and "dubious ownership" in result.stderr:
+        raise ValueError(f"Git refused access to native {version} memory. Run as the owner of the Codex profile")
     if result.returncode or not result.stdout.splitlines() or Path(result.stdout.splitlines()[0]).resolve() != memory.resolve():
-        raise ValueError("Native memory Git repository is not initialized at the memory root")
-    db_path = notes_safe_path(ctx.codex_dir / "memories_1.sqlite")
-    if not db_path.is_file() or any(p.name != "memories_1.sqlite" for p in ctx.codex_dir.glob("memories_*.sqlite")):
-        raise ValueError("Native memory database schema unavailable/unknown; delivery blocked")
-    for suffix in ("-wal", "-shm"):
-        notes_safe_path(Path(str(db_path) + suffix))
-    rows = notes_read_native_jobs(db_path, ctx.shared_dir)
-    if len(rows) > 1 or (rows and rows[0][0] not in {"pending", "running", "done", "error"}):
-        raise ValueError("Native consolidation status unknown; delivery blocked")
-    return {"status": rows[0][0] if rows else "idle", "last_success": rows[0][1] if rows and rows[0][0] == "done" else None}
+        raise ValueError(f"Native {version} memory Git repository is not initialized at the memory root")
+
+
+def notes_native(ctx: Context, profile: NativeProfile, version: str) -> None:
+    if native_profile(ctx) != profile:
+        raise ValueError("Native memory settings changed during delivery. Repeat the preview")
+    jobs = native_jobs(ctx, profile)
+    native_require_idle(jobs)
+    native_workspace(ctx, version, jobs)
+    if native_profile(ctx) != profile:
+        raise ValueError("Native memory settings changed during inspection. Repeat the preview")
+
+
+def native_status(ctx: Context, profile: NativeProfile) -> None:
+    jobs = native_jobs(ctx, profile)
+    selected = jobs.get(profile.version, NativeJob("missing"))
+    v1, v2 = (jobs.get(version, NativeJob("missing")) for version in NATIVE_LAYOUTS)
+    dual = str(profile.dual_write).lower() if profile.dual_write is not None else "unset"
+    generate = str(profile.generate).lower() if profile.generate is not None else "unset"
+    ctx.info(f"memory_native version={profile.version} selection={profile.source} dual_write={dual} "
+             f"generate_memories={generate} v1={v1.status} v2={v2.status} "
+             f"v1_max_threads={v1.max_threads} v2_max_threads={v2.max_threads} "
+             f"target={native_target(ctx, profile.version)}")
+    ctx.info(f"memory_notes native_job={selected.status} last_success={selected.last_success} incorporation=unverified")
+    native_require_idle(jobs)
+    native_workspace(ctx, profile.version, jobs)
+
+
+def notes_ledger(store: Path, version: str) -> Path:
+    # Keep pre-0.7.2 receipts and journals in place. The path, never a value
+    # from the journal, pins crash recovery to its original workspace.
+    return store if version == "v1" else notes_safe_path(store / "native-v2")
+
+
+def notes_pending(store: Path) -> str | None:
+    pending = [v for v in NATIVE_LAYOUTS if notes_journal_path(notes_ledger(store, v)).exists()]
+    if len(pending) > 1:
+        raise ValueError("Multiple pending native deliveries. Inspect the local journals before recovering")
+    return pending[0] if pending else None
+
+
+def notes_history(store: Path) -> dict[str, dict]:
+    """Check all delivered revisions, including receipts from an inactive workspace."""
+    histories = {v: notes_receipts(notes_ledger(store, v)) for v in NATIVE_LAYOUTS}
+    first, second = histories.values()
+    for key in first.keys() & second.keys():
+        a, b = first[key], second[key]
+        if a["record"]["origin_id"] != b["record"]["origin_id"] or any(x != y for x, y in zip(a["chain"], b["chain"])):
+            raise ValueError(f"Native receipt histories conflict: {key}")
+    return histories
 
 
 def notes_journal_path(store: Path) -> Path:
@@ -1592,36 +1824,59 @@ def notes_deliver(store: Path, target_dir: Path, changes: dict[str, bytes]) -> N
         raise
 
 
-def notes_inspect(ctx: Context) -> dict:
-    store, shared, targets = notes_roots(ctx)
+def notes_all_receipts(histories: dict[str, dict]) -> dict:
+    latest = {}
+    for receipts in histories.values():
+        for key, entry in receipts.items():
+            if key not in latest or len(entry["chain"]) > len(latest[key]["chain"]):
+                latest[key] = entry
+    return latest
+
+
+def notes_inspect(ctx: Context, version: str | None = None) -> dict:
+    store, shared = notes_roots(ctx)
     own = notes_chains(store / "records", notes_identity(store))
     published = notes_shared(shared)
     combined = notes_merge(own, published)
-    receipts = notes_receipts(store)
-    missing = []
-    for key, entry in receipts.items():
-        target = notes_target(store, targets, f"shared-{key}.md")
-        if not target.exists():
-            missing.append(key)
-        elif notes_hash(target.read_bytes()) != entry["rendered_digest"]:
-            raise ValueError(f"Local managed note edited: {target}")
+    histories = notes_history(store)
+    latest = notes_all_receipts(histories)
+    for key, entry in latest.items():
         chain = combined.get(key, [])
+        if chain and len(chain) < len(entry["chain"]):
+            raise ValueError(f"Shared history is older than a native receipt. Wait for sync: {key}")
         if chain and (chain[0]["origin_id"] != entry["record"]["origin_id"] or any(r["digest"] != d for r, d in zip(chain, entry["chain"]))):
             raise ValueError(f"Shared history conflicts with receipt: {key}")
-    return {"own": own, "published": published, "combined": combined, "receipts": receipts, "missing": missing}
+    missing = []
+    for layout, records in histories.items():
+        if version and layout != version:
+            continue
+        for key, entry in records.items():
+            target = notes_target(store, native_target(ctx, layout), f"shared-{key}.md")
+            if not target.exists():
+                missing.append(key)
+            elif notes_hash(target.read_bytes()) != entry["rendered_digest"]:
+                raise ValueError(f"Local managed note edited: {target}")
+    return {"own": own, "published": published, "combined": combined,
+            "receipts": histories[version] if version else latest, "missing": missing}
 
 
 def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
     try:
         auto_status(ctx)
         archive_status(ctx)
-        store, _, _ = notes_roots(ctx)
-        pending = notes_journal_path(store).exists()
+        store, _ = notes_roots(ctx)
+        pending = notes_pending(store)
         if pending:
-            ctx.info("memory_notes recovery_pending=True incorporation=unverified")
-            ctx.warn("Interrupted note delivery; run memories notes consume --apply while Codex is idle to recover")
+            ctx.info(f"memory_notes recovery_pending=True version={pending} incorporation=unverified")
+            ctx.warn("Interrupted note delivery. Run memories notes consume --apply while Codex is idle to recover")
             return 0 if doctor else 1
-        state = notes_inspect(ctx)
+        profile = None
+        try:
+            profile = native_profile(ctx)
+            native_status(ctx, profile)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            ctx.warn(f"Native delivery blocked: {exc}")
+        state = notes_inspect(ctx, profile.version if profile else None)
         ctx.info(f"memory_notes local={len(state['own'])} published={len(state['published'])} delivered={len(state['receipts'])} missing={len(state['missing'])} recovery_pending=False incorporation=unverified")
         if not doctor:
             for key in sorted(set(state["combined"]) | set(state["receipts"])):
@@ -1633,12 +1888,7 @@ def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
                 delivered = receipt["record"]["revision"] if receipt else 0
                 file_status = "missing" if key in state["missing"] else ("present" if receipt else "not-delivered")
                 ctx.info(f"note={record['project']}/{record['record_id']} origin={record['origin_id']} local_revision={len(own)} published_revision={len(published)} delivered_revision={delivered} file={file_status} incorporation=unverified")
-        try:
-            native = notes_native(ctx)
-            ctx.info(f"memory_notes native_job={native['status']} last_success={native['last_success']} incorporation=unverified")
-        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-            ctx.warn(str(exc))
-        return 1 if pending and not doctor else 0
+        return 0
     except (OSError, ValueError, sqlite3.Error) as exc:
         if doctor:
             ctx.warn(f"memory_notes conflict/unavailable: {exc}")
@@ -1649,33 +1899,35 @@ def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
 
 def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
     try:
-        store, shared, targets = notes_roots(ctx)
+        store, shared = notes_roots(ctx)
         # Path/schema preflight happens before the lock creates local state.
         migrate_guard(ctx)
-        if args.notes_command == "consume":
-            notes_safe_path(targets)
-        pending = notes_journal_path(store).exists()
-        if pending:
-            if args.notes_command != "consume" or not ctx.apply:
-                raise ValueError("Pending transaction: run memories notes consume --apply to recover first")
-            native = notes_native(ctx)
-            if native["status"] == "running":
-                raise ValueError("Native consolidation is running; wait before recovery")
-            with notes_lock(store, True):
-                notes_recover(store, targets)
-            ctx.info("Recovered interrupted delivery; rerun consume to deliver new revisions")
-            return 0
-        state = notes_inspect(ctx)
         action = args.notes_command
-        if action == "consume":
-            native = notes_native(ctx)
-            if native["status"] == "running":
-                raise ValueError("Native consolidation is running; deliver only while Codex sessions are idle")
+        pending = notes_pending(store)
+        if pending and (action != "consume" or not ctx.apply):
+            raise ValueError("Pending transaction: run memories notes consume --apply to recover first")
+        profile = native_profile(ctx) if action == "consume" else None
+        version = (pending or profile.version) if profile else None
+        if profile:
+            ledger = notes_ledger(store, version)
+            targets = native_target(ctx, version)
+            notes_native(ctx, profile, version)
+            ctx.info(f"native_delivery version={version} target={targets}")
+        if pending:
+            with notes_lock(store, True):
+                migrate_guard(ctx)
+                if notes_pending(store) != pending:
+                    raise ValueError("Pending transaction changed. Retry recovery")
+                notes_native(ctx, profile, version)
+                notes_recover(ledger, targets)
+            ctx.info("Recovered interrupted delivery. Rerun consume to deliver new revisions")
+            return 0
+        notes_inspect(ctx, version)
         with notes_lock(store, ctx.apply):
             migrate_guard(ctx)
-            if notes_journal_path(store).exists():
-                raise ValueError("Pending transaction appeared; recover before retrying")
-            state = notes_inspect(ctx)
+            if notes_pending(store):
+                raise ValueError("Pending transaction appeared. Recover before retrying")
+            state = notes_inspect(ctx, version)
             if action == "add":
                 if not notes_slug(args.project) or not notes_slug(args.record_id):
                     raise ValueError("Project and record ID must be lowercase portable slugs (1-64 characters)")
@@ -1727,7 +1979,7 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     if allowed is not None and allowed.get(key) != record["digest"]:
                         continue
                     previous = receipts.get(key)
-                    target = notes_target(store, targets, f"shared-{key}.md")
+                    target = notes_target(ledger, targets, f"shared-{key}.md")
                     if previous and previous["record"]["revision"] >= record["revision"]:
                         continue
                     if previous is None and target.exists():
@@ -1740,7 +1992,7 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     next_receipts = dict(receipts)
                     next_receipts[key] = {"record": {k: v for k, v in record.items() if k != "body"}, "chain": [r["digest"] for r in chain], "rendered_digest": notes_hash(rendered)}
                     candidate = {**changes, target.name: rendered, "receipts.json": notes_bytes({"schema_version": 2, "records": next_receipts})}
-                    if len(notes_transaction_data(store, targets, candidate)) > NOTE_JSON_LIMIT:
+                    if len(notes_transaction_data(ledger, targets, candidate)) > NOTE_JSON_LIMIT:
                         if not selected:
                             raise ValueError("Even one note plus receipt history exceeds the 8 MiB transaction limit; delivery refused")
                         break
@@ -1750,12 +2002,11 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     ctx.plan(f"deliver note {record['project']}/{record['record_id']} revision={record['revision']} incorporation=unverified")
                 if changes:
                     if ctx.apply:
-                        if notes_native(ctx)["status"] == "running":
-                            raise ValueError("Native consolidation started; retry while Codex is idle")
+                        notes_native(ctx, profile, version)
                         if getattr(args, "delivery_digests", None) is not None:
-                            auto_deliver(ctx, store, targets, changes, args.delivery_digests)
+                            auto_deliver(ctx, ledger, targets, changes, args.delivery_digests)
                         else:
-                            notes_deliver(store, targets, changes)
+                            notes_deliver(ledger, targets, changes)
                 ctx.info(f"Delivery batch selected={selected} remaining={len(pending) - selected}")
                 if selected < len(pending):
                     ctx.info("Repeat memories notes consume --apply to deliver the remaining notes")
@@ -1827,7 +2078,7 @@ AUTO_SKIP = re.compile(
 
 
 def auto_root(ctx: Context) -> Path:
-    store, _, _ = notes_roots(ctx)
+    store, _ = notes_roots(ctx)
     root = notes_safe_path(store / "automation")
     if any((p / ".stfolder").exists() for p in (root, *root.parents)):
         raise ValueError("Keep the local collection queue outside Syncthing folders")
@@ -2898,14 +3149,14 @@ def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path
 
 
 def auto_sync(ctx: Context, native: bool) -> None:
-    store, shared, _ = notes_roots(ctx)
+    store, shared = notes_roots(ctx)
     with auto_database(ctx) as db:
         if db is None or not db.execute("SELECT 1 FROM projects").fetchone():
             ctx.info("No projects enabled for memory exchange")
             return
     delivery = {}
     with notes_lock(store, ctx.apply):
-        if notes_journal_path(store).exists():
+        if notes_pending(store):
             raise ValueError("Interrupted native delivery. Recover with memories notes consume --apply first")
         auto_recover_publication(ctx, store, shared)
         own = notes_chains(store / "records", notes_identity(store))
@@ -2918,7 +3169,7 @@ def auto_sync(ctx: Context, native: bool) -> None:
         for key in sorted(conflicts):
             ctx.error(f"Two origins claim record {key}. Keeping its previous index; reconcile the owners.")
         combined = notes_merge(own, published)
-        for key, entry in notes_receipts(store).items():
+        for key, entry in notes_all_receipts(notes_history(store)).items():
             if key in conflicts:
                 continue
             chain = combined.get(key, [])
@@ -3610,32 +3861,21 @@ def migrate_copy(tree: MigrationTree, destination: Path) -> MigrationTree:
 def migrate_check_deliveries(ctx: Context, files: dict[str, str]) -> None:
     # A previously delivered record must still match its local receipt. Do not
     # turn a new layout into a silent rollback of post-0.4 source-note history.
-    store, _, _ = notes_roots(ctx)
+    store, _ = notes_roots(ctx)
     for key, entry in notes_receipts(store).items():
         if files.get(f"{MIGRATE_NOTES}shared-{key}.md") != entry["rendered_digest"]:
             raise ValueError("Selected memory would invalidate a native delivery receipt. Reconcile the note first")
 
 
-def migrate_idle(ctx: Context) -> None:
-    store, _, _ = notes_roots(ctx)
-    if notes_journal_path(store).exists() or notes_safe_path(auto_root(ctx) / "publishing.json").exists():
+def migrate_idle(ctx: Context, *, recovering: bool = False) -> None:
+    store, _ = notes_roots(ctx)
+    if notes_pending(store) or notes_safe_path(auto_root(ctx) / "publishing.json").exists():
         raise ValueError("Recover pending native delivery or publication before migration")
-    # notes_native requires a real memory root. For old junctions inspect the
-    # local job database directly, never running Git in a synchronized tree.
-    db_path = notes_safe_path(ctx.codex_dir / "memories_1.sqlite")
-    if any(p.name != db_path.name for p in ctx.codex_dir.glob("memories_*.sqlite")):
-        raise ValueError("Unrecognized native memory database version. Migration paused")
-    if db_path.exists():
-        migrate_regular(db_path, db_path.lstat())
-        for suffix in ("-wal", "-shm", "-journal"):
-            path = notes_safe_path(Path(str(db_path) + suffix))
-            if path.exists():
-                migrate_regular(path, path.lstat())
-                if suffix == "-journal" and path.stat().st_size:
-                    raise ValueError("Native memory database is busy. Retry after Codex is idle")
-        rows = notes_read_native_jobs(db_path, ctx.shared_dir)
-        if len(rows) > 1 or (rows and rows[0][0] not in {"pending", "done", "error"}):
-            raise ValueError("Native memory consolidation is running or its state is unknown. Retry when idle")
+    # V1 may be an old junction. Only inspect the local job stores here.
+    profile = native_profile(ctx)
+    if not recovering:
+        native_legacy_guard(ctx, profile)
+    native_require_idle(native_jobs(ctx, profile))
 
 
 MIGRATE_SNAPSHOT_ID = re.compile(r"[0-9]{8}-[0-9]{6}(?:-[1-9][0-9]*)?")
@@ -3757,62 +3997,20 @@ def migrate_verify_snapshot(path: Path, files: dict[str, str]) -> dict:
     return manifest
 
 
-def migrate_config_flags(text: str) -> tuple[bool | None, bool | None, bool | None]:
-    """Read local Codex memory flags, leaving ambiguous Python 3.10 input unknown."""
-    try:
-        import tomllib
-    except ImportError:
-        # This fallback covers unquoted sections and keys on Python 3.10.
-        # Multiline strings may contain lines that resemble real settings.
-        if "'" * 3 in text or '"' * 3 in text:
-            return None, None, None
-        fields = {}
-        section = ""
-        keys = {("features", "memories"), ("memories", "use_memories"),
-                ("memories", "generate_memories")}
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("["):
-                match = re.fullmatch(r"\[([a-zA-Z0-9_.-]+)\]\s*(?:#.*)?", line)
-                section = match[1] if match else "<other>"
-                continue
-            match = re.fullmatch(r"(memories|use_memories|generate_memories)\s*=\s*(true|false)\s*(?:#.*)?", line)
-            if match and (section, match[1]) in keys:
-                key = section, match[1]
-                if key in fields:
-                    return None, None, None
-                fields[key] = match[2] == "true"
-        return (fields.get(("features", "memories")), fields.get(("memories", "use_memories")),
-                fields.get(("memories", "generate_memories")))
-
-    config = tomllib.loads(text)
-
-    def flag(section: str, name: str) -> bool | None:
-        table = config.get(section)
-        value = table.get(name) if isinstance(table, dict) else None
-        return value if type(value) is bool else None
-
-    return flag("features", "memories"), flag("memories", "use_memories"), flag("memories", "generate_memories")
-
-
 def migrate_role(ctx: Context) -> str:
     role = "unknown"
     try:
-        config = notes_safe_path(ctx.codex_dir / "config.toml")
-        if path_exists_or_link(config):
-            migrate_regular(config, config.lstat())
-            with config.open("rb") as stream:
-                content = stream.read(1024 * 1024 + 1)
-            if len(content) > 1024 * 1024:
-                raise ValueError("Codex config exceeds local inspection limit")
-            feature, use, generate = migrate_config_flags(content.decode("utf-8"))
-            if feature is False or (use is False and generate is False):
-                role = "disabled"
-            elif generate is True:
-                role = "writer"
-            elif generate is False and use is True:
-                role = "reader"
-    except (OSError, ValueError, RecursionError):
+        config = native_config(ctx)
+        feature = config.get("features", {}).get("memories")
+        use = config.get("memories", {}).get("use_memories")
+        generate = config.get("memories", {}).get("generate_memories")
+        if feature is False or (use is False and generate is False):
+            role = "disabled"
+        elif generate is True:
+            role = "writer"
+        elif generate is False and use is True:
+            role = "reader"
+    except (OSError, ValueError):
         ctx.warn("Could not determine local memory role from the Codex config")
 
     try:
@@ -4480,7 +4678,7 @@ def migrate_restore_plan(ctx: Context, run: Path, info: dict, *, interrupted: bo
 def migrate_restore(ctx: Context, phase: str, ref: dict, info: dict) -> None:
     run = notes_safe_path(migrate_root(ctx) / ref["id"])
     interrupted = phase != "ready"
-    migrate_idle(ctx)
+    migrate_idle(ctx, recovering=interrupted)
     # A peer may remove the target while the original link is parked. Never
     # recreate a synchronized folder or leave the profile on a dangling link.
     local = interrupted and info["kind"] in ("junction", "symlink") and (
@@ -5798,7 +5996,7 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
     ctx.codex_dir = notes_safe_path(ctx.codex_dir)
     ctx.shared_dir = notes_safe_path(ctx.shared_dir)
     request = migrate_request(ctx, args)
-    store, _, _ = notes_roots(ctx)
+    store, _ = notes_roots(ctx)
     root = migrate_root(ctx)
     with contextlib.ExitStack() as locks:
         phase, previous, receipt = migrate_history(ctx)
@@ -6569,7 +6767,11 @@ def tool_path(name: str) -> str | None:
 
 
 def print_memory_diagnostics(ctx: Context) -> None:
-    local_memories = ctx.memories_dir
+    try:
+        local_memories = native_profile(ctx).root(ctx)
+    except (OSError, ValueError):
+        # command_notes_status reports the configuration problem separately.
+        local_memories = ctx.memories_dir
     shared_memories = ctx.shared_memories_dir
     published_current = ctx.published_current_dir
 
@@ -6586,7 +6788,7 @@ def print_memory_diagnostics(ctx: Context) -> None:
         ctx.warn("Local memories is link-like but does not resolve to legacy shared memories.")
     elif local_memories.is_dir():
         print(f"memories_local=real path={local_memories}")
-        if shared_memories.exists() and not published_current.exists():
+        if local_memories == ctx.memories_dir and shared_memories.exists() and not published_current.exists():
             ctx.warn(f"Local memories are not linked to legacy shared memories: {local_memories}")
     else:
         print(f"memories_local=invalid path={local_memories}")
@@ -6862,6 +7064,148 @@ def self_test_memory_notes(root: Path) -> None:
     assert_true("note=cedar/accounting" in status and "delivered_revision=1" in status, "status must identify each delivered record and revision")
     fail(b, "notes", "add", str(note), "--project", "cedar", "--id", "copy", "--apply")
 
+
+    # memory/status can initialize a second, empty job database on a V1 profile.
+    mixed = root / "mixed"
+    initialize(mixed)
+    v2_db = mixed / "memories_v2_1.sqlite"
+    with contextlib.closing(sqlite3.connect(mixed / "memories_1.sqlite")) as db, db:
+        db.execute("UPDATE jobs SET status='pending'")
+    with contextlib.closing(sqlite3.connect(v2_db)) as db, db:
+        db.execute("CREATE TABLE jobs(kind TEXT, job_key TEXT, status TEXT, finished_at INTEGER, last_error TEXT)")
+        db.execute("CREATE TABLE consolidation_progress(singleton INTEGER PRIMARY KEY, max_thread_count INTEGER)")
+        db.execute("INSERT INTO consolidation_progress VALUES(1, 0)")
+    before_mixed = tree(mixed)
+    status = ok(mixed, "status")
+    assert_true("version=v1" in status and "v1=pending v2=idle" in status and "v2_max_threads=0" in status,
+                f"empty V2 database must leave V1 selected: {status}")
+    ok(mixed, "notes", "consume")
+    assert_true(tree(mixed) == before_mixed, "inspecting both native databases must leave no sidecars")
+    validations = []
+
+    def switch_during_validation(ctx: Context, version: str, jobs: dict[str, NativeJob]) -> None:
+        check_workspace(ctx, version, jobs)
+        validations.append(version)
+        if len(validations) == 2:
+            (mixed / "config.toml").write_text('[memories]\nversion="v2"\n', encoding="utf-8")
+
+    check_workspace = native_workspace
+    with patch(f"{__name__}.native_workspace", side_effect=switch_during_validation):
+        fail(mixed, "notes", "consume", "--apply")
+    assert_true(validations == ["v1", "v1"] and not list(mixed.rglob("shared-*.md")),
+                "a config switch during the final native inspection must cancel delivery")
+    (mixed / "config.toml").unlink()
+    ok(mixed, "notes", "consume", "--apply")
+    v1_note = next((mixed / "memories/extensions/ad_hoc/notes").glob("shared-*.md"))
+    assert_true(not (mixed / "memories_v2").exists(), "a database alone must not create a V2 workspace")
+    v1_files = tree(mixed / "memories")
+    v1_ledger = (mixed / "shared-memory-notes/receipts.json").read_bytes()
+
+    # V2 generates a bounded summary with a v1 format marker, without a MEMORY.md index.
+    fresh = root / "fresh-v2"
+    initialize(fresh)
+    fresh_config = fresh / "config.toml"
+    v2 = fresh / "memories_v2"
+    (fresh / "memories").rename(v2)
+    (fresh / "memories_1.sqlite").rename(fresh / v2_db.name)
+    (v2 / "MEMORY.md").unlink()
+    (v2 / "raw_memories.md").unlink()
+    summary = b"v1\n## User Profile\n## User preferences\n## General Tips\n## What's in Memory\n"
+    (v2 / "memory_summary.md").write_bytes(summary)
+    config = mixed / "config.toml"
+    config.write_text('[memories]\nversion="v2"\n', encoding="utf-8")
+    incomplete = tree(mixed)
+    fail(mixed, "notes", "consume", "--apply")
+    assert_true(tree(mixed) == incomplete, "no fallback to V1 while V2 is uninitialized")
+    shutil.copytree(v2, mixed / "memories_v2")
+    config.write_text("[memories]\ndual_write=true\n", encoding="utf-8")
+    ok(mixed, "notes", "consume", "--apply")
+    assert_true(not list((mixed / "memories_v2").rglob("shared-*.md")), "dual write keeps the V1 read target")
+    config.write_text('[memories]\nversion="v2"\ndual_write=true\n', encoding="utf-8")
+    ok(mixed, "notes", "consume", "--apply")
+    v2_note = next((mixed / "memories_v2/extensions/ad_hoc/notes").glob("shared-*.md"))
+    assert_true(v2_note.read_bytes() == v1_note.read_bytes() and tree(mixed / "memories") == v1_files
+                and (mixed / "shared-memory-notes/receipts.json").read_bytes() == v1_ledger,
+                "V2 cutover preserves V1 receipts and original notes")
+    repeated = tree(mixed)
+    ok(mixed, "notes", "consume", "--apply")
+    assert_true(repeated == tree(mixed), "V2 delivery must be idempotent")
+    feature = "[features]\nmemories = true\n"
+    assert_true("version=v1" in ok(fresh, "status"), "the CLI does not auto-select V2 with the feature off")
+    fresh_config.write_text(feature, encoding="utf-8")
+    assert_true("version=v2" in ok(fresh, "status"), "enabled fresh profiles select the V2 workspace")
+    for settings in ('dual_write=false', 'version="v1"', 'version="v3"', 'dual_write="yes"'):
+        fresh_config.write_text(f"{feature}[memories]\n{settings}\n", encoding="utf-8")
+        before_failure = tree(fresh)
+        fail(fresh, "notes", "consume", "--apply")
+        assert_true(tree(fresh) == before_failure, "unknown or unavailable target must not be guessed")
+    fresh_config.write_text(feature, encoding="utf-8")
+    assert_true(native_simple_config('memories . version = "v2"\nfeatures . memories = false\n')
+                == {"features": {"memories": False}, "memories": {"version": "v2"}},
+                "Python 3.10 must respect explicit TOML dotted keys")
+    separate = root / "sqlite-home"
+    separate.mkdir()
+    (fresh / v2_db.name).rename(separate / v2_db.name)
+    env = {**os.environ, "CODEX_SQLITE_HOME": str(separate)}
+    with patch.object(os, "environ", {**env, "CODEX_HOME": str(mixed)}):
+        fail(fresh, "notes", "consume", "--apply")
+    with patch.object(os, "environ", {**env, "CODEX_HOME": str(fresh)}):
+        ok(fresh, "notes", "consume")
+    fresh_config.write_text(f"sqlite_home = {json.dumps(str(separate))}\n{feature}", encoding="utf-8")
+    with patch.object(os, "environ", {**os.environ, "CODEX_SQLITE_HOME": str(shared)}):
+        ok(fresh, "notes", "consume")
+    fresh_config.write_text(feature, encoding="utf-8")
+    fail(fresh, "notes", "consume", "--apply")
+    (separate / v2_db.name).rename(fresh / v2_db.name)
+    (v2 / "memory_summary.md").write_bytes(b"v1\n## User Profile\n")
+    fail(fresh, "notes", "consume", "--apply")
+    (v2 / "memory_summary.md").write_bytes(summary)
+    fail(fresh, "link", "--apply")
+    assert_true(not (fresh / "memories").exists(), "legacy links must not switch a V2 profile back to V1")
+    project_root = root / "v2-project"
+    project_root.mkdir()
+    ok(fresh, "project", "enable", "cedar", "--root", str(project_root), "--receive-only", "--apply")
+    ok(fresh, "sync", "--native", "--apply")
+    assert_true(not (fresh / "memories").exists() and (v2 / "memory_summary.md").read_bytes() == summary,
+                "native delivery must only create source notes in a V2 profile")
+    fresh_note = next(v2.rglob("shared-*.md"))
+    fresh_note.unlink()
+    ok(fresh, "notes", "consume", "--apply")
+    assert_true(not fresh_note.exists() and "missing=1" in ok(fresh, "status"), "respect V2 deletion receipts")
+
+    # A journal belongs to the original destination even after a config change.
+    v2_store = mixed / "shared-memory-notes/native-v2"
+    journal_v2 = v2_store / "transactions/pending.json"
+    journal_v2.write_bytes(notes_transaction_data(v2_store, v2_note.parent, {v2_note.name: b"interrupted"}))
+    v2_note.write_bytes(b"interrupted")
+    config.write_text('[memories]\nversion="v1"\n', encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(v2_db)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("INSERT INTO jobs VALUES ('memory_consolidate_global','global','running',NULL,NULL)")
+        db.commit()
+        fail(mixed, "notes", "consume", "--apply")
+        assert_true(journal_v2.exists() and v2_note.read_bytes() == b"interrupted",
+                    "even a V2 job visible only in WAL blocks recovery")
+        db.execute("UPDATE jobs SET status='done'")
+    ok(mixed, "notes", "consume", "--apply")
+    assert_true(not journal_v2.exists() and v2_note.read_bytes() == v1_note.read_bytes()
+                and tree(mixed / "memories") == v1_files, "recovery must not retarget an interrupted V2 delivery")
+    for unexpected in ("memories_2.sqlite", "memories_v3_1.sqlite", v2_db.name + "-journal"):
+        bad = mixed / unexpected
+        bad.write_bytes(b"unsupported")
+        unchanged = tree(mixed)
+        fail(mixed, "notes", "consume", "--apply")
+        assert_true(tree(mixed) == unchanged, "unrecognized databases and active journals block writes")
+        bad.unlink()
+    with contextlib.closing(sqlite3.connect(v2_db)) as db, db:
+        db.execute("UPDATE jobs SET status='unknown'")
+    fail(mixed, "notes", "consume", "--apply")
+    with contextlib.closing(sqlite3.connect(v2_db)) as db, db:
+        db.execute("DROP TABLE jobs")
+    fail(mixed, "notes", "consume", "--apply")
+    print("self-test: native V1, V2, mixed profiles and pinned recovery PASS")
+
     source.write_text("Accounting revised; threshold 45.\n", encoding="utf-8")
     ok(a, *add, "--apply")
     ok(a, "notes", "publish", "--apply")
@@ -6876,6 +7220,25 @@ def self_test_memory_notes(root: Path) -> None:
     ok(b, "notes", "consume", "--apply")
     assert_true(not note.exists(), "pruned notes must not be resurrected by repeated delivery")
     assert_true("missing" in ok(b, "status"), "status must report pruned notes")
+
+    # A lagging transport must not roll back a fact on the first V2 delivery.
+    second = next(shared.rglob("2.json"))
+    second_data = second.read_bytes()
+    second.unlink()
+    shutil.copytree(v2, b / "memories_v2")
+    shutil.copyfile(fresh / v2_db.name, b / v2_db.name)
+    setting = b / "config.toml"
+    setting.write_text('[memories]\nversion="v2"\n', encoding="utf-8")
+    stale = tree(b)
+    fail(b, "notes", "consume", "--apply")
+    assert_true(tree(b) == stale, "an older chain cannot seed a different version")
+    second.write_bytes(second_data)
+    ok(b, "notes", "consume", "--apply")
+    assert_true("threshold 45" in next((b / "memories_v2").rglob("shared-*.md")).read_text(),
+                "the current revision is deliverable after the transport catches up")
+    setting.unlink()
+    ok(b, "notes", "consume", "--apply")
+    assert_true(not note.exists(), "switching back must still respect the V1 deletion receipt")
 
     # Reject the whole batch before changing unrelated valid records.
     record_files = sorted(shared.rglob("2.json"))
@@ -7620,7 +7983,8 @@ def self_test_automatic_memory(root: Path) -> None:
         run(b, "project", "disable", "shop", "--apply")
         return consume(ctx, args)
 
-    with patch(f"{__name__}.notes_native", return_value={"status": "idle"}):
+    (b / "local/config.toml").write_text('[memories]\nversion="v1"\n', encoding="utf-8")
+    with patch(f"{__name__}.notes_native"):
         with patch(f"{__name__}.command_memory_notes", side_effect=revoke):
             run(b, "sync", "--native", "--apply", success=False)
         assert_true(not (b / "local/memories").exists(), "revoke during delivery prevents any native writes")
@@ -8227,6 +8591,18 @@ def self_test_migrate(root: Path) -> None:
                     and migrate_scan(active).digest == old.digest, "original link and native memory survive")
         assert_true(not invoke("project", "list").strip() and not invoke("review").strip(), "no residual permission")
 
+    # Run the legacy link flow with both modern job databases present.
+    first_db, next_db = profile / "memories_1.sqlite", profile / "memories_v2_1.sqlite"
+    for path in (first_db, next_db):
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE jobs(kind TEXT, job_key TEXT, status TEXT, finished_at INTEGER, last_error TEXT)")
+    with contextlib.closing(sqlite3.connect(next_db)) as db, db:
+        db.execute("INSERT INTO jobs VALUES ('memory_consolidate_global','global','running',NULL,NULL)")
+    assert_true("running" in migrate(*project, "--apply", success=False) and is_link_like_path(ctx.memories_dir)
+                and not (profile / "shared-memory-notes").exists(), "busy V2 must preserve the original junction")
+    with contextlib.closing(sqlite3.connect(next_db)) as db, db:
+        db.execute("DELETE FROM jobs")
+    original_dbs = [path.read_bytes() for path in (first_db, next_db)]
     output = migrate(*project, "--use-model")
     assert_true("role=reader" in output and "The store allows" not in output, "preview reports metadata only")
     migrate("--source", "../outside", success=False)
@@ -8240,6 +8616,10 @@ def self_test_migrate(root: Path) -> None:
     (automation / "state.sqlite3").touch()
     assert_true(not invoke("project", "list").strip(), "empty v0 database after interrupted first startup")
     migrate(*project, "--apply")
+    assert_true([path.read_bytes() for path in (first_db, next_db)] == original_dbs,
+                "migrating a V1 junction must preserve both job databases")
+    first_db.unlink()
+    next_db.unlink()
     phase, ref, receipt = migrate_history(ctx)
     backup = migrate_root(ctx) / ref["id"] / "backup"
     assert_true(phase == "ready" and not is_link_like_path(ctx.memories_dir) and
@@ -9789,6 +10169,7 @@ def main(argv: list[str] | None = None) -> int:
                 store = notes_safe_path(ctx.codex_dir / "shared-memory-notes")
                 with notes_lock(store, ctx.apply and store.exists()):
                     migrate_guard(ctx)
+                    native_legacy_guard(ctx, native_profile(ctx))
                     action = {"adopt": command_memories_adopt, "link": command_memories_link,
                               "publish": command_memories_publish}[args.memories_command]
                     return action(ctx)
@@ -9798,7 +10179,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.memories_command == "consume":
             return command_memories_consume(ctx)
     if args.command == "self-test":
-        return command_self_test()
+        # Temporary test profiles never inherit an operator's native database override.
+        sqlite_home = os.environ.pop("CODEX_SQLITE_HOME", None)
+        try:
+            return command_self_test()
+        finally:
+            if sqlite_home is not None:
+                os.environ["CODEX_SQLITE_HOME"] = sqlite_home
 
     ctx.error(f"Unknown command: {args.command}")
     return 2

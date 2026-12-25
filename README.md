@@ -263,18 +263,42 @@ the tool cannot identify contradictions between differently named records.
 
 Requirements and safety:
 
-- Consume requires already generated `MEMORY.md` and `memory_summary.md`, a real
-  local memory Git repository, and a recognized native `memories_1.sqlite` jobs
-  schema (validated against Codex 0.154.0). The tool does not initialize native
-  memory or change its Git history. Legacy live links are refused.
+- Starting in 0.7.2, `memories status` and `doctor` show the target estimated from
+  the local profile, the consolidation job in each database and the V2 thread
+  high-water mark when available. Checking [Desktop readiness](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/app-server/src/request_processors/memory_status.rs)
+  can create an empty `memories_v2_1.sqlite` on a V1 device.
+- `notes consume`, `sync --native` and `daemon --native` select one target using
+  [Codex memory settings](https://learn.chatgpt.com/docs/customization/memories).
+  An explicit `[memories]` setting of `version = "v1"` or `version = "v2"` wins.
+  Otherwise an existing `memories/` directory or `dual_write = false` keeps V1.
+  A fresh profile with the memory feature enabled defaults to V2. Codex can
+  warm up both versions in parallel. Shared delivers to the selected version
+  only. Check the preview if Desktop or a session overrides the local settings.
+- V1 needs a local `memories/` with `MEMORY.md`, `memory_summary.md` and
+  `memories_1.sqlite` in the SQLite directory. V2 needs `memories_v2/` with a
+  valid [V2 summary](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/memories/write/src/workspace.rs)
+  and `memories_v2_1.sqlite`. Both need a Git baseline at the selected root.
+  Shared only delivers to `extensions/ad_hoc/notes/` there. It never creates a
+  missing native workspace, follows a live link or falls back to another version.
+- Native inspection checks both existing job databases. Unknown stores, unsafe
+  paths and unsupported schemas block delivery and migration. Set an absolute
+  `sqlite_home` in `config.toml` or `CODEX_SQLITE_HOME` for a separate local
+  SQLite directory. The config takes precedence. For an environment override,
+  `CODEX_HOME` (default `~/.codex`) must match `--codex-dir`. Python 3.10 supports simple
+  literal settings. Use 3.11+ for complex TOML.
+- V1 keeps its original receipts and recovery journal. V2 keeps its own under
+  `.codex/shared-memory-notes/native-v2/`. After switching, the next consume
+  can deliver the same revision once to the new workspace. Recovery restores
+  only the original target, even when the selected version has changed.
+  Finish recovery before relocating the native SQLite directory.
 - Status/dry-run do not modify either configured root. Native database inspection
   uses a private temporary copy of the database and WAL, removed after inspection,
   to avoid SQLite creating sidecars in the original profile. Files above 128 MiB
   or changing during repeated reads block inspection/delivery.
-  The system temporary directory must be outside both configured roots;
-  unsafe `TMPDIR`/`TEMP` settings block inspection before any database copy.
-- Deliver while Codex sessions are idle. An observed running consolidation blocks
-  delivery; the check cannot prevent another Codex process from starting later.
+  Keep the temporary directory outside Codex, SQLite and shared storage.
+  Unsafe `TMPDIR`/`TEMP` settings block inspection before any database copy.
+- Deliver while Codex sessions are idle. A running consolidation in either store
+  blocks delivery, recovery and migration. Another process can still start later.
 - Commands never enable generation, change roles, write native databases, or
   bypass cooldown. A later eligible Codex turn consolidates delivered notes only
   if local configuration, quota, and cooldown permit it. `delivered` and a native
@@ -305,7 +329,14 @@ per invocation. When `remaining` is nonzero, repeat `memories notes consume --ap
 `doctor` includes the same read-only note-status summary. The
 installed shared policy skill is not automatically updated by this feature.
 
-## Upgrading from 0.4.0 to 0.7.1
+## Upgrading from 0.4.0 to 0.7.2
+
+Already migrated with 0.7.0 or 0.7.1? Replace the script and run
+`codex-shared memories status` and `codex-shared memories notes consume`
+without `--apply`. No repeat migration or archive import is required.
+The 0.4 whole-directory commands and layout migration are for V1. They refuse
+to switch a V2 profile back to V1. Existing private archives and ordinary
+`memories sync` work independently of the native version.
 
 Update `codex_shared_onboard.py` at its original local path on each device.
 Check `codex-shared-onboard memories migrate --help`. An existing launcher
@@ -367,7 +398,7 @@ Before switching, the command independently copies existing memory to
 hashes. It also writes and verifies `installed-<source>.zip` beside the backup.
 Allow space for the archive, backup and staging directories. Keep this directory
 local. It can contain sensitive information. `previous` may be the old link.
-Syncthing files, Codex settings, old snapshots and `memories_1.sqlite` stay
+Syncthing files, Codex settings, old snapshots and both native job databases stay
 unchanged. Migration checks the final directory and the local exchange
 database. Repeating the same completed request has no effect.
 
