@@ -8,6 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-070).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -69,6 +70,7 @@ memories notes add FILE --project PROJECT --id RECORD
 memories notes publish      Publish registered local-origin notes only.
 memories notes consume      Deliver notes into initialized local memory, without triggering consolidation.
 memories status             Inspect the queue, index, delivery and native job status.
+memories migrate            Inspect and migrate 0.4.0 memory or undo the latest migration.
 memories project            Enable, disable or list projects on this device.
 memories hooks              Install or remove local Codex hooks.
 memories extract            Propose facts from completed turns.
@@ -302,6 +304,109 @@ bodies. Consume validates the full queue, then delivers one bounded atomic batch
 per invocation. When `remaining` is nonzero, repeat `memories notes consume --apply`.
 `doctor` includes the same read-only note-status summary. The
 installed shared policy skill is not automatically updated by this feature.
+
+## Upgrading from 0.4.0 to 0.7.0
+
+Update `codex_shared_onboard.py` at its original local path on each device.
+Check `codex-shared-onboard memories migrate --help`. An existing launcher
+works if it points to the updated file. You can also substitute
+`python codex_shared_onboard.py` for `codex-shared-onboard`. Replacing
+the script alone leaves your memory layout in place.
+
+### Inspect and choose a source
+
+Wait for synchronization to finish. Before applying, stop legacy `publish`
+and `consume` tasks, native Codex memory writers, capture hooks and `daemon`.
+Prevent concurrent writes on other devices. Migrate one machine at a time
+and leave the shared directory available to older clients.
+
+```bash
+codex-shared-onboard memories migrate
+```
+
+The preview shows the directory type, role inferred from `config.toml`, writer
+marker status, snapshot integrity and counts of differing source notes.
+Without `--apply` the command makes no model request or persistent change.
+For custom profiles pass the same `--codex-dir` and `--shared-dir` before
+`memories` on every invocation, including rollback.
+
+- The default `--source active` keeps your current memory. An ordinary local
+  directory stays in place. A direct junction or symlink to
+  `.codex-shared/memories` is replaced with a verified local copy.
+- To use a publication, choose `--source current` or `--source SNAPSHOT_ID`
+  with an ID from the preview. The command checks file membership, sizes
+  and SHA-256 hashes against the manifest, including `.git/index`. A failed
+  source check stops the operation without substituting another snapshot.
+  Integrity checks cannot authenticate the author. Use only trusted devices.
+- Selecting a snapshot also carries over missing local Markdown notes under
+  `extensions/ad_hoc/notes/`. Different versions at the same path, Syncthing
+  conflicts, unsafe links or a busy repository require attention. Other
+  active files remain in the backup while the selected snapshot supplies
+  their replacements. A missing active directory requires a verified snapshot.
+
+### Apply and verify
+
+Choose one setup. For local migration without registering a project, run
+`codex-shared-onboard memories migrate --apply`. To queue drafts for a
+project, run the following from its root. Replace `shop` with your ID. If
+you selected a snapshot, include the same `--source` in both migration commands.
+
+```bash
+codex-shared-onboard memories migrate --project shop --root .
+codex-shared-onboard memories migrate --project shop --root . --apply
+codex-shared-onboard memories project list
+codex-shared-onboard memories review
+codex-shared-onboard memories status
+```
+
+Before switching, the command independently copies existing memory to
+`.codex/shared-memory-notes/migrations/<id>/backup/` and checks its SHA-256
+hashes. Allow space for the backup and staging directory. Keep this directory
+local. It can contain sensitive information. `previous` may be the old link.
+Syncthing files, Codex settings, old snapshots and `memories_1.sqlite` stay
+unchanged. Migration checks the final directory and the local exchange
+database. Repeating the same completed request has no effect.
+
+Local processing prepares up to 48 drafts from source notes. Without a
+project they stay in `review.json` beside the backup. You can migrate the
+current directory again with `--project` later. New projects default to no
+conversation capture or consolidation. Specify `--session SESSION_ID` or
+`--all-sessions` at registration to enable capture. This also enables Terra
+consolidation unless you pass `--no-consolidation`. Existing project
+permissions stay intact. Set up hooks and the daemon separately after verification.
+
+Only with `--project`, `--use-model` and `--apply` can migration call
+`gpt-6-luna` at `low` through Codex CLI once to select existing passages from
+`MEMORY.md` and `memory_summary.md`. Filtered excerpts can include other
+projects. `--project` selects the review queue and does not restrict the
+scope of the global summaries. Use `--model-home PATH` for a separate
+signed-in profile. Raw conversations and `raw_memories.md` are excluded.
+Omit `--use-model` unless you can share these excerpts with the provider.
+
+Migration publishes nothing. Check the text and project of each
+`legacy-import` item. Choose `memories review --approve ID --topic TOPIC --apply`
+or `memories review --reject ID --apply`. After approval, `memories sync --apply`
+or the next `daemon` cycle can publish the note. Everyone sharing the
+folder can read it. Approve a given topic on one device to avoid competing
+authors. Leave old whole-directory `consume` jobs disabled after switching.
+See [automatic exchange](#automatic-extraction-and-exchange) for ongoing setup.
+
+### Rollback
+
+```bash
+codex-shared-onboard memories migrate --rollback
+codex-shared-onboard memories migrate --rollback --apply
+```
+
+Undo the latest migration before new edits, review decisions or activity in
+the new project. Rollback verifies the backup and restores the old directory
+or link when safe. It undoes only its own proposals and registration. Backup
+files, the journal and the initialized local database remain. In a conflict,
+keep them and reconcile the changes manually.
+
+After interruption use the same commands before other memory operations. If
+the old link lost its target during an interrupted switch, recovery restores
+a local directory from the verified backup and leaves the shared folder absent.
 
 ## Automatic extraction and exchange
 
