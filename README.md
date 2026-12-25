@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-071).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-074).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -26,10 +26,44 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 
 ```bash
 python codex_shared_onboard.py self-test
+python codex_shared_onboard.py status
 python codex_shared_onboard.py doctor
 ```
 
 `self-test` only uses temporary directories under the current working directory. It does not touch your real `.codex`.
+
+### Reading the overview
+
+With 0.7.4, run `codex-shared status` for a short local report. The same report
+starts `codex-shared doctor`, followed by individual findings and paths.
+Use `codex-shared memories status` to inspect individual notes and revisions.
+These checks run without model calls or network sync. Only the explicit
+Codex analysis options on `doctor` send diagnostics to Codex.
+Both overview commands exit with 0 for OK or WARN and 1 for ERROR.
+
+- `skills_linked` counts links to the expected shared targets. `syncthing_path`
+  reports executable discovery on PATH. Peer connectivity is untested.
+- `capture` and `receive_only` count project configurations. `hooks` counts
+  matching local hook registrations for this installation. Check hook trust
+  in Codex separately. `review` counts suggestions awaiting a decision.
+- `daemon` shows live modes for this profile. `sync` exchanges project notes,
+  `delivery` also writes to ad hoc notes, and `native` can also request
+  consolidation. Starting in 0.7.4, continuous workers hold a local file lock
+  under `shared-memory-notes/automation/daemons` for their lifetime.
+  `not-detected` means no such lock was found. Older workers, previews and
+  `--once` runs do not register. Restart an older worker to make it visible.
+- `undelivered` counts the latest revisions without a matching receipt in the
+  selected native version. `auto_eligible` counts the subset already published
+  and allowed by local project and mute settings. `missing` counts previously
+  delivered files now absent. `wake` and `pending`
+  describe the separate queue of delivered changes awaiting native processing.
+  `next_local` is the earliest retry time, subject to a running native daemon
+  and Codex eligibility. Delivery and a completed job do not prove retention.
+- `feature`, `use` and `generate` reflect local configuration. Session overrides
+  may differ. `private_index` describes the private import. When checked,
+  `recoverable` shows how many missing references the migration ZIP covers.
+  `legacy_snapshot`
+  checks the older whole-directory publication independently of note exchange.
 
 ## Command Reference
 
@@ -58,7 +92,8 @@ Commands:
 
 ```text
 install                     Prepare .codex-shared and link shared user skills into .codex/skills.
-doctor                      Diagnose paths, tools, shared files, local/published memory status, conflicts, and skill links.
+status                      Show a compact local overview of skills, projects, queues, delivery, and native processing.
+doctor                      Show the overview and detailed diagnostics for paths, tools, memories, conflicts, and skill links.
 snapshot                    Create a local Git snapshot of .codex-shared.
 skills publish NAME         Publish a local skill into .codex-shared/skills-user and link it locally.
 memories adopt              DEPRECATED: copy local .codex/memories into .codex-shared/memories and link local memories to the shared directory.
@@ -165,6 +200,7 @@ On Linux/macOS, make sure `~/.local/bin` is on `PATH`, then use:
 ```bash
 codex-shared-onboard doctor
 codex-shared-onboard install --apply
+codex-shared status
 codex-shared doctor
 codex-shared memories publish
 ```
@@ -370,9 +406,9 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.7.3
+## Upgrading from 0.4.0 to 0.7.4
 
-Already migrated with 0.7.0 through 0.7.2? Replace the script and run
+Already migrated with 0.7.0 through 0.7.3? Replace the script and run
 `codex-shared memories status` and `codex-shared memories notes consume`
 without `--apply`. No repeat migration or archive import is required.
 The 0.4 whole-directory commands and layout migration are for V1. They refuse

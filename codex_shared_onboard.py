@@ -42,7 +42,7 @@ from typing import Callable, Iterable
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.7.3"
+APP_VERSION = "0.7.4"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -270,6 +270,29 @@ def default_shared_dir() -> Path:
 
 def default_bin_dir() -> Path:
     return Path.home() / ".local" / "bin"
+
+
+@dataclass
+class StatusOverview:
+    """Safe, compact fields populated during the ordinary doctor checks."""
+    projects: set[str] | None = field(default=None, repr=False)
+    muted: set[tuple[str, str]] = field(default_factory=set, repr=False)
+    receive_only: int = 0
+    queue: str = "unavailable"
+    notes: str = "unavailable"
+    native: str = "unknown"
+    wake: str = "wake=unknown"
+    archive: str = "private_index=none"
+    snapshot: str = "missing"
+    snapshots: int = 0
+    linked: int = 0
+    skills: int = 0
+    conflicts: int = 0
+    syncthing_path: bool = False
+    hooks: int | None = None
+    daemons: set[str] | None = None
+    needs_wake: bool = False
+    review: int = 0
 
 
 @dataclass
@@ -1492,6 +1515,8 @@ class NativeProfile:
     sqlite_home: Path
     dual_write: bool | None
     generate: bool | None
+    feature: bool | None = None
+    use: bool | None = None
 
     def root(self, ctx: Context) -> Path:
         return ctx.codex_dir / NATIVE_LAYOUTS[self.version][0]
@@ -1587,7 +1612,8 @@ def native_profile(ctx: Context) -> NativeProfile:
         raise ValueError("Configured native SQLite directory is missing")
     if sqlite_home.is_relative_to(notes_safe_path(ctx.shared_dir)):
         raise ValueError("Native SQLite storage must be outside shared storage")
-    return NativeProfile(version, source, sqlite_home, dual, settings.get("generate_memories"))
+    return NativeProfile(version, source, sqlite_home, dual, settings.get("generate_memories"),
+                         config.get("features", {}).get("memories"), settings.get("use_memories"))
 
 
 def native_legacy_guard(ctx: Context, profile: NativeProfile) -> None:
@@ -1753,9 +1779,21 @@ def notes_native(ctx: Context, profile: NativeProfile, version: str) -> None:
         raise ValueError("Native memory settings changed during inspection. Repeat the preview")
 
 
-def native_status(ctx: Context, profile: NativeProfile) -> None:
+def native_status(ctx: Context, profile: NativeProfile, overview: StatusOverview | None = None) -> None:
+    if overview is not None:
+        flag = {True: "on", False: "off", None: "unset"}
+        overview.native = (f"{profile.version} feature={flag[profile.feature]} "
+                           f"use={flag[profile.use]} generate={flag[profile.generate]}")
     jobs = native_jobs(ctx, profile)
     selected = jobs.get(profile.version, NativeJob("missing"))
+    if overview is not None:
+        last = "unknown"
+        if selected.last_success is not None:
+            with contextlib.suppress(ValueError, OSError, OverflowError):
+                last = dt.datetime.fromtimestamp(selected.last_success).astimezone().isoformat(timespec="seconds")
+        overview.native += f" job={selected.status} last_success={last}"
+        if selected.status == "error":
+            ctx.warn(f"Native {profile.version} consolidation reported an error.")
     v1, v2 = (jobs.get(version, NativeJob("missing")) for version in NATIVE_LAYOUTS)
     dual = str(profile.dual_write).lower() if profile.dual_write is not None else "unset"
     generate = str(profile.generate).lower() if profile.generate is not None else "unset"
@@ -1955,7 +1993,7 @@ def native_wake_time(ledger: Path, job: NativeJob) -> int:
     return due
 
 
-def native_wake(ctx: Context, *, launch: bool = False) -> None:
+def native_wake(ctx: Context, *, launch: bool = False, overview: StatusOverview | None = None) -> None:
     """Check once per native daemon cycle, including cycles without a new delivery."""
     store, _ = notes_roots(ctx)
     migrate_guard(ctx)
@@ -1964,24 +2002,32 @@ def native_wake(ctx: Context, *, launch: bool = False) -> None:
     profile = native_profile(ctx)
     ledger = notes_ledger(store, profile.version)
     receipts = notes_history(store)[profile.version]
-    label = f"native_wake version={profile.version}"
+
+    def show(state: str, count: int, detail: str = "", local: str = "") -> None:
+        deadline = f" next_local={local}" if local else ""
+        ctx.info(f"native_wake version={profile.version} pending={count} state={state}{detail}{deadline}")
+        if overview is not None:
+            overview.wake = f"wake={state} pending={count}{deadline}"
+            overview.needs_wake = state in {"waiting", "ready"}
+
     if not receipts:
-        ctx.info(f"{label} pending=0 state=idle")
+        show("idle", 0)
         return
     jobs = native_jobs(ctx, profile)
     native_workspace(ctx, profile.version, jobs)
     count = native_dirty_count(ctx, profile, receipts)
-    label += f" pending={count}"
     if not count:
-        ctx.info(f"{label} state=idle")
+        show("idle", 0)
         return
     if native_config(ctx).get("features", {}).get("memories") is not True:
-        ctx.info(f"{label} state=disabled (requires features.memories=true)")
+        show("disabled", count, " (requires features.memories=true)")
+        if overview is not None:
+            ctx.warn("Deferred native consolidation is disabled. Check features.memories in config.toml.")
         return
     now = int(time.time())
     job = jobs[profile.version]
     if any(j.busy() for j in jobs.values()):
-        ctx.info(f"{label} state=running")
+        show("running", count)
         return
     due = native_wake_time(ledger, job)
     if now < due:
@@ -1989,9 +2035,9 @@ def native_wake(ctx: Context, *, launch: bool = False) -> None:
             local = dt.datetime.fromtimestamp(due).astimezone().isoformat(timespec="seconds")
         except (ValueError, OSError, OverflowError):
             raise ValueError("Invalid native consolidation deadline") from None
-        ctx.info(f"{label} state=waiting next_attempt={due} next_local={local}")
+        show("waiting", count, f" next_attempt={due}", local)
         return
-    ctx.info(f"{label} state=ready")
+    show("ready", count)
     if not launch:
         return
     ctx.plan("start one read-only Codex service turn for native consolidation "
@@ -2226,26 +2272,57 @@ def native_start_session(ctx: Context, profile: NativeProfile, job: NativeJob) -
                 ctx.warn("The Codex service chat may still be visible")
 
 
-def command_notes_status(ctx: Context, *, doctor: bool = False) -> int:
+def summarize_delivery(state: dict, overview: StatusOverview, profile: NativeProfile | None) -> str:
+    notes = f"local={len(state['own'])} published={len(state['published'])}"
+    if not profile:
+        return notes + " delivered=unknown"
+    receipts = state["receipts"]
+    pending = {key: chain[-1] for key, chain in state["combined"].items()
+               if key not in receipts or receipts[key]["record"]["revision"] < chain[-1]["revision"]}
+    # Manual consume sees all latest revisions. Automatic delivery only accepts
+    # published, unmuted topics in enabled projects, at that same revision.
+    eligible = "?"
+    if overview.projects is not None:
+        eligible = str(sum(record["project"] in overview.projects
+                           and (record["project"], record["record_id"]) not in overview.muted
+                           and key in state["published"] and state["published"][key][-1]["digest"] == record["digest"]
+                           for key, record in pending.items()))
+    return (f"{notes} delivered={len(receipts)} missing={len(state['missing'])} "
+            f"undelivered={len(pending)} auto_eligible={eligible}")
+
+
+def command_notes_status(ctx: Context, *, doctor: bool = False, overview: StatusOverview | None = None) -> int:
     try:
-        auto_status(ctx)
-        archive_status(ctx)
+        try:
+            auto_status(ctx, overview)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if not doctor:
+                raise
+            ctx.warn(f"Automatic memory queue unavailable: {exc}")
+        archive_status(ctx, overview)
         store, _ = notes_roots(ctx)
         pending = notes_pending(store)
         if pending:
+            if overview is not None:
+                overview.notes = "recovery required"
+                overview.wake = "wake=blocked"
             ctx.info(f"memory_notes recovery_pending=True version={pending} incorporation=unverified")
             ctx.warn("Interrupted note delivery. Run memories notes consume --apply while Codex is idle to recover")
             return 0 if doctor else 1
         profile = None
         try:
             profile = native_profile(ctx)
-            native_status(ctx, profile)
+            native_status(ctx, profile, overview)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
             ctx.warn(f"Native delivery blocked: {exc}")
         state = notes_inspect(ctx, profile.version if profile else None)
+        if overview is not None:
+            overview.notes = summarize_delivery(state, overview, profile)
+            if profile and state["missing"]:
+                ctx.warn("Previously delivered native notes are missing. Inspect memories status.")
         if profile:
             try:
-                native_wake(ctx)
+                native_wake(ctx, overview=overview)
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                 ctx.warn(f"Cannot inspect deferred native consolidation: {exc}")
         ctx.info(f"memory_notes local={len(state['own'])} published={len(state['published'])} delivered={len(state['receipts'])} missing={len(state['missing'])} recovery_pending=False incorporation=unverified")
@@ -2757,18 +2834,9 @@ def _hook_owned(handler: object, command: str, command_windows: str) -> bool:
     )
 
 
-def auto_hooks(ctx: Context, install: bool) -> None:
-    """Idempotently install/remove only our command hooks in $CODEX_HOME/hooks.json."""
-    codex_dir = notes_safe_path(ctx.codex_dir)
-    path = notes_safe_path(codex_dir / "hooks.json")
-    if install and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve()) for p in (sys.executable, __file__)):
-        raise ValueError("Install the hook script and Python outside the shared folder")
-    command, command_windows = _auto_memory_commands(ctx)
-    original = None
-
+def auto_hook_document(path: Path, command: str, command_windows: str) -> dict | None:
     if path.exists():
         document = notes_json(path)
-        original = notes_bytes(document)
         if not isinstance(document.get("hooks"), dict):
             raise ValueError(f"Unsupported hooks.json shape: {path}")
         current = document["hooks"]
@@ -2800,9 +2868,31 @@ def auto_hooks(ctx: Context, install: bool) -> None:
                     if is_managed and (not _hook_owned(handler, command, command_windows)
                                        or set(handler) != {"type", "command", "commandWindows"}):
                         raise ValueError(f"Managed Codex memory hook was edited or belongs to another setup: {path}")
-    else:
+        return document
+    return None
+
+
+def auto_hook_count(ctx: Context) -> int:
+    commands = _auto_memory_commands(ctx)
+    document = auto_hook_document(notes_safe_path(ctx.codex_dir / "hooks.json"), *commands)
+    if document is None:
+        return 0
+    return sum(any(_hook_owned(handler, *commands)
+                   for group in document["hooks"].get(event, []) for handler in group["hooks"])
+               for event in AUTO_MEMORY_HOOK_EVENTS)
+
+
+def auto_hooks(ctx: Context, install: bool) -> None:
+    """Idempotently install/remove only our command hooks in $CODEX_HOME/hooks.json."""
+    codex_dir = notes_safe_path(ctx.codex_dir)
+    path = notes_safe_path(codex_dir / "hooks.json")
+    if install and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve()) for p in (sys.executable, __file__)):
+        raise ValueError("Install the hook script and Python outside the shared folder")
+    command, command_windows = _auto_memory_commands(ctx)
+    document = auto_hook_document(path, command, command_windows)
+    original = notes_bytes(document) if document is not None else None
+    if document is None:
         document = {"hooks": {}}
-        current = document["hooks"]
 
     updated = document["hooks"]
     changed = False
@@ -3400,10 +3490,13 @@ def notes_revision(identity: str, project: str, topic: str, body: str, chain: li
     return record
 
 
-def auto_status(ctx: Context) -> None:
+def auto_status(ctx: Context, overview: StatusOverview | None = None) -> None:
     ctx.info("memory_models extract={}/{} consolidate={}/{}".format(*AUTO_MODELS["extract"], *AUTO_MODELS["consolidate"]))
     with auto_database(ctx) as db:
         if db is None:
+            if overview is not None:
+                overview.projects = set()
+                overview.queue = "not configured"
             ctx.info("automatic_memory projects=0 capture=off")
             return
         counts = db.execute(
@@ -3412,6 +3505,15 @@ def auto_status(ctx: Context) -> None:
             "(SELECT count(*) FROM knowledge WHERE body<>''), (SELECT count(*) FROM muted)"
         ).fetchone()
         ctx.info("automatic_memory projects={} queued={} review={} ready={} indexed={} muted={}".format(*counts))
+        if overview is not None:
+            projects = dict(db.execute("SELECT project,sessions FROM projects"))
+            overview.muted = {tuple(row) for row in db.execute("SELECT project,topic FROM muted")}
+            overview.projects = set(projects)
+            overview.receive_only = sum(value == json.dumps("receive") for value in projects.values())
+            if len(projects) > overview.receive_only and overview.hooks is not None and overview.hooks < len(AUTO_MEMORY_HOOK_EVENTS):
+                ctx.warn("Capture projects configured with incomplete memory hooks. Check memories hooks install.")
+            overview.review = counts[2]
+            overview.queue = "queued={} review={} ready={} indexed={} muted={}".format(*counts[1:])
         policies = auto_consolidation_projects(db)
         ready = failed = conflicts = 0
         if policies:
@@ -3422,6 +3524,8 @@ def auto_status(ctx: Context) -> None:
                     ready += 1
                     conflicts += sum(group["relation"] == "conflict" for group in json.loads(row[0]))
         ctx.info(f"semantic_memory projects={len(policies)} cached_batches={ready} retries={failed} conflicts={conflicts}")
+        if overview is not None:
+            overview.queue += f" semantic_conflicts={conflicts} retries={failed}"
 
 
 def auto_verify_index(db: sqlite3.Connection, published: dict[str, list[dict]], conflicts: set[str]) -> set[tuple[str, str]]:
@@ -4017,6 +4121,61 @@ def add_auto_parsers(commands: argparse._SubParsersAction) -> None:
     mutating(forget)
 
 
+@contextlib.contextmanager
+def auto_daemon_presence(ctx: Context, args: argparse.Namespace) -> Iterable[None]:
+    """Advertise long-running workers without restricting concurrent daemons."""
+    if args.memories_command != "daemon" or not ctx.apply or args.once:
+        yield
+        return
+    mode = "sync" if not args.native else "delivery" if args.no_native_wake else "native"
+    with contextlib.ExitStack() as stack:
+        try:
+            directory = notes_safe_path(auto_root(ctx) / "daemons")
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = directory / f"{migrate_profile(ctx)}-{mode}-{uuid.uuid4().hex}.lock"
+
+            def cleanup() -> None:
+                with contextlib.suppress(OSError):
+                    marker.unlink(missing_ok=True)
+
+            stack.callback(cleanup)
+            stack.enter_context(memory_file_lock(marker, "Cannot lock daemon marker", seed_byte=True))
+        except (OSError, ValueError) as exc:
+            ctx.warn(f"Daemon presence unavailable: {exc}")
+        yield
+
+
+def auto_live_daemons(ctx: Context) -> set[str]:
+    """Read only this profile's live modes. Unlocked files can outlive a crash."""
+    directory = notes_safe_path(auto_root(ctx) / "daemons")
+    profile = migrate_profile(ctx)
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return set()
+    modes = set()
+    for path in entries:
+        match = re.fullmatch(rf"{profile}-(sync|delivery|native)-[0-9a-f]{{32}}\.lock", path.name)
+        if not match:
+            continue
+        try:
+            notes_safe_path(path)
+            migrate_regular(path, path.lstat())
+            with path.open("rb") as stream:
+                # Concurrent readers must never look like a running daemon.
+                try:
+                    if is_windows():
+                        stream.read(1)  # The daemon holds a mandatory byte-range lock.
+                    else:
+                        import fcntl
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except (PermissionError, BlockingIOError):
+                    modes.add(match.group(1))
+        except FileNotFoundError:
+            continue  # Daemon exited during the scan.
+    return modes
+
+
 def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
     action = args.memories_command
     wake = False
@@ -4104,12 +4263,13 @@ def command_auto(ctx: Context, args: argparse.Namespace) -> int:
                 raise ValueError("--no-native-wake requires --native")
             if not 0 <= getattr(args, "idle_seconds", 600) < 86400 or not 1 <= getattr(args, "interval", 60) <= 86400:
                 raise ValueError("Use idle-seconds in [0, 86399] and interval in [1, 86400]")
-            while True:
-                auto_cycle(ctx, args)
-                if action != "daemon" or not ctx.apply or args.once:
-                    break
-                time.sleep(args.interval)
-                ctx = Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose)
+            with auto_daemon_presence(ctx, args):
+                while True:
+                    auto_cycle(ctx, args)
+                    if action != "daemon" or not ctx.apply or args.once:
+                        break
+                    time.sleep(args.interval)
+                    ctx = Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose)
     except KeyboardInterrupt:
         return 130
     except AUTO_ERRORS as exc:
@@ -6149,8 +6309,9 @@ def command_archive_queue(ctx: Context, args: argparse.Namespace) -> None:
             ctx.info(f"Queued for review={migrate_queue(db, project, [proposal])}. No publication")
 
 
-def archive_status(ctx: Context) -> None:
+def archive_status(ctx: Context, overview: StatusOverview | None = None) -> None:
     """Report archived rollout references that native consolidation pruned."""
+    imported = None
     try:
         phase, ref, receipt = migrate_history(ctx)
         if phase != "ready" or not ref or not isinstance(receipt, dict):
@@ -6165,6 +6326,10 @@ def archive_status(ctx: Context) -> None:
         imported = archive_index_read(run / "knowledge-import", expected)
         if imported is not None:
             archive_describe(ctx, imported)
+            if overview is not None:
+                counts = imported["counts"]
+                overview.archive = (f"private_index=ready summaries={counts['summaries_processed']}/{counts['summaries']} "
+                                    f"entries={counts['entries']} conflicts={counts['conflicts']}")
         memories = notes_safe_path(ctx.memories_dir)
         if is_link_like_path(memories) or not memories.is_dir():
             return
@@ -6220,6 +6385,8 @@ def archive_status(ctx: Context) -> None:
                               for name in tree.files
                               if name.startswith("rollout_summaries/")}
         recoverable = len(missing & archived_names)
+        if overview is not None:
+            overview.archive += f" recoverable={recoverable}/{len(missing)}"
         ctx.info(f"Legacy memory references: cited={len(cited)} present={len(live_names)} "
                  f"missing={len(missing)} available_in_archive={recoverable}")
         if recoverable and imported is not None:
@@ -6230,6 +6397,8 @@ def archive_status(ctx: Context) -> None:
         if len(missing) > recoverable:
             ctx.warn("Some rollout summaries cited by MEMORY.md are absent locally and from the migration archive.")
     except (OSError, ValueError, RecursionError, zipfile.BadZipFile) as exc:
+        if overview is not None and imported is None:
+            overview.archive = "private_index=unknown"
         ctx.warn(f"Could not inspect archived rollout summaries: {exc}")
 
 
@@ -6676,10 +6845,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install.add_argument("--apply", action="store_true", default=argparse.SUPPRESS, help="Actually change files. Default is dry-run.")
     install.add_argument("--configure-syncthing", action="store_true", help="Try to add .codex-shared to the local Syncthing configuration.")
+    sub.add_parser(
+        "status",
+        help="Show a short local overview of skills, projects, note delivery and native consolidation.",
+        description="Show the doctor summary only. Reads local state without starting Codex or syncing devices.",
+    )
     doctor = sub.add_parser(
         "doctor",
         help="Diagnose shared Codex setup. Options: --codex, --codex-only, --codex-read-repo, --codex-profile, --codex-model, --codex-extra-prompt.",
-        description="Diagnose .codex/.codex-shared links, memories, shared skills, Git, and Syncthing availability.",
+        description="Show the status overview, then diagnose .codex/.codex-shared links, memories, shared skills, Git, and Syncthing availability.",
         epilog=DOCTOR_HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -7166,7 +7340,7 @@ def tool_path(name: str) -> str | None:
     return shutil.which(name)
 
 
-def print_memory_diagnostics(ctx: Context) -> None:
+def print_memory_diagnostics(ctx: Context, overview: StatusOverview) -> None:
     try:
         local_memories = native_profile(ctx).root(ctx)
     except (OSError, ValueError):
@@ -7196,6 +7370,7 @@ def print_memory_diagnostics(ctx: Context) -> None:
 
     if published_current.exists() and published_current.is_dir():
         valid, manifest, issues = inspect_memories_manifest(published_current)
+        overview.snapshot = "valid" if valid else "invalid"
         if valid:
             files = manifest.get("files", {}) if manifest else {}
             created_at = manifest.get("created_at", "unknown") if manifest else "unknown"
@@ -7212,10 +7387,11 @@ def print_memory_diagnostics(ctx: Context) -> None:
         print(f"memories_published=missing current={published_current}")
 
     snapshots = count_snapshot_dirs(ctx.published_snapshots_dir)
+    overview.snapshots = snapshots
     print(f"memories_published_snapshots={snapshots} path={ctx.published_snapshots_dir}")
 
 
-def print_doctor_diagnostics(ctx: Context) -> int:
+def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
     print(f"platform={platform.platform()}")
     print(f"is_windows={is_windows()}")
     print(f"is_wsl={is_wsl()}")
@@ -7237,22 +7413,38 @@ def print_doctor_diagnostics(ctx: Context) -> int:
         if not path.is_file():
             ctx.warn(f"Missing shared file: {path}")
 
-    for path in find_active_shared_conflict_files(ctx.shared_dir):
+    conflicts = find_active_shared_conflict_files(ctx.shared_dir)
+    overview.conflicts = len(conflicts)
+    for path in conflicts:
         ctx.warn(f"Conflict-like file found: {path}")
 
     print(f"python={sys.version.split()[0]} ({sys.executable})")
     git = tool_path("git")
     syncthing = tool_path("syncthing")
+    overview.syncthing_path = bool(syncthing)
     print(f"git={git if git else 'missing'}")
     print(f"syncthing={syncthing if syncthing else 'missing'}")
 
-    print_memory_diagnostics(ctx)
-    command_notes_status(ctx, doctor=True)
+    print_memory_diagnostics(ctx, overview)
+    try:
+        overview.hooks = auto_hook_count(ctx)
+    except (OSError, ValueError, RecursionError) as exc:
+        ctx.warn(f"Cannot inspect local memory hooks: {exc}")
+    try:
+        overview.daemons = auto_live_daemons(ctx)
+    except (OSError, ValueError) as exc:
+        ctx.warn(f"Cannot inspect memory daemons: {exc}")
+    command_notes_status(ctx, doctor=True, overview=overview)
+    if overview.needs_wake and overview.daemons is not None and "native" not in overview.daemons:
+        ctx.warn("Native notes are pending. No wake-capable daemon detected for this profile. "
+                 "Preview with memories daemon --native --once. Running with --apply can use model quota.")
 
     for target in iter_shared_skills(ctx):
+        overview.skills += 1
         local = ctx.skills_dir / target.name
         local_exists = local.exists() or local.is_symlink()
         if local_exists and same_resolved_path(local, target):
+            overview.linked += 1
             print(f"skill {target.name}=linked local={local} shared={target}")
         elif local_exists:
             ctx.warn(f"Local skill exists but is different: {local} (shared: {target})")
@@ -7262,14 +7454,48 @@ def print_doctor_diagnostics(ctx: Context) -> int:
     return 1 if ctx.errors else 0
 
 
-def command_doctor(ctx: Context, args: argparse.Namespace) -> int:
-    if not args.codex:
-        return print_doctor_diagnostics(ctx)
+def status_overview(ctx: Context, status: StatusOverview) -> str:
+    level = "ERROR" if ctx.errors else "WARN" if ctx.warnings else "OK"
+    shared = "present" if ctx.shared_dir.is_dir() else "invalid" if ctx.shared_dir.exists() else "missing"
+    modes = "unknown" if status.daemons is None else ",".join(sorted(status.daemons)) or "not-detected"
+    hooks = f"{status.hooks}/{len(AUTO_MEMORY_HOOK_EVENTS)}" if status.hooks is not None else "unknown"
+    projects = "capture=? receive_only=?"
+    if status.projects is not None:
+        projects = f"capture={len(status.projects) - status.receive_only} receive_only={status.receive_only}"
+    lines = [
+        f"Codex Shared {APP_VERSION} | {level} | warnings={len(ctx.warnings)} errors={len(ctx.errors)}",
+        f"  Setup    shared={shared} conflicts={status.conflicts} skills_linked={status.linked}/{status.skills} "
+        f"syncthing_path={'found' if status.syncthing_path else 'missing'}",
+        f"  Projects {projects} hooks={hooks} daemon={modes}",
+        f"  Queue    {status.queue}",
+        f"  Notes    {status.notes}",
+        f"  Native   {status.native}",
+        f"  Ad hoc   {status.wake}",
+        f"  Archive  {status.archive}",
+        f"  Legacy   legacy_snapshot={status.snapshot} snapshots={status.snapshots}",
+    ]
+    if status.needs_wake and status.daemons is not None and "native" not in status.daemons:
+        lines.append("  Next     No native daemon detected. Preview with 'memories daemon --native --once'.")
+    elif status.review:
+        lines.append("  Next     Inspect queued suggestions with 'memories review'.")
+    elif ctx.errors or ctx.warnings:
+        lines.append("  Details  See 'doctor' for individual findings.")
+    return "\n".join(lines) + "\n"
 
+
+def command_doctor(ctx: Context, args: argparse.Namespace) -> int:
+    overview = StatusOverview()
     doctor_stdout = io.StringIO()
     with contextlib.redirect_stdout(doctor_stdout):
-        doctor_code = print_doctor_diagnostics(ctx)
-    doctor_output = doctor_stdout.getvalue()
+        doctor_code = print_doctor_diagnostics(ctx, overview)
+    brief = status_overview(ctx, overview)
+    if args.command == "status":
+        print(brief, end="")
+        return doctor_code
+    doctor_output = brief + "\n" + doctor_stdout.getvalue()
+    if not args.codex:
+        print(doctor_output, end="")
+        return doctor_code
 
     if not args.codex_only:
         print(doctor_output, end="")
@@ -7385,6 +7611,94 @@ def safe_cleanup_self_test_case(case_dir: Path, base_dir: Path) -> None:
         base_dir.rmdir()
     except OSError:
         pass
+
+
+def self_test_daemon_presence(root: Path) -> None:
+    from unittest.mock import patch
+
+    ctx = Context(root / "home", root / "shared", True)
+    other = Context(ctx.codex_dir, root / "other-shared", True)
+
+    def options(*flags: str) -> argparse.Namespace:
+        return build_parser().parse_args(["memories", "daemon", *flags])
+
+    assert_true(not auto_live_daemons(ctx) and not root.exists(), "probing live workers cannot create files")
+    for preview, args in ((Context(ctx.codex_dir, ctx.shared_dir, False), options()),
+                          (ctx, options("--once")), (ctx, argparse.Namespace(memories_command="sync"))):
+        with auto_daemon_presence(preview, args):
+            assert_true(not root.exists(), "preview, once and non-daemon commands must not register")
+    with auto_daemon_presence(ctx, options()):
+        with (auto_daemon_presence(ctx, options("--native", "--no-native-wake")),
+              auto_daemon_presence(ctx, options("--native"))):
+            assert_true(auto_live_daemons(ctx) == {"sync", "delivery", "native"}, "independent live daemon modes")
+            assert_true(not auto_live_daemons(other), "ignore another profile")
+        assert_true(auto_live_daemons(ctx) == {"sync"}, "closed markers are no longer live")
+    assert_true(not auto_live_daemons(ctx), "all markers released after exit")
+
+    directory = auto_root(ctx) / "daemons"
+    stale = directory / f"{migrate_profile(ctx)}-native-{uuid.uuid4().hex}.lock"
+    stale.write_bytes(b"0")
+    assert_true(not auto_live_daemons(ctx) and stale.read_bytes() == b"0", "ignore an unlocked stale marker")
+    with (patch(f"{__name__}.memory_file_lock", side_effect=OSError("test failure")),
+          contextlib.redirect_stdout(io.StringIO()), auto_daemon_presence(ctx, options())):
+        assert_true(bool(ctx.warnings) and not auto_live_daemons(ctx), "marker failure must not block the daemon")
+    with (patch(f"{__name__}.auto_cycle") as cycle, patch("time.sleep", side_effect=KeyboardInterrupt)):
+        cycle.side_effect = lambda *_: assert_true(auto_live_daemons(ctx) == {"native"}, "daemon loop registers")
+        code = command_auto(ctx, options("--native", "--apply"))
+        assert_true(code == 130 and cycle.called and not auto_live_daemons(ctx), "release on interruption")
+
+
+def self_test_overview(root: Path) -> None:
+    from unittest.mock import patch
+
+    home, shared = root / "profile", root / "shared"
+    argv = ["--codex-dir", str(home), "--shared-dir", str(shared)]
+
+    def report(command: str, code: int = 0) -> str:
+        output = io.StringIO()
+        with (contextlib.redirect_stdout(output),
+              patch(f"{__name__}.run_codex_doctor_analysis", side_effect=AssertionError("unexpected Codex call")),
+              patch(f"{__name__}.native_start_session", side_effect=AssertionError("unexpected native wake"))):
+            result = main([*argv, command])
+        assert_true(result == code, f"{command} exit code {result}: {output.getvalue()}")
+        return output.getvalue()
+
+    blank = report("status")
+    assert_true("WARN" in blank and "shared=missing" in blank and not root.exists(),
+                "status must leave missing profiles untouched")
+    root.mkdir()
+    shared.write_text("invalid root", encoding="utf-8")
+    assert_true("ERROR" in report("status", 1), "status must preserve doctor errors")
+    shared.unlink()
+    shared.mkdir()
+    for name in (".stignore", "memory-policy.md"):
+        (shared / name).touch()
+    (home / "memories").mkdir(parents=True)
+    for name in MEMORY_KEY_FILES:
+        (home / "memories" / name).touch()
+    (home / "config.toml").write_text("[features]\nmemories=true\n[memories]\nuse_memories=true\ngenerate_memories=false\n", encoding="utf-8")
+    ctx = Context(home, shared, True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        auto_hooks(ctx, True)
+    (shared / "skills-user" / "private-skill-name").mkdir(parents=True)
+    (shared / "skills-user" / "private-skill-name" / "SKILL.md").touch()
+    ctx.published_current_dir.mkdir(parents=True)
+    (ctx.published_current_dir / MEMORIES_MANIFEST_NAME).write_text("{}", encoding="utf-8")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    brief = report("status")
+    full = report("doctor")
+    assert_true(full.startswith(brief + "\n") and "platform=" in full and "private-skill-name" in full,
+                "doctor must start with the same summary and keep detailed findings")
+    assert_true(all(token in brief for token in ("WARN", "skills_linked=0/1", "hooks=3/3", "capture=0",
+                                                "daemon=not-detected", "use=on generate=off", "legacy_snapshot=invalid")),
+                f"missing status fields: {brief}")
+    assert_true(not any(token in brief for token in (str(root), "private-skill-name", "platform=", "commandWindows")),
+                "short status must not include paths or hook commands")
+    assert_true(before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}, "read-only diagnostics")
+    (home / "config.toml").write_text("[memories]\nversion='unknown'", encoding="utf-8")
+    assert_true("wake=unknown" in report("status"), "an unreadable profile cannot prove an idle queue")
+    with patch(f"{__name__}.notes_pending", return_value="v1"):
+        assert_true("recovery" in report("status"), "interrupted delivery must be visible in the summary")
 
 
 def self_test_memory_notes(root: Path) -> None:
@@ -7859,6 +8173,13 @@ def self_test_native_wake(root: Path) -> None:
     def tree() -> dict[str, bytes]:
         return {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
 
+    def overview() -> str:
+        brief = io.StringIO()
+        with contextlib.redirect_stdout(brief):
+            code = main(["--codex-dir", str(home), "--shared-dir", str(shared), "status"])
+        assert_true(code == 0, f"unexpected status failure: {brief.getvalue()}")
+        return brief.getvalue()
+
     cmd = ("daemon", "--native", "--once")
     run = (*cmd, "--apply")
     launches = []
@@ -7877,15 +8198,27 @@ def self_test_native_wake(root: Path) -> None:
         invoke(*run)
         assert_true(before == tree() and not launches, "empty native queue must not initialize a profile")
         publish("gate", "one\n")
+        assert_true("undelivered=1 auto_eligible=0" in overview(), "unsubscribed topics are manual only")
         with native_delivery_lock(Context(home, shared, True), "v1"):
             invoke("notes", "consume", "--apply", ok=False)
             assert_true(not list(memory.rglob("shared-*.md")), "respect an active native workspace lock")
         invoke("notes", "consume", "--apply")
         assert_true("pending=1" in invoke("status"), "ignored files still enter the raw native baseline")
+        before = tree()
+        brief = overview()
+        assert_true("wake=waiting pending=1 next_local=" in brief and "delivered=1" in brief
+                    and "No native daemon detected" in brief
+                    and tree() == before and not launches, "show the native deadline without reserving or waking")
         publish("bridge", "two\n")
         project = root / "project"
         project.mkdir()
         invoke("project", "enable", "atlas", "--root", str(project), "--receive-only", "--apply")
+        with auto_daemon_presence(Context(home, shared, True),
+                                  build_parser().parse_args(["memories", "daemon", "--native", "--apply"])):
+            brief = overview()
+            assert_true("capture=0 receive_only=1" in brief and "undelivered=1 auto_eligible=1" in brief
+                        and "daemon=native" in brief and "No native daemon" not in brief,
+                        "enabled project and wake-capable daemon are visible")
         invoke("sync", "--native", "--apply")
         assert_true("pending=2" in invoke("status") and not launches, "sync delivers without a foreground request")
         clock.return_value = now + 21599
@@ -9712,7 +10045,9 @@ def self_test_archive_status(root: Path) -> None:
          patch(f"{__name__}.archive_verify", side_effect=tree_read):
         archive_file.parent.mkdir(parents=True)
         archive_file.write_bytes(b"synthetic archive marker")
-        archive_status(ctx)
+        overview = StatusOverview()
+        archive_status(ctx, overview)
+        assert_true(overview.archive == "private_index=none recoverable=1/1", "archive can exist before import")
     assert_true(len(ctx.infos) == 1 and "cited=2" in ctx.infos[0]
                 and "present=1" in ctx.infos[0] and "missing=1" in ctx.infos[0]
                 and "available_in_archive=1" in ctx.infos[0],
@@ -9725,6 +10060,10 @@ def self_test_archive_status(root: Path) -> None:
     with patch(f"{__name__}.migrate_history", return_value=("installing", {"id": "a" * 32}, {})):
         archive_status(ctx)
     assert not ctx.infos and not ctx.warnings, "skip incomplete migrations quietly"
+    with patch(f"{__name__}.migrate_history", side_effect=ValueError("corrupt receipt")):
+        overview = StatusOverview()
+        archive_status(ctx, overview)
+        assert_true("private_index=unknown" in overview.archive and ctx.warnings, "failed inspection stays unknown")
 
 
 def self_test_archive_import(root: Path) -> None:
@@ -10733,6 +11072,8 @@ def command_self_test() -> int:
             junction_stub_backups = sorted(junction_stub_case.glob("local-link.link-stub-bak-*"))
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
+        self_test_overview(case_dir / "overview-tests")
+        self_test_daemon_presence(case_dir / "daemon-presence-tests")
         self_test_memory_notes(case_dir / "notes-tests")
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
@@ -10762,7 +11103,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "install":
         return command_install(ctx, configure_syncthing=args.configure_syncthing, args=args)
-    if args.command == "doctor":
+    if args.command in {"status", "doctor"}:
         return command_doctor(ctx, args)
     if args.command == "snapshot":
         return command_snapshot(ctx)
