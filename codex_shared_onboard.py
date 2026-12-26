@@ -42,7 +42,7 @@ from typing import Callable, Iterable
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.7.4"
+APP_VERSION = "0.8.0"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -2786,9 +2786,10 @@ def auto_hook(ctx: Context) -> int:
 AUTO_MEMORY_HOOK_EVENTS = ("UserPromptSubmit", "Stop", "Interrupt")
 
 
-def _auto_memory_commands(ctx: Context, *action: str) -> tuple[str, str]:
-    executable = str(Path(sys.executable).resolve())
-    script = str(Path(__file__).resolve())
+def _auto_memory_commands(ctx: Context, *action: str, runtime: tuple[Path, Path] | None = None) -> tuple[str, str]:
+    python_path, script_path = runtime or (Path(sys.executable), Path(__file__))
+    executable = str(python_path.resolve())
+    script = str(script_path.resolve())
     arguments = [
         executable,
         "-I",
@@ -2834,7 +2835,8 @@ def _hook_owned(handler: object, command: str, command_windows: str) -> bool:
     )
 
 
-def auto_hook_document(path: Path, command: str, command_windows: str) -> dict | None:
+def auto_hook_document(path: Path, command: str, command_windows: str, *,
+                       alternates: tuple[tuple[str, str], ...] = ()) -> dict | None:
     if path.exists():
         document = notes_json(path)
         if not isinstance(document.get("hooks"), dict):
@@ -2865,8 +2867,9 @@ def auto_hook_document(path: Path, command: str, command_windows: str) -> dict |
                     ) or (
                         isinstance(candidate_windows, str) and "'memories' 'hook' '--apply'" in candidate_windows
                     )
-                    if is_managed and (not _hook_owned(handler, command, command_windows)
-                                       or set(handler) != {"type", "command", "commandWindows"}):
+                    if is_managed and (set(handler) != {"type", "command", "commandWindows"}
+                                       or not any(_hook_owned(handler, *pair)
+                                                  for pair in ((command, command_windows), *alternates))):
                         raise ValueError(f"Managed Codex memory hook was edited or belongs to another setup: {path}")
         return document
     return None
@@ -2882,25 +2885,14 @@ def auto_hook_count(ctx: Context) -> int:
                for event in AUTO_MEMORY_HOOK_EVENTS)
 
 
-def auto_hooks(ctx: Context, install: bool) -> None:
-    """Idempotently install/remove only our command hooks in $CODEX_HOME/hooks.json."""
-    codex_dir = notes_safe_path(ctx.codex_dir)
-    path = notes_safe_path(codex_dir / "hooks.json")
-    if install and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve()) for p in (sys.executable, __file__)):
-        raise ValueError("Install the hook script and Python outside the shared folder")
-    command, command_windows = _auto_memory_commands(ctx)
-    document = auto_hook_document(path, command, command_windows)
-    original = notes_bytes(document) if document is not None else None
-    if document is None:
-        document = {"hooks": {}}
-
+def edit_auto_hooks(document: dict, command: str, command_windows: str, *, install: bool) -> bool:
     updated = document["hooks"]
     changed = False
     if install:
         for event in AUTO_MEMORY_HOOK_EVENTS:
             groups = updated.setdefault(event, [])
             if not isinstance(groups, list):
-                raise ValueError(f"Invalid hooks entry for {event}: {path}")
+                raise ValueError(f"Invalid hooks entry for {event}")
             found = False
             for group in groups:
                 for handler in group["hooks"]:
@@ -2931,7 +2923,22 @@ def auto_hooks(ctx: Context, install: bool) -> None:
             elif event in updated:
                 del updated[event]
                 changed = True
+    return changed
 
+
+def auto_hooks(ctx: Context, install: bool) -> None:
+    """Idempotently install/remove only our command hooks in $CODEX_HOME/hooks.json."""
+    codex_dir = notes_safe_path(ctx.codex_dir)
+    path = notes_safe_path(codex_dir / "hooks.json")
+    if install and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve()) for p in (sys.executable, __file__)):
+        raise ValueError("Install the hook script and Python outside the shared folder")
+    command, command_windows = _auto_memory_commands(ctx)
+    document = auto_hook_document(path, command, command_windows)
+    original = notes_bytes(document) if document is not None else None
+    if document is None:
+        document = {"hooks": {}}
+
+    changed = edit_auto_hooks(document, command, command_windows, install=install)
     if not changed:
         ctx.info(f"Codex memory hooks already {'installed' if install else 'removed'}: {path}")
         return
@@ -6819,6 +6826,754 @@ def cli_display_name() -> str:
     return name if name else APP_NAME
 
 
+# The installer owns only its program, launchers and explicit integrations.
+# Codex, its native workspace and Syncthing data are never uninstall targets.
+SETUP_SCRIPT = "codex_shared_onboard.py"
+SETUP_RECORD = "install.json"
+SETUP_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}")
+
+
+def add_setup_parsers(commands: argparse._SubParsersAction) -> None:
+    def command(name: str, help_text: str) -> argparse.ArgumentParser:
+        parser = commands.add_parser(name, help=help_text, description=help_text)
+        parser.add_argument("--prefix", type=Path, help="Installation root. Defaults to the installed or per-user location.")
+        parser.add_argument("--apply", action="store_true", default=argparse.SUPPRESS,
+                            help="Apply this plan. By default only inspect and preview.")
+        return parser
+
+    setup = command("setup", "Install a private copy of the CLI or update an existing installation.")
+    setup.add_argument("--mode", choices=("connect", "create", "update", "repair"), default="connect")
+    setup.add_argument("--bin-dir", type=Path, help="Directory for the two user launchers.")
+    setup.add_argument("--adopt-launchers", action="store_true",
+                       help="Back up recognized older launchers and rebind their exact Codex hooks.")
+    path = setup.add_mutually_exclusive_group()
+    path.add_argument("--no-path-update", action="store_true", help="Leave PATH unchanged.")
+    path.add_argument("--add-to-path", action="store_true", help="Add the command directory to the user PATH.")
+    setup.add_argument("--skills", action="store_true", help="Link skills from the selected shared folder.")
+    setup.add_argument("--configure-syncthing", action="store_true", help="Request local Syncthing folder setup.")
+    setup.add_argument("--exchange", action="store_true", help="Prepare the local exchange. Optionally subscribe to a project.")
+    setup.add_argument("--project", help="Shared lowercase project name. Receive only unless --capture is set.")
+    setup.add_argument("--root", type=Path, help="Existing project directory for --project.")
+    setup.add_argument("--capture", action="store_true",
+                       help="Install Codex hooks for all sessions of this project. Models can consume quota.")
+    setup.add_argument("--autostart", action="store_true", help="Register the daemon for future user logins.")
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true", help="Allow daemon delivery and native wake-ups using model quota.")
+    mode.add_argument("--delivery", action="store_true", help="Enable native delivery without a native wake-up.")
+    setup.add_argument("--migrate", action="store_true", help="Explicitly preview or apply the backed-up 0.4 migration.")
+    setup.add_argument("--source", help="Migration only. Use active, current or a verified snapshot ID.")
+    setup.add_argument("--from-installer", metavar="RUNTIME_ID", help=argparse.SUPPRESS)
+
+    uninstall = command("uninstall", "Remove the managed CLI and integrations. Keep projects, archives, memory and skills.")
+    uninstall.add_argument("--from-installer", action="store_true", help=argparse.SUPPRESS)
+    daemon = command("daemon", "Control this installation's background worker and user autostart.")
+    daemon.add_argument("action", choices=("status", "start", "stop", "restart", "enable", "disable", "run", "login"),
+                        metavar="{status,start,stop,restart,enable,disable}")
+    daemon.add_argument("--mode", choices=DAEMON_MODES,
+                        help="sync, delivery, or native. Native can spend model quota.")
+
+
+def setup_default_prefix() -> Path:
+    if is_windows():
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+        return local / "Programs" / "CodexShared"
+    return Path.home() / ".local/share/codex-shared"
+
+
+def setup_running_prefix() -> Path | None:
+    script = Path(__file__).resolve()
+    if script.name == SETUP_SCRIPT and script.parent.name == "app":
+        prefix = script.parent.parent
+        if (prefix / SETUP_RECORD).is_file():
+            return prefix
+    return None
+
+
+def setup_path(value: Path) -> Path:
+    path = notes_safe_path(value.expanduser())
+    if (path == Path(path.anchor) or path == Path.home()
+            or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in str(path))
+            or (is_windows() and any(c in str(path) for c in '"%;!'))):
+        raise ValueError(f"Unsupported installation path: {path}")
+    return path
+
+
+def setup_paths(prefix: Path, bin_dir: Path, ctx: Context) -> None:
+    notes_roots(ctx)
+    for path in (prefix, bin_dir):
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"Expected a directory: {path}")
+        if any((p / ".stfolder").exists() for p in (path, *path.parents)):
+            raise ValueError("Install the program outside synchronized folders")
+        for data in (ctx.codex_dir, ctx.shared_dir):
+            if path.is_relative_to(data) or data.is_relative_to(path):
+                raise ValueError("Program and launcher directories must not overlap Codex or shared data")
+    if prefix.is_relative_to(bin_dir) or (bin_dir.is_relative_to(prefix) and bin_dir != prefix / "bin"):
+        raise ValueError("Use a separate bin directory or the bin subdirectory of the installation")
+    for path in (prefix / "app", prefix / "backups", prefix / "service"):
+        notes_safe_path(path)
+
+
+def setup_read(path: Path, limit: int = 8 * 1024 * 1024) -> bytes | None:
+    notes_safe_path(path)
+    info = migrate_lstat(path)
+    if info is None:
+        return None
+    migrate_regular(path, info)
+    if info.st_size > limit:
+        raise ValueError(f"Unexpected file size: {path}")
+    data = path.read_bytes()
+    if len(data) != info.st_size:
+        raise ValueError(f"File changed while reading: {path}")
+    return data
+
+
+def setup_runtime(prefix: Path, runtime_id: str) -> Path:
+    if not is_windows() or not re.fullmatch(r"python-[0-9a-f]{16}", runtime_id):
+        raise ValueError("Unrecognized embedded interpreter path")
+    return notes_safe_path(prefix / "runtime" / runtime_id / "python.exe")
+
+
+def setup_record(prefix: Path) -> dict | None:
+    path = prefix / SETUP_RECORD
+    if setup_read(path, 65536) is None:
+        return None
+    record = notes_json(path)
+    identity = ("prefix", "python", "bin_dir", "codex_dir", "shared_dir")
+    if (record.get("product") != OPERATOR_APP_NAME or record.get("schema") != 1
+            or any(not isinstance(record.get(k), str) or not Path(record[k]).is_absolute() for k in identity)
+            or Path(record["prefix"]) != prefix or record.get("mode") not in DAEMON_MODES
+            or not isinstance(record.get("version"), str) or not SETUP_VERSION.fullmatch(record["version"])
+            or type(record.get("installer")) is not bool or record.get("path") not in ("none", "profile", "windows")
+            or any(type(record.get(k, False)) is not bool for k in ("profile_created", "path_owned", "path_created"))
+            or (record["path"] == "windows" and not record.get("path_owned"))
+            or any(Path(os.path.abspath(record[k])) != Path(record[k]) for k in identity)
+            or not notes_digest(record.get("script_sha256"))
+            or not isinstance(record.get("legacy"), dict)
+            or any(k not in {cli_launcher_name(name) for name in cli_launcher_names()} or not notes_digest(v)
+                   for k, v in record["legacy"].items())):
+        raise ValueError(f"Unknown or damaged installation record: {path}")
+    python = Path(record["python"])
+    if record["installer"] and python != setup_runtime(prefix, python.parent.name):
+        raise ValueError("Unrecognized embedded interpreter path")
+    return record
+
+
+def setup_context(args: argparse.Namespace) -> Context:
+    installed = setup_running_prefix()
+    lifecycle = args.command in {"setup", "uninstall", "daemon"}
+    prefix = None
+    if lifecycle:
+        prefix = setup_path(args.prefix or installed or setup_default_prefix())
+        args.prefix = prefix
+    elif installed and not (args.codex_dir and args.shared_dir):
+        prefix = installed
+    record = setup_record(prefix) if prefix else None
+    codex = args.codex_dir or (Path(record["codex_dir"]) if record else default_codex_dir())
+    shared = args.shared_dir or (Path(record["shared_dir"]) if record else default_shared_dir())
+    if lifecycle:
+        codex, shared = (notes_safe_path(p.expanduser()) for p in (codex, shared))
+        if record and (codex != Path(record["codex_dir"]) or shared != Path(record["shared_dir"])):
+            raise ValueError("This installation is bound to different Codex or shared directories")
+    return Context(codex.expanduser(), shared.expanduser(), args.apply, args.verbose)
+
+
+def setup_launchers(record: dict) -> dict[Path, bytes]:
+    script = Path(record["prefix"]) / "app" / SETUP_SCRIPT
+    python = Path(record["python"])
+    directory = Path(record["bin_dir"])
+    result = {}
+    for name in cli_launcher_names():
+        if is_windows():
+            local = directory == script.parent.parent / "bin"
+            program = r"%~dp0..\app\codex_shared_onboard.py" if local else str(script)
+            executable = ("%~dp0..\\" + str(python.relative_to(script.parent.parent))
+                          if local and record["installer"] else str(python))
+            line = (f'@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "{CLI_NAME_ENV}={name}"\r\n'
+                    f'"{executable}" -I -B -X utf8 "{program}" %*\r\n')
+        else:
+            line = (f'#!/usr/bin/env sh\nexport {CLI_NAME_ENV}={shlex.quote(name)}\n'
+                    f'exec {shlex.quote(str(python))} -I -B -X utf8 {shlex.quote(str(script))} "$@"\n')
+        result[directory / cli_launcher_name(name)] = line.encode("utf-8")
+    return result
+
+
+def setup_legacy(name: str, data: bytes) -> tuple[Path, Path] | None:
+    """Recognize only the exact direct wrappers written by older install-cli."""
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeError:
+        return None
+    if is_windows():
+        value = re.escape(name.removesuffix(".cmd"))
+        match = re.fullmatch(r'@echo off\n(?:setlocal\nset "CODEX_SHARED_CLI_NAME=' + value +
+                             r'"\n)?"([^"\r\n]+)" "([^"\r\n]+)" %\*\n?', text, re.IGNORECASE)
+        if not match:
+            return None
+        executable, script = (Path(s) for s in match.groups())
+    else:
+        lines = text.splitlines()
+        if len(lines) not in (2, 3) or lines[0] not in ("#!/usr/bin/env sh", "#!/bin/sh"):
+            return None
+        if len(lines) == 3 and lines[1] != f"export {CLI_NAME_ENV}={name}":
+            return None
+        try:
+            parts = shlex.split(lines[-1])
+        except ValueError:
+            return None
+        if len(parts) != 4 or parts[0] != "exec" or parts[-1] != "$@":
+            return None
+        executable, script = Path(parts[1]), Path(parts[2])
+        if lines[-1] != f'exec {shlex.quote(str(executable))} {shlex.quote(str(script))} "$@"':
+            return None
+    if (not executable.is_absolute() or not script.is_absolute() or script.name != SETUP_SCRIPT
+            or not re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", executable.name, re.I)):
+        return None
+    return executable, script
+
+
+def setup_bin(args: argparse.Namespace, previous: dict | None) -> Path:
+    if previous:
+        existing = setup_path(Path(previous["bin_dir"]))
+        if args.bin_dir and setup_path(args.bin_dir) != existing:
+            raise ValueError("An update cannot move the command directory")
+        return existing
+    if args.bin_dir:
+        return setup_path(args.bin_dir)
+    old_bin = default_bin_dir()
+    if is_windows() and not any(path_exists_or_link(old_bin / cli_launcher_name(name)) for name in cli_launcher_names()):
+        return args.prefix / "bin"
+    return setup_path(old_bin)
+
+
+def setup_write(path: Path, value: bytes | None, mode: int | None = None) -> None:
+    if value is None:
+        path.unlink()
+    else:
+        notes_atomic(path, value)
+        if mode is not None and not is_windows():
+            path.chmod(mode)
+
+
+class SetupFiles:
+    """Compare before replacing and undo only our own writes if activation fails."""
+    def __init__(self, ctx: Context):
+        self.ctx = ctx
+        self.pending: list[tuple[Path, bytes | None, bytes | None, int | None, int | None]] = []
+        self.done: list[tuple[Path, bytes | None, bytes | None, int | None]] = []
+
+    def change(self, path: Path, before: bytes | None, after: bytes | None, *, executable: bool = False) -> None:
+        mode = stat.S_IMODE(path.stat().st_mode) if before is not None else None
+        new_mode = 0o755 if executable and not is_windows() else mode
+        if before == after and mode == new_mode:
+            return
+        self.ctx.plan(f"{'remove' if after is None else 'install'} {path}")
+        self.pending.append((path, before, after, mode, new_mode))
+
+    def activate(self) -> None:
+        for path, before, after, mode, new_mode in self.pending:
+            if setup_read(path) != before:
+                raise ValueError(f"Concurrent edit detected: {path}")
+            self.done.append((path, before, after, mode))
+            setup_write(path, after, new_mode)
+        self.pending.clear()
+
+    def restore(self) -> None:
+        for path, before, after, mode in reversed(self.done):
+            try:
+                if setup_read(path) == after:
+                    setup_write(path, before, mode)
+                elif setup_read(path) != before:
+                    self.ctx.warn(f"Preserved concurrent edit during rollback: {path}")
+            except (ValueError, OSError) as exc:
+                self.ctx.warn(f"Could not roll back {path}: {exc}")
+
+
+def setup_launch_plan(changes: SetupFiles, record: dict, previous: dict | None, *,
+                      remove: bool = False, adopt: bool = False) -> list[tuple[Path, Path]]:
+    old = setup_launchers(previous) if previous else {}
+    legacy = record["legacy"]
+    bindings = []
+    for path, rendered in setup_launchers(record).items():
+        before = setup_read(path, 65536)
+        backup = Path(record["prefix"]) / "backups" / (path.name + ".original")
+        saved = None
+        if path.name in legacy:
+            saved = setup_read(backup, 65536)
+            if saved is None or notes_hash(saved) != legacy[path.name]:
+                raise ValueError(f"Cannot verify prior launcher backup: {backup}")
+        if before is not None and before != old.get(path):
+            if previous:
+                raise ValueError(f"Preserving independently edited launcher: {path}. Move it aside before continuing.")
+            binding = setup_legacy(path.name, before)
+            if not binding:
+                raise ValueError(f"Refusing to replace an unrelated launcher: {path}")
+            if not adopt:
+                raise ValueError(f"Older Codex Shared launcher at {path}. Review and use --adopt-launchers to back it up.")
+            if setup_read(backup) is not None:
+                raise ValueError(f"Prior backup already exists: {backup}")
+            bindings.append(binding)
+            changes.change(backup, None, before)
+            legacy[path.name] = notes_hash(before)
+        if remove:
+            changes.change(path, before, saved, executable=saved is not None)
+            if saved is not None:
+                changes.change(backup, saved, None)
+        else:
+            changes.change(path, before, rendered, executable=True)
+    return bindings
+
+
+def setup_hook_plan(changes: SetupFiles, record: dict, bindings: list[tuple[Path, Path]],
+                    *, capture: bool = False, remove: bool = False) -> None:
+    if not capture and not bindings and not remove:
+        return
+    ctx = changes.ctx
+    path = ctx.codex_dir / "hooks.json"
+    commands = _auto_memory_commands(ctx, runtime=(Path(record["python"]), Path(record["prefix"]) / "app" / SETUP_SCRIPT))
+    before = setup_read(path, NOTE_JSON_LIMIT)
+    if not capture and (not before or b"memories" not in before):
+        return
+    previous = tuple(_auto_memory_commands(ctx, runtime=r) for r in bindings)
+    try:
+        document = auto_hook_document(path, *commands, alternates=previous)
+    except ValueError:
+        if capture or bindings or (remove and before and SETUP_SCRIPT.encode() in before):
+            raise
+        ctx.warn("Existing hook configuration was left untouched. Run doctor to check registrations.")
+        return
+    if document is None:
+        document = {"hooks": {}}
+    original = notes_bytes(document)
+    for groups in document["hooks"].values():
+        for group in groups:
+            for handler in group["hooks"]:
+                if any(_hook_owned(handler, *other) for other in previous):
+                    handler["command"], handler["commandWindows"] = commands
+    if capture or (remove and any(_hook_owned(handler, *commands)
+                                 for event in AUTO_MEMORY_HOOK_EVENTS for group in document["hooks"].get(event, [])
+                                 for handler in group["hooks"])):
+        edit_auto_hooks(document, *commands, install=capture)
+    after = notes_bytes(document)
+    if after != original:
+        if before is not None:
+            changes.change(notes_safe_path(next_backup_path(path)), None, before)
+        changes.change(path, before, after)
+        if not remove:
+            ctx.info("Review and trust the updated Codex Shared hooks in Codex before collection.")
+
+
+def setup_path_entry(changes: SetupFiles, record: dict, *, remove: bool = False) -> Callable[[], Callable[[], None]]:
+    ctx = changes.ctx
+    bin_dir = Path(record["bin_dir"])
+
+    def nothing() -> Callable[[], None]:
+        return lambda: None
+
+    if record["path"] == "profile":
+        profile = Path.home() / ".profile"
+        if ":" in str(bin_dir):
+            raise ValueError("A PATH entry cannot contain a colon on Linux")
+        before = setup_read(profile)
+        quoted = shlex.quote(str(bin_dir))
+        block = (f'\n# Codex Shared PATH ({notes_hash(str(bin_dir).encode())[:12]})\n'
+                 f'case ":$PATH:" in *:{quoted}:*) ;; *) export PATH="$PATH":{quoted} ;; esac\n').encode("utf-8")
+        data = before or b""
+        if remove:
+            if block in data:
+                preceding, _, following = data.partition(block)
+                separator = b"\n" if preceding and following and not preceding.endswith(b"\n") else b""
+                remaining = preceding + separator + following
+                changes.change(profile, before, remaining if remaining or not record.get("profile_created") else None)
+            elif data:
+                ctx.warn("The PATH entry was edited or already removed. Leaving the shell profile alone.")
+        elif block not in data:
+            if block.splitlines()[1] in data:
+                raise ValueError("Edited Codex Shared PATH entry in .profile. Review it before repair.")
+            record["profile_created"] = before is None
+            changes.change(profile, before, data + block)
+            ctx.info("Open a new login shell to use the updated PATH.")
+    elif record["path"] == "windows":
+        if not is_windows():
+            raise ValueError("Cannot manage Windows PATH from this operating system")
+        import winreg
+
+        def read(key: int) -> tuple[str | None, int]:
+            try:
+                value, kind = winreg.QueryValueEx(key, WINDOWS_PATH_VALUE_NAME)
+            except FileNotFoundError:
+                return None, winreg.REG_EXPAND_SZ
+            if not isinstance(value, str) or kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                raise ValueError("Unexpected registry type for the user PATH")
+            return value, kind
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_PATH_REGISTRY_KEY) as key:
+            value, kind = read(key)
+        current = value or ""
+        parts = current.split(";")
+        if remove:
+            if str(bin_dir) not in parts:
+                return nothing
+            parts.remove(str(bin_dir))
+            updated = ";".join(parts)
+            if not updated and record.get("path_created"):
+                updated = None
+        else:
+            if windows_path_contains(current, bin_dir):
+                if not record.get("path_owned"):
+                    record["path"] = "none"
+                return nothing
+            record["path_owned"] = True
+            record["path_created"] = value is None
+            updated = current + (";" if current else "") + str(bin_dir)
+        ctx.plan(f"{'remove' if remove else 'add'} {bin_dir} in Windows user PATH")
+
+        def replace(expected: str | None, new: str | None) -> None:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_PATH_REGISTRY_KEY, 0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                if read(key) != (expected, kind):
+                    raise ValueError("User PATH changed during installation")
+                if new is None:
+                    winreg.DeleteValue(key, WINDOWS_PATH_VALUE_NAME)
+                else:
+                    winreg.SetValueEx(key, WINDOWS_PATH_VALUE_NAME, 0, kind, new)
+            broadcast_windows_environment_change(ctx)
+
+        def apply() -> Callable[[], None]:
+            replace(value, updated)
+            return lambda: replace(updated, value)
+        return apply
+    return nothing
+
+
+def setup_daemon(ctx: Context, record: dict, action: str, mode: str | None = None) -> None:
+    prefix = Path(record["prefix"])
+    errors = len(ctx.errors)
+    daemon_manage(ctx, action, prefix=prefix, python=Path(record["python"]),
+                  script=prefix / "app" / SETUP_SCRIPT, mode=mode or record["mode"])
+    if len(ctx.errors) > errors:
+        raise ValueError(f"Daemon action failed: {action}")
+
+
+def setup_integrations(ctx: Context, args: argparse.Namespace) -> None:
+    if args.mode == "create":
+        prepare_shared_layout(ctx)
+    if args.skills:
+        link_shared_skills(ctx)
+    if ctx.errors:
+        raise ValueError("Shared folder or skill setup failed. Review the backup paths above.")
+    if args.exchange:
+        if args.project:
+            project_args = argparse.Namespace(project=args.project, project_action="enable", root=args.root,
+                                              receive_only=not args.capture, all_sessions=args.capture, session=[],
+                                              topic=[], auto_topic=[], no_consolidation=not args.capture)
+            auto_project(ctx, project_args)
+        else:
+            ctx.plan("initialize the private exchange index without enabling any project")
+            with auto_database(ctx, write=ctx.apply, create=ctx.apply):
+                pass
+            ctx.info("Run memories project enable to subscribe to a project.")
+    if args.configure_syncthing:
+        if ctx.apply:
+            configure_syncthing_folder(ctx, args.syncthing_url, args.syncthing_api_key)
+        else:
+            ctx.plan("request Syncthing folder configuration on apply. Device pairing stays manual.")
+
+
+def setup_migration(ctx: Context, args: argparse.Namespace) -> None:
+    if args.migrate:
+        request = build_parser().parse_args(["memories", "migrate", "--source", args.source or "active"])
+        command_migrate(ctx, request)
+
+
+def setup_preflight(ctx: Context, args: argparse.Namespace, previous: dict | None) -> None:
+    ctx.info(f"Codex Shared {APP_VERSION} mode={args.mode} platform={platform.system()} "
+             f"python={platform.python_version()} prefix={args.prefix}")
+    ctx.info(f"codex_dir={ctx.codex_dir} shared_dir={ctx.shared_dir}")
+    for executable in ("codex", "git", "syncthing"):
+        ctx.info(f"{executable}={tool_path(executable) or 'missing from PATH'}")
+    ctx.info("installed_version=" + (previous["version"] if previous else "unmanaged"))
+    if previous and setup_version(previous["version"]) > setup_version(APP_VERSION):
+        raise ValueError("Do not downgrade an installed version")
+    if not previous and args.mode in ("update", "repair") and not args.adopt_launchers:
+        raise ValueError("No managed installation here. Choose connect or create for first-time setup.")
+    if args.source and not args.migrate:
+        raise ValueError("--source requires an explicit --migrate")
+    if bool(args.project) != bool(args.root) or args.capture and not args.project:
+        raise ValueError("Use --project NAME and --root DIR together for project subscriptions or capture")
+    if args.project:
+        args.exchange = True
+    if args.mode != "create" and (args.skills or args.exchange or args.configure_syncthing) and not ctx.shared_dir.is_dir():
+        raise ValueError("Select an existing shared directory or use --mode create")
+    if args.mode != "create" and args.skills and not ctx.shared_skills_dir.is_dir():
+        raise ValueError("Selected directory has no skills-user. Wait for sync or use --mode create.")
+    if is_link_like_path(ctx.memories_dir):
+        ctx.warn("Legacy memory link detected. Preview memories migrate before enabling automatic collection.")
+        if not args.migrate and (args.capture or args.native or args.delivery or args.autostart):
+            raise ValueError("Migrate the linked memory first. Setup never follows it for automatic use.")
+    if args.migrate and auto_live_daemons(ctx):
+        raise ValueError("Stop memory daemons before a layout migration")
+    if args.native or args.capture:
+        ctx.warn("Opted-in model work may consume quota. Capture is independent of the Codex chat memory setting.")
+    elif args.autostart:
+        ctx.warn("Existing project extraction and consolidation settings can consume model quota in any mode.")
+    if args.capture:
+        ctx.warn("All sessions under the selected project may be processed. Use #no-share to skip a turn.")
+    if args.mode == "repair" and previous:
+        ctx.info("Repair keeps the selected profile, projects and daemon preferences.")
+
+
+def setup_version(value: str) -> tuple[int, int, int]:
+    if not SETUP_VERSION.fullmatch(value):
+        raise ValueError("Expected a stable three-part release version")
+    major, minor, patch = value.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None) -> None:
+    prefix = args.prefix
+    bin_dir = setup_bin(args, previous)
+    setup_paths(prefix, bin_dir, ctx)
+    setup_preflight(ctx, args, previous)
+    installed = prefix / "app" / SETUP_SCRIPT
+    source = Path(__file__).resolve()
+    payload = setup_read(source)
+    if not payload or not re.search(rb'^APP_VERSION = "' + re.escape(APP_VERSION.encode()) + rb'"\r?$', payload, re.M):
+        raise ValueError("Cannot verify the installer source")
+    embedded = bool(args.from_installer or (previous and previous["installer"]))
+    python = Path(sys.executable).resolve()
+    if args.from_installer:
+        python = setup_runtime(prefix, args.from_installer)
+        if ctx.apply and python != Path(sys.executable).resolve():
+            raise ValueError("Run the Windows setup backend with its installed runtime")
+    elif embedded:
+        python = Path(previous["python"])
+    if embedded and ctx.apply and not python.is_file():
+        raise ValueError("Windows installer runtime unavailable")
+    if previous and previous["installer"] != embedded:
+        raise ValueError("This prefix belongs to a different installation type")
+    if embedded and previous and not args.from_installer and notes_hash(payload) != previous["script_sha256"]:
+        raise ValueError("Use the Windows installer to change the bundled application and runtime together")
+    if any(p.is_relative_to(ctx.shared_dir) or p.is_relative_to(ctx.codex_dir) for p in (source, python)):
+        raise ValueError("Run setup from outside the Codex and shared data directories")
+    before = setup_read(installed)
+    if not previous and before is not None:
+        raise ValueError("An unmanaged application already exists here. Choose an empty installation directory.")
+    changes = SetupFiles(ctx)
+    if previous and before is not None and notes_hash(before) != previous["script_sha256"]:
+        if args.mode != "repair" or source == installed:
+            raise ValueError("Installed CLI was modified. Run setup --mode repair from a trusted copy.")
+        changes.change(notes_safe_path(next_backup_path(installed)), None, before)
+    changes.change(installed, before, payload)
+    record = dict(previous or {})
+    record.update(product=OPERATOR_APP_NAME, schema=1, version=APP_VERSION, prefix=str(prefix), bin_dir=str(bin_dir),
+                  python=str(python), installer=embedded, script_sha256=notes_hash(payload),
+                  codex_dir=str(ctx.codex_dir), shared_dir=str(ctx.shared_dir),
+                  legacy=dict(previous["legacy"]) if previous else {},
+                  mode="native" if args.native else "delivery" if args.delivery else record.get("mode", "sync"))
+    record.setdefault("path", "none")
+    if not args.no_path_update and (args.add_to_path or (is_windows() and not previous)):
+        record["path"] = "windows" if is_windows() else "profile"
+    bindings = setup_launch_plan(changes, record, previous, adopt=args.adopt_launchers)
+    if not previous and not bindings and args.mode in ("update", "repair"):
+        raise ValueError("No managed installation or legacy launchers here. Choose connect or create.")
+    if previous and previous["python"] != str(python):
+        bindings.append((Path(previous["python"]), installed))
+    setup_hook_plan(changes, record, bindings, capture=args.capture)
+    apply_path = (lambda: lambda: None) if args.no_path_update else setup_path_entry(changes, record)
+    record_path = prefix / SETUP_RECORD
+    changes.change(record_path, setup_read(record_path), notes_bytes(record))
+    preview = Context(ctx.codex_dir, ctx.shared_dir, False, ctx.verbose)
+    setup_migration(preview, args)
+    setup_integrations(preview, args)
+    if preview.errors:
+        raise ValueError("Resolve the preview errors before installing")
+    running = bool(previous and daemon_running(prefix))
+    enabled = bool(previous and daemon_autostart(prefix))
+    rebind = bool(previous and enabled and (previous["python"] != record["python"] or previous["mode"] != record["mode"]))
+    if running:
+        ctx.plan("stop and restart the managed daemon around activation")
+    enable_startup = (args.autostart and not enabled) or rebind
+    if enable_startup:
+        ctx.plan(f"enable login startup in {record['mode']} mode. No immediate start on new installations.")
+    if not ctx.apply:
+        if not args.from_installer:
+            ctx.info("Preview only. No settings changed. Repeat with --apply to install.")
+        return
+    undo_path = lambda: None
+    startup_changed = False
+    had_service = (prefix / "service").exists()
+    stopped = False
+    try:
+        if running:
+            setup_daemon(ctx, previous, "stop")
+            stopped = True
+        if rebind:
+            setup_daemon(ctx, previous, "disable")
+            startup_changed = True
+        changes.activate()
+        undo_path = apply_path()
+        if enable_startup:
+            startup_changed = True
+            setup_daemon(ctx, record, "enable")
+        setup_migration(ctx, args)
+        setup_integrations(ctx, args)
+    except Exception:
+        if startup_changed:
+            with contextlib.suppress(*AUTO_ERRORS):
+                setup_daemon(ctx, record, "disable")
+            if not had_service:
+                daemon_cleanup(ctx, prefix)
+        try:
+            undo_path()
+        except (ValueError, OSError) as exc:
+            ctx.warn(f"Could not restore PATH: {exc}")
+        changes.restore()
+        if previous:
+            if startup_changed and enabled:
+                setup_daemon(ctx, previous, "enable")
+            if stopped:
+                setup_daemon(ctx, previous, "start")
+        raise
+    ctx.info(f"Installed Codex Shared {APP_VERSION} in {prefix}. Commands: {bin_dir}")
+    if not is_windows() and record["path"] == "none":
+        ctx.info(f"Check that {bin_dir} is on PATH or use setup --add-to-path.")
+    if stopped:
+        try:
+            setup_daemon(Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose), record, "start")
+        except AUTO_ERRORS as exc:
+            ctx.warn(f"Installed {APP_VERSION}, but the worker did not restart: {exc}. "
+                     "Run daemon status and daemon start --apply.")
+    if args.from_installer:
+        return  # The Windows wizard displays the same doctor report on its final page.
+    ctx.info("Local post-install diagnostics")
+    try:
+        result = subprocess.run([str(python), "-I", "-B", "-X", "utf8", str(installed), "doctor"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        ctx.warn(f"Installation completed. Could not run doctor: {exc}")
+        return
+    ctx.info(result.stdout.decode("utf-8", "replace").replace("\r\n", "\n").rstrip())
+    if result.returncode:
+        ctx.warn("Installation completed, but doctor reported errors. Run codex-shared doctor to inspect them.")
+
+
+def setup_remove(ctx: Context, record: dict, from_installer: bool) -> None:
+    prefix = Path(record["prefix"])
+    script = prefix / "app" / SETUP_SCRIPT
+    current = setup_read(script)
+    if current is not None and notes_hash(current) != record["script_sha256"]:
+        raise ValueError("Installed script changed. Repair it before uninstalling.")
+    changes = SetupFiles(ctx)
+    setup_launch_plan(changes, record, record, remove=True)
+    setup_hook_plan(changes, record, [], remove=True)
+    # A shell autostart entry and PATH may share .profile. Read it after
+    # removing login startup so neither edit can undo the other.
+    if not ctx.apply or (record["installer"] and not from_installer):
+        setup_path_entry(changes, record, remove=True)
+    changes.change(script, current, None)
+    changes.change(prefix / SETUP_RECORD, setup_read(prefix / SETUP_RECORD), None)
+    ctx.info("Keep .codex, skills, project data, migration archives and Syncthing folders.")
+    running = daemon_running(prefix)
+    enabled = daemon_autostart(prefix)
+    if running or enabled:
+        ctx.plan("stop the managed worker and remove its login entry")
+    if record["installer"] and not from_installer:
+        uninstaller = notes_safe_path(prefix / "unins000.exe")
+        if not uninstaller.is_file():
+            raise ValueError("Windows uninstaller missing. Repair from the Windows setup executable.")
+        ctx.plan("start the per-user Windows uninstaller to remove the private runtime")
+        if ctx.apply:
+            subprocess.Popen([str(uninstaller), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                             cwd=prefix.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+            ctx.info("Windows removal started. The uninstaller completes after this command exits.")
+        return
+    if not ctx.apply:
+        return
+    if running:
+        setup_daemon(ctx, record, "stop")
+    undo_path = lambda: None
+    try:
+        if enabled:
+            setup_daemon(ctx, record, "disable")
+        daemon_cleanup(ctx, prefix)
+        if ctx.errors:
+            raise ValueError("Resolve the daemon cleanup errors before uninstalling.")
+        undo_path = setup_path_entry(changes, record, remove=True)()
+        changes.activate()
+    except Exception:
+        changes.restore()
+        undo_path()
+        if enabled:
+            setup_daemon(ctx, record, "enable")
+        if running:
+            setup_daemon(ctx, record, "start")
+        raise
+    for directory in (prefix / "bin", prefix / "app", prefix / "backups"):
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+    ctx.info("Removed managed Codex Shared program files.")
+
+
+def setup_daemon_action(ctx: Context, args: argparse.Namespace, record: dict) -> None:
+    if args.mode and args.action not in ("start", "restart", "enable", "run", "login"):
+        raise ValueError("--mode applies only when starting, restarting or enabling the daemon")
+    if args.mode and args.mode != record["mode"] and args.action in ("start", "restart") and daemon_autostart(args.prefix):
+        raise ValueError("Change the login mode with daemon disable and daemon enable --mode before starting")
+    setup_daemon(ctx, record, args.action, args.mode)
+    if ctx.apply and args.mode and args.mode != record["mode"] and args.action in ("enable", "start", "restart"):
+        notes_atomic(args.prefix / SETUP_RECORD, notes_bytes({**record, "mode": args.mode}))
+
+
+def command_lifecycle(ctx: Context, args: argparse.Namespace) -> int:
+    prefix = args.prefix
+    command = args.command
+    if command == "daemon" and args.action in ("run", "login", "status"):
+        locked = False
+    else:
+        locked = ctx.apply
+    lock = prefix / ".setup.lock"
+    fresh = cleanup = remove_prefix = False
+    try:
+        if command != "setup" and not (prefix / SETUP_RECORD).is_file():
+            raise ValueError("No managed installation. Run setup first or specify --prefix.")
+        if locked and command == "setup":
+            setup_paths(prefix, setup_bin(args, setup_record(prefix)), ctx)
+            fresh = not (prefix / SETUP_RECORD).exists()
+            if fresh and path_exists_or_link(lock):
+                raise ValueError(f"Unrecognized setup lock in an unmanaged directory: {lock}")
+            remove_prefix = not prefix.exists()
+            prefix.mkdir(mode=0o700, parents=True, exist_ok=True)
+        guard = memory_file_lock(lock, "Another installation operation is active", seed_byte=True)
+        with guard if locked else contextlib.nullcontext():
+            cleanup = locked and command == "setup" and fresh
+            record = setup_record(prefix)
+            if record:
+                setup_paths(prefix, setup_path(Path(record["bin_dir"])), ctx)
+                if ctx.codex_dir != Path(record["codex_dir"]) or ctx.shared_dir != Path(record["shared_dir"]):
+                    raise ValueError("Installation profile changed during startup")
+            if command == "setup":
+                setup_program(ctx, args, record)
+            elif not record:
+                raise ValueError("Installation was removed before the operation started")
+            elif command == "uninstall":
+                setup_remove(ctx, record, args.from_installer)
+                cleanup = remove_prefix = True
+            else:
+                setup_daemon_action(ctx, args, record)
+    except AUTO_ERRORS as exc:
+        ctx.error(f"Codex Shared {command}: {exc}")
+    finally:
+        if locked and cleanup and not (prefix / SETUP_RECORD).exists():
+            with contextlib.suppress(OSError, ValueError):
+                if setup_read(lock, 2) == b"0":
+                    lock.unlink()
+                if remove_prefix:
+                    prefix.rmdir()
+    return 1 if ctx.errors else 0
+
+
 # The installed worker is separate from interactive "memories daemon".
 DAEMON_MODES = ("sync", "delivery", "native")
 DAEMON_INTERVAL = 60
@@ -7527,14 +8282,15 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"{prog_name} {APP_VERSION}")
-    parser.add_argument("--codex-dir", type=Path, default=default_codex_dir())
-    parser.add_argument("--shared-dir", type=Path, default=default_shared_dir())
+    parser.add_argument("--codex-dir", type=Path, help="Override the local Codex profile.")
+    parser.add_argument("--shared-dir", type=Path, help="Override the shared folder.")
     parser.add_argument("--apply", action="store_true", help="Actually change files. Default is dry-run.")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--syncthing-url", default=DEFAULT_SYNCTHING_URL)
     parser.add_argument("--syncthing-api-key", default=None)
 
     sub = parser.add_subparsers(dest="command", required=True)
+    add_setup_parsers(sub)
     install = sub.add_parser(
         "install",
         help="Prepare shared folder and link shared user skills. Options: --apply, --configure-syncthing.",
@@ -8118,6 +8874,14 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
         ctx.warn(f"Conflict-like file found: {path}")
 
     print(f"python={sys.version.split()[0]} ({sys.executable})")
+    print(f"codex={tool_path('codex') or 'missing'}")
+    installation = setup_running_prefix()
+    if installation:
+        print(f"installation={installation} version={APP_VERSION}")
+        try:
+            print(f"managed_daemon running={daemon_running(installation)} autostart={daemon_autostart(installation)}")
+        except (OSError, ValueError) as exc:
+            ctx.warn(f"Cannot inspect managed service: {exc}")
     git = tool_path("git")
     syncthing = tool_path("syncthing")
     overview.syncthing_path = bool(syncthing)
@@ -8310,6 +9074,135 @@ def safe_cleanup_self_test_case(case_dir: Path, base_dir: Path) -> None:
         base_dir.rmdir()
     except OSError:
         pass
+
+
+def self_test_installer(root: Path) -> None:
+    from unittest.mock import patch
+
+    root = root.absolute()
+    prefix = root / "installation"
+    codex, shared, project = root / "private profile", root / "exchange", root / "project"
+    codex.mkdir(parents=True)
+    project.mkdir()
+    prefix.mkdir()
+    (codex / "auth.json").write_bytes(b"private fixture")
+    hooks = codex / "hooks.json"
+    foreign = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}
+    hooks.write_bytes(notes_bytes(foreign))
+    directory = root / "user bin"
+    name = cli_launcher_names()[0]
+    launcher = directory / cli_launcher_name(name)
+    installed = prefix / "app" / SETUP_SCRIPT
+    context = Context(codex, shared, True)
+    profile = ["--codex-dir", str(codex), "--shared-dir", str(shared)]
+
+    def call(action: str, *args: str, error: str = "") -> str:
+        flags = ["--bin-dir", str(directory), "--no-path-update"] if action == "setup" else []
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = main([*profile, action, "--prefix", str(prefix), *flags, *args])
+        output = buffer.getvalue()
+        assert_true(result == int(bool(error)) and error in output, f"{action} {args} ({result}): {output}")
+        return output
+
+    call("setup", "--mode", "create")
+    assert_true(not shared.exists() and not list(prefix.iterdir()) and not directory.exists(),
+                "Installer preview must be read-only")
+    call("setup", "--mode", "repair", "--apply", error="No managed installation")
+    assert_true(prefix.is_dir() and not list(prefix.iterdir()), "Failed first apply must leave a reusable prefix")
+    lock = prefix / ".setup.lock"
+    lock.write_bytes(b"0")
+    call("setup", "--apply", error="Unrecognized setup lock")
+    assert_true(lock.read_bytes() == b"0", "Do not adopt an unmanaged lock")
+    lock.unlink()
+    call("setup", "--capture", "--apply", error="--project")
+    call("setup", "--source", "current", error="--migrate")
+    directory.mkdir()
+    launcher.write_bytes(b"another application")
+    call("setup", "--adopt-launchers", "--apply", error="unrelated launcher")
+    assert_true(launcher.read_bytes() == b"another application", "Must preserve an unrelated command")
+    old_python = root / ("python.exe" if is_windows() else "python3")
+    old_script = root / "legacy" / SETUP_SCRIPT
+    legacy = render_cli_launcher(old_script, name, old_python).encode("utf-8")
+    launcher.write_bytes(legacy)
+    call("setup", "--apply", error="--adopt-launchers")
+
+    # A failure after writing the app must put both the old launcher and hooks back.
+    old_commands = _auto_memory_commands(context, runtime=(old_python, old_script))
+    existing = notes_json(hooks)
+    edit_auto_hooks(existing, *old_commands, install=True)
+    hooks.write_bytes(notes_bytes(existing))
+    integrations = setup_integrations
+
+    def interrupt(ctx: Context, args: argparse.Namespace) -> None:
+        if ctx.apply:
+            raise ValueError("synthetic activation failure")
+        integrations(ctx, args)
+
+    with patch.dict(globals(), setup_integrations=interrupt):
+        call("setup", "--adopt-launchers", "--apply", error="synthetic activation failure")
+    assert_true(not installed.exists() and not setup_record(prefix) and launcher.read_bytes() == legacy
+                and notes_json(hooks) == existing, "Failed activation must restore the prior installation")
+    call("setup", "--mode", "create", "--adopt-launchers", "--exchange",
+         "--project", "fixture", "--root", str(project), "--apply")
+    record = setup_record(prefix)
+    assert_true(record and record["version"] == APP_VERSION and record["mode"] == "sync"
+                and record["path"] == "none" and not daemon_autostart(prefix), "Unexpected install defaults")
+    commands = _auto_memory_commands(context, runtime=(Path(record["python"]), installed))
+    assert_true(auto_hook_document(hooks, *commands) is not None, "Adoption must bind exact legacy hooks")
+    with auto_database(context) as db:
+        row = db.execute("SELECT sessions FROM projects WHERE project='fixture'").fetchone()
+        assert_true(json.loads(row[0]) == "receive", "Project capture must require explicit consent")
+    call("setup", "--mode", "update", "--apply")
+    assert_true(setup_record(prefix) == record, "Updating must preserve settings")
+    launcher.unlink()
+    call("setup", "--mode", "repair", "--apply")
+    rendered = launcher.read_bytes()
+    launcher.write_bytes(b"locally edited")
+    call("uninstall", "--apply", error="independently edited")
+    assert_true(installed.is_file() and launcher.read_bytes() == b"locally edited", "Uninstall must fail closed")
+    launcher.write_bytes(rendered)
+    installed.write_bytes(b"local change")
+    call("setup", "--mode", "update", "--apply", error="modified")
+    call("setup", "--mode", "repair", "--apply")
+    assert_true(any(p.read_bytes() == b"local change" for p in installed.parent.iterdir() if p != installed),
+                "Repair must keep the unexpected script")
+    call("daemon", "status")
+    call("uninstall")
+    assert_true(installed.is_file(), "Uninstall preview must not remove the app")
+    call("uninstall", "--apply")
+    assert_true(not installed.exists() and launcher.read_bytes() == legacy and not setup_record(prefix)
+                and (codex / "auth.json").read_bytes() == b"private fixture" and shared.is_dir()
+                and notes_json(hooks) == foreign, "Uninstall must preserve profiles, unrelated hooks and old commands")
+
+    # A CLI-only install must not enable capture, even when a project folder already exists.
+    launcher.unlink()
+    hooks.unlink()
+    call("setup", "--apply")
+    assert_true(not hooks.exists(), "CLI alone must not register hooks")
+    another = root / "another project"
+    another.mkdir()
+    call("setup", "--project", "consent", "--root", str(another), "--capture", "--apply")
+    with auto_database(context) as db:
+        row = db.execute("SELECT sessions FROM projects WHERE project='consent'").fetchone()
+        assert_true(json.loads(row[0]) == "all" and hooks.exists(), "Capture opt-in must register the project")
+    call("uninstall", "--apply")
+
+    if not is_windows():
+        home = root / "mock login"
+        home.mkdir()
+        profile_path = home / ".profile"
+        profile_path.write_bytes(b"# existing custom profile\n")
+        with patch.dict(os.environ, HOME=str(home), SHELL="/bin/sh"), patch.dict(
+                globals(), _daemon_startup_target=lambda prefix: ("shell", profile_path)):
+            argv = [*profile, "setup", "--prefix", str(prefix), "--bin-dir", str(directory),
+                    "--add-to-path", "--autostart", "--apply"]
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                assert_true(main(argv) == 0, output.getvalue())
+            assert_true(daemon_autostart(prefix) and b"Codex Shared PATH" in profile_path.read_bytes(),
+                        "PATH and startup should coexist")
+            call("uninstall", "--apply")
+            assert_true(profile_path.read_bytes() == b"# existing custom profile\n", "Preserve user login settings")
 
 
 def self_test_daemon_manager(root: Path) -> None:
@@ -11984,6 +12877,7 @@ def command_self_test() -> int:
             junction_stub_backups = sorted(junction_stub_case.glob("local-link.link-stub-bak-*"))
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
+        self_test_installer(case_dir / "installer_tests")
         self_test_daemon_manager(case_dir / "daemon_tests")
         self_test_overview(case_dir / "overview-tests")
         self_test_daemon_presence(case_dir / "daemon-presence-tests")
@@ -12012,8 +12906,14 @@ def command_self_test() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ctx = Context(args.codex_dir.expanduser(), args.shared_dir.expanduser(), args.apply, args.verbose)
+    try:
+        ctx = setup_context(args)
+    except AUTO_ERRORS as exc:
+        print(f"[ERROR] Could not load installation profile: {exc}")
+        return 1
 
+    if args.command in {"setup", "uninstall", "daemon"}:
+        return command_lifecycle(ctx, args)
     if args.command == "install":
         return command_install(ctx, configure_syncthing=args.configure_syncthing, args=args)
     if args.command in {"status", "doctor"}:
