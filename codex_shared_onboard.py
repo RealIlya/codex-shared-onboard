@@ -6819,6 +6819,705 @@ def cli_display_name() -> str:
     return name if name else APP_NAME
 
 
+# The installed worker is separate from interactive "memories daemon".
+DAEMON_MODES = ("sync", "delivery", "native")
+DAEMON_INTERVAL = 60
+DAEMON_START_WAIT = 10
+DAEMON_STOP_WAIT = 10
+DAEMON_TOKEN_ENV = "CODEX_SHARED_DAEMON_LAUNCH"
+
+
+def _daemon_id(prefix: Path) -> str:
+    return hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(prefix)))).hexdigest()[:20]
+
+
+def _daemon_profile(ctx: Context) -> list[str]:
+    return [os.path.normcase(os.path.abspath(path)) for path in (ctx.codex_dir, ctx.shared_dir)]
+
+
+def _daemon_file(path: Path) -> os.stat_result | None:
+    notes_safe_path(path)
+    info = migrate_lstat(path)
+    if info is not None:
+        migrate_regular(path, info)
+    return info
+
+
+def _daemon_read(path: Path, limit: int = 65536) -> bytes | None:
+    info = _daemon_file(path)
+    if info is None:
+        return None
+    if info.st_size > limit:
+        raise ValueError(f"Daemon control file is too large: {path}")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > limit:
+        raise ValueError(f"Daemon control file is too large: {path}")
+    return data
+
+
+def _daemon_json(path: Path) -> dict | None:
+    data = _daemon_read(path)
+    if data is None:
+        return None
+    try:
+        result = json.loads(data)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid daemon control file: {path}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"Invalid daemon control file: {path}")
+    return result
+
+
+def _daemon_write(path: Path, data: dict, *, exclusive: bool = False) -> None:
+    _daemon_file(path)
+    payload = (json.dumps(data, sort_keys=True) + "\n").encode("ascii")
+    _daemon_retry_sharing(lambda: notes_atomic(path, payload, exclusive=exclusive))
+
+
+def _daemon_retry_sharing(operation: Callable[[], None]) -> None:
+    # A concurrent reader briefly prevents replace or unlink on Windows.
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            operation()
+            return
+        except PermissionError as exc:
+            if (not is_windows() or getattr(exc, "winerror", None) not in (5, 32, 33)
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.025)
+
+
+def _daemon_service(prefix: Path, *, create: bool = False) -> Path | None:
+    prefix = notes_safe_path(prefix)
+    folder = notes_safe_path(prefix / "service")
+    info = migrate_lstat(folder)
+    if info is None and not create:
+        return None
+    if info is None:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    elif not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"Daemon state is not a directory: {folder}")
+    owner_path = folder / "owner.json"
+    owner = {"schema": 1, "prefix": os.path.normcase(str(prefix)), "owner": "codex-shared-daemon"}
+    current = _daemon_json(owner_path)
+    if current is None and create:
+        if any(folder.iterdir()):
+            # Another initializer may be publishing the same exclusive marker.
+            deadline = time.monotonic() + 0.5
+            while current is None and time.monotonic() < deadline:
+                time.sleep(0.025)
+                current = _daemon_json(owner_path)
+        else:
+            _daemon_write(owner_path, owner, exclusive=True)
+            current = _daemon_json(owner_path)
+    if current != owner:
+        raise ValueError(f"Refusing daemon state without a valid ownership record: {folder}")
+    return folder
+
+
+def _daemon_locked(folder: Path) -> bool:
+    path = folder / "worker.lock"
+    if _daemon_file(path) is None:
+        return False
+    try:
+        with path.open("rb", buffering=0) as stream:
+            if is_windows():
+                try:
+                    stream.read(1)  # A held Windows byte-range lock prevents this read.
+                except PermissionError:
+                    return True
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def daemon_running(prefix: Path) -> bool:
+    folder = _daemon_service(prefix)
+    return folder is not None and _daemon_locked(folder)
+
+
+def _daemon_command(ctx: Context, python: Path, script: Path, action: str, mode: str) -> list[str]:
+    command = [
+        os.path.abspath(python), "-I", "-B", "-X", "utf8", os.path.abspath(script),
+        "--codex-dir", os.path.abspath(ctx.codex_dir),
+        "--shared-dir", os.path.abspath(ctx.shared_dir),
+        "daemon", action, "--mode", mode, "--apply",
+    ]
+    if any(any(ord(character) < 32 for character in arg) for arg in command):
+        raise ValueError("Daemon paths cannot contain control characters")
+    return command
+
+
+def _daemon_valid_profile(profile: object) -> bool:
+    return (isinstance(profile, list) and len(profile) == 2
+            and all(isinstance(value, str) and os.path.isabs(value) for value in profile))
+
+
+def _daemon_runtime_record(folder: Path, *, process: bool = False) -> dict | None:
+    path = folder / ("process.json" if process else "request.json")
+    record = _daemon_json(path)
+    if record is None:
+        return None
+    fields = {"mode", "profile", "token"}
+    if process:
+        fields.update(("pid", "phase", "error"))
+    if (set(record) != fields or record["mode"] not in DAEMON_MODES
+            or not _daemon_valid_profile(record["profile"]) or not isinstance(record["token"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", record["token"])):
+        raise ValueError(f"Invalid daemon runtime record: {path}")
+    if process and (type(record["pid"]) is not int or record["pid"] < 1
+                    or record["phase"] not in ("running", "stopped", "failed")
+                    or not isinstance(record["error"], str)):
+        raise ValueError(f"Invalid daemon process record: {path}")
+    return record
+
+
+def _daemon_new_request(ctx: Context, folder: Path, mode: str) -> dict:
+    request = {"mode": mode, "profile": _daemon_profile(ctx), "token": uuid.uuid4().hex}
+    _daemon_runtime_record(folder)
+    _daemon_write(folder / "request.json", request)
+    return request
+
+
+def _daemon_start(ctx: Context, folder: Path, python: Path, script: Path, mode: str) -> None:
+    process = _daemon_runtime_record(folder, process=True)
+    if _daemon_locked(folder):
+        request = _daemon_runtime_record(folder)
+        if (process is not None and process["phase"] == "running" and process["mode"] == mode
+                and process["profile"] == _daemon_profile(ctx) and request is not None
+                and request["token"] == process["token"]):
+            ctx.info(f"Managed daemon is already running ({mode}, PID {process['pid']}).")
+            return
+        raise ValueError("Managed daemon is active or stopping. Check daemon status before starting it")
+    command = _daemon_command(ctx, python, script, "run", mode)
+    request = _daemon_new_request(ctx, folder, mode)
+    env = dict(os.environ, **{DAEMON_TOKEN_ENV: request["token"]})
+    ctx.plan(f"Start managed daemon ({mode})")
+    try:
+        options = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+                   if is_windows() else {"start_new_session": True})
+        child = subprocess.Popen(command, env=env, cwd=folder.parent, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        deadline = time.monotonic() + DAEMON_START_WAIT
+        while time.monotonic() < deadline:
+            process = _daemon_runtime_record(folder, process=True)
+            if (process is not None and process["token"] == request["token"] and process["pid"] == child.pid
+                    and process["phase"] == "running" and _daemon_locked(folder) and child.poll() is None):
+                ctx.info(f"Managed daemon is running ({mode}, PID {child.pid}).")
+                return
+            if child.poll() is not None:
+                raise ValueError(f"Managed daemon exited during start ({child.returncode}). See {folder / 'worker.log'}")
+            time.sleep(0.05)
+        raise ValueError(f"Managed daemon did not acknowledge startup. See {folder / 'worker.log'}")
+    except (OSError, ValueError, KeyboardInterrupt):
+        if _daemon_runtime_record(folder) == request:
+            _daemon_retry_sharing((folder / "request.json").unlink)
+        raise
+
+
+def _daemon_stop(ctx: Context, folder: Path) -> None:
+    if _daemon_runtime_record(folder) is not None:
+        ctx.plan("Request managed daemon to stop")
+        _daemon_retry_sharing((folder / "request.json").unlink)
+    deadline = time.monotonic() + DAEMON_STOP_WAIT
+    while _daemon_locked(folder):
+        if time.monotonic() >= deadline:
+            raise ValueError("Stop requested. The managed daemon is finishing its current cycle. Check daemon status, "
+                             "retry once stopped, and run daemon start --apply to resume if needed")
+        time.sleep(0.1)
+    ctx.info("Managed daemon is stopped.")
+
+
+def _daemon_take_lifetime_lock(folder: Path, lifetime: contextlib.ExitStack) -> None:
+    worker_lock = folder / "worker.lock"
+    busy = "The installed daemon already holds its lifetime lock"
+    for attempt in range(5):
+        try:
+            lifetime.enter_context(memory_file_lock(worker_lock, busy, seed_byte=True))
+            return
+        except ValueError:
+            # A read-only Linux status probe can briefly hold a shared lock.
+            if attempt == 4 or _daemon_locked(folder):
+                raise
+            time.sleep(0.025)
+
+
+@contextlib.contextmanager
+def _daemon_login_setup_lock(prefix: Path) -> Iterable[None]:
+    # Use the installer's seeded byte, but open it without creating a file.
+    # A stale login command must not recreate a removed installation's lock.
+    path = prefix / ".setup.lock"
+    if _daemon_file(path) is None:
+        raise ValueError("The installation lock is unavailable")
+    with path.open("r+b", buffering=0) as stream:
+        try:
+            if is_windows():
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("An installation operation is active") from exc
+        if stream.read(1) != b"0":
+            raise ValueError("The installation lock is invalid")
+        install = _daemon_json(prefix / "install.json")
+        if install is None or install.get("version") != APP_VERSION:
+            raise ValueError("The installation changed before the daemon could start")
+        yield
+
+
+def _daemon_run(ctx: Context, folder: Path, mode: str, *, login: bool) -> None:
+    with contextlib.ExitStack() as lifetime:
+        if login:
+            with (_daemon_login_setup_lock(folder.parent),
+                  memory_file_lock(folder / "manager.lock", "Another daemon control operation is active",
+                                   seed_byte=True)):
+                startup = _daemon_startup(folder)
+                if (startup is None or not _daemon_startup_present(startup) or startup["mode"] != mode
+                        or startup["profile"] != _daemon_profile(ctx) or _daemon_locked(folder)):
+                    return
+                _daemon_take_lifetime_lock(folder, lifetime)
+                request = _daemon_new_request(ctx, folder, mode)
+        else:
+            token = os.environ.pop(DAEMON_TOKEN_ENV, None)
+            request = _daemon_runtime_record(folder)
+            if not token or request != {"mode": mode, "profile": _daemon_profile(ctx), "token": token}:
+                raise ValueError("No matching launch request for the installed daemon")
+            _daemon_take_lifetime_lock(folder, lifetime)
+        if _daemon_runtime_record(folder) != request:
+            return
+        os.chdir(folder.parent)
+        _daemon_runtime_record(folder, process=True)
+        log = folder / "worker.log"
+        _daemon_file(log)
+        options = argparse.Namespace(memories_command="daemon", native=mode != "sync",
+                                     no_native_wake=mode == "delivery", once=False, interval=DAEMON_INTERVAL,
+                                     idle_seconds=600, model_home=None)
+        process = dict(request, pid=os.getpid(), phase="running", error="")
+        with (log.open("w", encoding="utf-8", buffering=1) as stream,
+              contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream),
+              auto_daemon_presence(ctx, options)):
+            _daemon_write(folder / "process.json", process)
+            try:
+                while _daemon_runtime_record(folder) == request:
+                    cycle = Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose)
+                    # Keep only the most recent cycle's diagnostics.
+                    stream.seek(0)
+                    stream.truncate()
+                    auto_cycle(cycle, options)
+                    error = " | ".join(cycle.errors + cycle.warnings)[:2048]
+                    if error != process["error"]:
+                        process["error"] = error
+                        _daemon_write(folder / "process.json", process)
+                    deadline = time.monotonic() + DAEMON_INTERVAL
+                    while time.monotonic() < deadline and _daemon_runtime_record(folder) == request:
+                        time.sleep(0.25)
+            except KeyboardInterrupt:
+                pass
+            except Exception as exc:
+                process.update(phase="failed", error=str(exc)[:2048])
+                raise
+            finally:
+                if process["phase"] != "failed":
+                    process["phase"] = "stopped"
+                _daemon_write(folder / "process.json", process)
+
+
+def _daemon_systemd(*args: str) -> bool:
+    executable = shutil.which("systemctl")
+    if not executable:
+        return False
+    try:
+        result = subprocess.run([executable, "--user", *args], timeout=4, check=False,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _daemon_windows_startup() -> Path:
+    import ctypes
+
+    # FOLDERID_Startup is per-user and honors redirected shell folders.
+    guid = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID("B97D20BB-F46A-4C97-BA10-5E3608430854").bytes_le)
+    result = ctypes.c_wchar_p()
+    try:
+        code = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(result))
+        if code or not result.value:
+            raise ValueError(f"Cannot locate the Windows user Startup folder (0x{code & 0xffffffff:08x})")
+        return Path(result.value)
+    finally:
+        if result:
+            ctypes.windll.ole32.CoTaskMemFree(ctypes.cast(result, ctypes.c_void_p))
+
+
+def _daemon_windows_shortcut(folder: Path, command: list[str]) -> bytes:
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    powershell = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    target = Path(command[0])
+    pythonw = target.with_name("pythonw.exe")
+    if pythonw.is_file():
+        target = pythonw
+    # COM receives JSON data through stdin. Paths are never evaluated as PowerShell code.
+    code = """
+$ErrorActionPreference = 'Stop'
+$settings = ([Console]::In.ReadToEnd() | ConvertFrom-Json)
+$shell = New-Object -ComObject WScript.Shell
+$link = $shell.CreateShortcut($settings.path)
+$link.TargetPath = $settings.target
+$link.Arguments = $settings.arguments
+$link.WorkingDirectory = $settings.directory
+$link.Description = 'Codex Shared managed memory daemon'
+$link.WindowStyle = 7
+$link.Save()
+"""
+    encoded = base64.b64encode(code.encode("utf-16-le")).decode("ascii")
+    with tempfile.TemporaryDirectory(prefix="shortcut-", dir=folder) as temporary:
+        link = Path(temporary) / "daemon.lnk"
+        data = json.dumps({"path": str(link), "target": str(target), "directory": str(folder.parent),
+                           "arguments": subprocess.list2cmdline(command[1:])})
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                                input=data.encode("ascii"), capture_output=True, timeout=15,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            raise ValueError("Windows could not create the Codex Shared Startup shortcut")
+        return link.read_bytes()
+
+
+def _daemon_startup_target(prefix: Path) -> tuple[str, Path]:
+    name = f"codex-shared-daemon-{_daemon_id(prefix)}"
+    if is_windows():
+        return "windows", _daemon_windows_startup() / (name + ".lnk")
+    config = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not config.is_absolute():
+        config = Path.home() / ".config"
+    if _daemon_systemd("show-environment"):
+        return "systemd", config / "systemd" / "user" / (name + ".service")
+    if not is_wsl() and (os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DISPLAY")
+                         or os.environ.get("WAYLAND_DISPLAY")):
+        return "desktop", config / "autostart" / (name + ".desktop")
+    shell = os.environ.get("SHELL")
+    if not shell:
+        import pwd
+
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+    shell = Path(shell).name
+    if shell == "fish":
+        return "fish", config / "fish" / "conf.d" / (name + ".fish")
+    if shell == "zsh":
+        return "shell", Path(os.environ.get("ZDOTDIR", str(Path.home()))).absolute() / ".zshrc"
+    if shell == "bash":
+        return "shell", Path.home() / ".bashrc"
+    if shell in ("sh", "dash", "ksh", "ash"):
+        return "shell", Path.home() / ".profile"
+    raise ValueError(f"No autostart entry is supported for shell {shell!r} without a systemd user session")
+
+
+def _daemon_startup_data(folder: Path, backend: str, command: list[str]) -> bytes:
+    if backend == "windows":
+        return _daemon_windows_shortcut(folder, command)
+    if backend == "systemd":
+        def quote(argument: str) -> str:
+            return '"' + argument.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+        arguments = [":" + command[0], *command[1:]]
+        return ("[Unit]\nDescription=Codex Shared managed memory daemon\n\n[Service]\nType=exec\nExecStart="
+                + " ".join(map(quote, arguments)) + "\n\n[Install]\nWantedBy=default.target\n").encode("utf-8")
+    if backend == "desktop":
+        def quote(argument: str) -> str:
+            escaped = "".join("\\" + char if char in ('\\', '"', chr(96), "$") else char for char in argument)
+            return '"' + escaped.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+        if "=" in command[0]:
+            raise ValueError("XDG autostart cannot represent an executable path containing '='")
+        return ("[Desktop Entry]\nType=Application\nName=Codex Shared managed memory daemon\n"
+                "Terminal=false\nExec=" + " ".join(map(quote, command)) + "\n").encode("utf-8")
+    if backend == "fish":
+        # Fish single quotes escape only backslashes and single quotes.
+        quoted = ["'" + arg.replace("\\", "\\\\").replace("'", "\\'") + "'" for arg in command]
+        return ("nohup " + " ".join(quoted) + " </dev/null >/dev/null 2>&1 &\n").encode("utf-8")
+    name = f"codex-shared-daemon-{_daemon_id(folder.parent)}"
+    return (f"\n# BEGIN {name}\n"
+            f"(nohup {shlex.join(command)} </dev/null >/dev/null 2>&1 &)\n"
+            f"# END {name}\n").encode("utf-8")
+
+
+def _daemon_startup(folder: Path) -> dict | None:
+    receipt = _daemon_json(folder / "startup.json")
+    if receipt is None:
+        return None
+    name = f"codex-shared-daemon-{_daemon_id(folder.parent)}"
+    filenames = {"windows": name + ".lnk", "systemd": name + ".service", "desktop": name + ".desktop",
+                 "fish": name + ".fish"}
+    if (set(receipt) != {"backend", "path", "data", "mode", "profile", "created"}
+            or receipt["backend"] not in (*filenames, "shell") or not isinstance(receipt["path"], str)
+            or not os.path.isabs(receipt["path"]) or not isinstance(receipt["data"], str)
+            or receipt["mode"] not in DAEMON_MODES or type(receipt["created"]) is not bool
+            or not _daemon_valid_profile(receipt["profile"])):
+        raise ValueError(f"Invalid daemon autostart record: {folder / 'startup.json'}")
+    path = Path(receipt["path"])
+    backend = receipt["backend"]
+    accepted = {".bashrc", ".zshrc", ".profile"} if backend == "shell" else {filenames[backend]}
+    if path.name not in accepted:
+        raise ValueError(f"Unexpected daemon autostart path: {path}")
+    try:
+        data = base64.b64decode(receipt["data"], validate=True)
+    except ValueError as exc:
+        raise ValueError("Invalid daemon autostart content") from exc
+    if not data or (backend == "shell" and not (
+            data.startswith(f"\n# BEGIN {name}\n".encode()) and data.endswith(f"\n# END {name}\n".encode()))):
+        raise ValueError("Invalid daemon autostart content")
+    return dict(receipt, path=path, data=data)
+
+
+def _daemon_systemd_link(target: Path) -> tuple[Path, bool]:
+    link = notes_safe_path(target.parent / "default.target.wants") / target.name
+    info = migrate_lstat(link)
+    if info is None:
+        return link, False
+    if not stat.S_ISLNK(info.st_mode) or os.readlink(link) != str(target):
+        raise ValueError(f"Refusing to change an unrelated systemd enablement: {link}")
+    return link, True
+
+
+def _daemon_startup_present(receipt: dict) -> bool:
+    path = receipt["path"]
+    expected = receipt["data"]
+    actual = _daemon_read(path, 1024 * 1024)
+    if receipt["backend"] == "shell":
+        if actual is None:
+            return False
+        if actual.count(expected) == 1:
+            return True
+        if expected.splitlines()[1] in actual:
+            raise ValueError(f"Managed shell autostart block was edited: {path}")
+        return False
+    if actual is not None and actual != expected:
+        raise ValueError(f"Refusing to change an unrelated or edited autostart entry: {path}")
+    if receipt["backend"] == "systemd":
+        _, linked = _daemon_systemd_link(path)
+        return actual is not None and linked
+    return actual is not None
+
+
+def daemon_autostart(prefix: Path) -> bool:
+    folder = _daemon_service(prefix)
+    receipt = _daemon_startup(folder) if folder is not None else None
+    return receipt is not None and _daemon_startup_present(receipt)
+
+
+def _daemon_update_profile(path: Path, old: bytes | None, new: bytes | None) -> None:
+    if _daemon_read(path, 1024 * 1024) != old:
+        raise ValueError(f"Shell startup file changed during daemon setup: {path}")
+    if new is None:
+        path.unlink()
+    elif old is None:
+        notes_atomic(path, new, exclusive=True)
+    else:
+        info = _daemon_file(path)
+        if info is None:
+            raise ValueError(f"Shell startup file disappeared: {path}")
+        if not is_windows() and info.st_uid != os.getuid():
+            raise ValueError(f"Shell startup file belongs to another user: {path}")
+        fd, name = tempfile.mkstemp(prefix=".codex-shared-profile-", dir=path.parent)
+        stage = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(new)
+                stream.flush()
+                os.fsync(stream.fileno())
+            stage.chmod(stat.S_IMODE(info.st_mode))
+            if _daemon_read(path, 1024 * 1024) != old:
+                raise ValueError(f"Shell startup file changed during daemon setup: {path}")
+            os.replace(stage, path)
+        finally:
+            stage.unlink(missing_ok=True)
+
+
+def _daemon_enable(ctx: Context, folder: Path, python: Path, script: Path, mode: str) -> None:
+    command = _daemon_command(ctx, python, script, "login", mode)
+    receipt = _daemon_startup(folder)
+    if receipt is None:
+        backend, target = _daemon_startup_target(folder.parent)
+        target = notes_safe_path(target)
+        if (any(target.is_relative_to(Path(path)) for path in _daemon_profile(ctx))
+                or any((parent / ".stfolder").exists() for parent in target.parents)):
+            raise ValueError(f"Daemon autostart must be outside Codex and synchronized folders: {target}")
+        current = _daemon_read(target, 1024 * 1024)
+        if current is not None and backend != "shell":
+            raise ValueError(f"Refusing to overwrite an existing autostart entry: {target}")
+        data = _daemon_startup_data(folder, backend, command)
+        receipt = {"backend": backend, "path": target, "data": data, "mode": mode,
+                   "profile": _daemon_profile(ctx), "created": current is None}
+        _daemon_startup_present(receipt)
+        _daemon_write(folder / "startup.json",
+                      dict(receipt, path=str(target), data=base64.b64encode(data).decode("ascii")), exclusive=True)
+    elif receipt["mode"] != mode or receipt["profile"] != _daemon_profile(ctx):
+        raise ValueError("Daemon autostart has another mode or profile. Disable it before enabling the new configuration")
+    target = receipt["path"]
+    backend = receipt["backend"]
+    if _daemon_startup_present(receipt):
+        ctx.info(f"Managed daemon autostart is already enabled ({backend}, {mode}).")
+        return
+    ctx.plan(f"Enable managed daemon autostart ({backend}, {mode}) at {target}")
+    if backend == "shell":
+        before = _daemon_read(target, 1024 * 1024)
+        _daemon_update_profile(target, before, (before or b"") + receipt["data"])
+    elif _daemon_read(target) is None:
+        notes_atomic(target, receipt["data"], exclusive=True)
+    if backend == "systemd":
+        link, exists = _daemon_systemd_link(target)
+        if not exists:
+            link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            link.symlink_to(target)
+        if not _daemon_systemd("daemon-reload"):
+            ctx.warn("Autostart will take effect the next time the systemd user manager starts.")
+
+
+def _daemon_disable(ctx: Context, folder: Path) -> None:
+    receipt = _daemon_startup(folder)
+    if receipt is None:
+        ctx.info("Managed daemon autostart is disabled.")
+        return
+    target = receipt["path"]
+    backend = receipt["backend"]
+    present = _daemon_startup_present(receipt)
+    ctx.plan(f"Disable managed daemon autostart ({backend}) at {target}")
+    if backend == "systemd":
+        link, exists = _daemon_systemd_link(target)
+        if exists:
+            link.unlink()
+    if backend == "shell" and present:
+        before = _daemon_read(target, 1024 * 1024)
+        if before is None or before.count(receipt["data"]) != 1:
+            raise ValueError(f"Managed shell autostart block changed: {target}")
+        preceding, _, following = before.partition(receipt["data"])
+        separator = b"\n" if preceding and following and not preceding.endswith(b"\n") else b""
+        remaining = preceding + separator + following
+        _daemon_update_profile(target, before, remaining if remaining or not receipt["created"] else None)
+    elif backend != "shell" and _daemon_read(target) == receipt["data"]:
+        target.unlink()
+    if backend == "systemd" and not _daemon_systemd("daemon-reload"):
+        ctx.warn("The systemd user manager did not reload. The autostart files have been removed.")
+    (folder / "startup.json").unlink()
+
+
+def _daemon_status(ctx: Context, folder: Path | None) -> None:
+    process = _daemon_runtime_record(folder, process=True) if folder is not None else None
+    request = _daemon_runtime_record(folder) if folder is not None else None
+    if folder is not None and _daemon_locked(folder):
+        if process is None or process["phase"] != "running":
+            ctx.info("Managed daemon is active and has not registered its running state.")
+        else:
+            stopping = request is None or request["token"] != process["token"]
+            ctx.info(f"Managed daemon is {'stopping' if stopping else 'running'} ({process['mode']}, PID {process['pid']}).")
+            if process["profile"] != _daemon_profile(ctx):
+                ctx.info(f"Active profile: {process['profile'][0]} | {process['profile'][1]}")
+    elif process is not None and process["phase"] in ("running", "failed"):
+        ctx.info(f"Managed daemon is stopped after an unexpected exit ({process['mode']}, previous PID {process['pid']}).")
+    else:
+        ctx.info("Managed daemon is stopped.")
+    if process is not None and process["error"]:
+        ctx.info(f"Last daemon issue: {process['error']}")
+    if folder is not None and _daemon_file(folder / "worker.log") is not None:
+        ctx.info(f"Daemon log: {folder / 'worker.log'}")
+    startup = _daemon_startup(folder) if folder is not None else None
+    if startup is None:
+        ctx.info("Daemon autostart is disabled.")
+    elif _daemon_startup_present(startup):
+        ctx.info(f"Daemon autostart is enabled ({startup['backend']}, {startup['mode']}) at {startup['path']}.")
+    else:
+        ctx.info(f"Daemon autostart is incomplete or its entry was removed at {startup['path']}.")
+
+
+def daemon_manage(ctx: Context, action: str, *, prefix: Path, python: Path, script: Path, mode: str) -> None:
+    try:
+        if mode not in DAEMON_MODES:
+            raise ValueError(f"Unknown daemon mode: {mode}")
+        if action in ("run", "login"):
+            if not ctx.apply:
+                raise ValueError("The installed worker requires --apply")
+            folder = _daemon_service(prefix)
+            if folder is not None:
+                _daemon_run(ctx, folder, mode, login=action == "login")
+            return
+        if action not in ("status", "start", "stop", "restart", "enable", "disable"):
+            raise ValueError(f"Unknown daemon action: {action}")
+        folder = _daemon_service(prefix)
+        if action == "status":
+            _daemon_status(ctx, folder)
+            return
+        if not ctx.apply:
+            suffix = f" ({mode})" if action in ("start", "restart", "enable") else ""
+            ctx.plan(f"{action.capitalize()} managed daemon{suffix}")
+            return
+        if folder is None:
+            if action in ("stop", "disable"):
+                ctx.info("Managed daemon is stopped." if action == "stop" else "Managed daemon autostart is disabled.")
+                return
+            folder = _daemon_service(prefix, create=True)
+        assert folder is not None
+        with memory_file_lock(folder / "manager.lock", "Another daemon control operation is active", seed_byte=True):
+            if action in ("stop", "restart"):
+                _daemon_stop(ctx, folder)
+            if action in ("start", "restart"):
+                _daemon_start(ctx, folder, python, script, mode)
+            if action == "enable":
+                _daemon_enable(ctx, folder, python, script, mode)
+            if action == "disable":
+                _daemon_disable(ctx, folder)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        ctx.error(f"Daemon operation refused: {exc}")
+
+
+def daemon_cleanup(ctx: Context, prefix: Path) -> None:
+    """Remove startup and local state for a stopped managed daemon."""
+    try:
+        folder = _daemon_service(prefix)
+        if folder is None:
+            return
+        if _daemon_locked(folder):
+            raise ValueError("The managed daemon is active. Stop it before uninstalling")
+        ctx.plan(f"Remove managed daemon state at {folder}")
+        if not ctx.apply:
+            return
+        with memory_file_lock(folder / "manager.lock", "Another daemon control operation is active", seed_byte=True):
+            if _daemon_locked(folder):
+                raise ValueError("The managed daemon is active. Stop it before uninstalling")
+            _daemon_runtime_record(folder)
+            _daemon_runtime_record(folder, process=True)
+            files = ("request.json", "process.json", "worker.log", "worker.lock")
+            for filename in files:
+                _daemon_file(folder / filename)
+            _daemon_disable(ctx, folder)
+            for filename in files:
+                (folder / filename).unlink(missing_ok=True)
+        (folder / "manager.lock").unlink()
+        other_files = [path for path in folder.iterdir() if path.name != "owner.json"]
+        if other_files:
+            ctx.warn(f"Leaving unrecognized contents in {folder}")
+        else:
+            (folder / "owner.json").unlink()
+            folder.rmdir()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        ctx.error(f"Daemon cleanup refused: {exc}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     prog_name = cli_display_name()
     parser = argparse.ArgumentParser(
@@ -7611,6 +8310,219 @@ def safe_cleanup_self_test_case(case_dir: Path, base_dir: Path) -> None:
         base_dir.rmdir()
     except OSError:
         pass
+
+
+def self_test_daemon_manager(root: Path) -> None:
+    from unittest.mock import patch
+
+    root = root.absolute()
+    prefix = root / "installed space"
+    prefix.mkdir(parents=True)
+    codex = root / "codex профиль"
+    shared = root / "shared profile"
+    script = root / "fake worker.py"
+    python = Path(sys.executable)
+    folder = prefix / "service"
+    output = root / "cycle.json"
+    blocked = root / "block-cycle"
+    source = Path(__file__).absolute()
+    script.write_text(f"""
+import argparse
+import os
+import runpy
+import time
+from pathlib import Path
+
+app = runpy.run_path({str(source)!r})
+namespace = app["daemon_manage"].__globals__
+def fake_cycle(ctx, options):
+    output = Path({str(output)!r})
+    app["notes_atomic"](output, app["notes_bytes"]([str(ctx.codex_dir), str(ctx.shared_dir),
+                                                   options.native, options.no_native_wake]))
+    blocked = Path({str(blocked)!r})
+    deadline = time.monotonic() + 6
+    while blocked.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+namespace["auto_cycle"] = fake_cycle
+parser = argparse.ArgumentParser()
+parser.add_argument("--codex-dir", required=True, type=Path)
+parser.add_argument("--shared-dir", required=True, type=Path)
+parser.add_argument("command", choices=("daemon",))
+parser.add_argument("action", choices=("run", "login"))
+parser.add_argument("--mode", required=True, choices=app["DAEMON_MODES"])
+parser.add_argument("--apply", action="store_true")
+args = parser.parse_args()
+ctx = app["Context"](args.codex_dir, args.shared_dir, args.apply)
+app["daemon_manage"](ctx, args.action, prefix=Path({str(prefix)!r}), python=Path({str(python)!r}),
+                     script=Path(__file__), mode=args.mode)
+raise SystemExit(bool(ctx.errors))
+""", encoding="utf-8")
+
+    def operate(action: str, mode: str = "sync", *, apply: bool = True) -> tuple[Context, str]:
+        ctx = Context(codex, shared, apply)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            daemon_manage(ctx, action, prefix=prefix, python=python, script=script, mode=mode)
+        return ctx, buffer.getvalue()
+
+    def wait_for_cycle(expected: list[object]) -> None:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            actual = _daemon_read(output)
+            if actual is not None and json.loads(actual) == expected:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"Synthetic managed daemon did not run its expected cycle: {expected}")
+
+    assert_true(not daemon_running(prefix) and not daemon_autostart(prefix), "absence is read-only")
+    for action in ("status", "start", "stop", "restart", "enable", "disable"):
+        ctx, _ = operate(action, apply=False)
+        assert_true(not ctx.errors and not folder.exists(), f"daemon dry-run must not write: {action}")
+
+    try:
+        first, _ = operate("start")
+        assert_true(not first.errors and daemon_running(prefix), f"cross-process lifetime lock: {first.errors}")
+        wait_for_cycle([str(codex), str(shared), False, False])
+        first_process = _daemon_runtime_record(folder, process=True)
+        assert_true(first_process is not None, "managed daemon writes start acknowledgement")
+        again, message = operate("start")
+        assert_true(not again.errors and "already running" in message
+                    and _daemon_runtime_record(folder, process=True) == first_process, "start is idempotent")
+        mismatch, _ = operate("start", "delivery")
+        assert_true(bool(mismatch.errors), "refuse a second managed daemon for a different mode")
+        with memory_file_lock(folder / "manager.lock", "test lock", seed_byte=True):
+            busy, _ = operate("restart")
+        assert_true(bool(busy.errors) and daemon_running(prefix), "concurrent controller is rejected")
+
+        restarted, _ = operate("restart", "delivery")
+        assert_true(not restarted.errors and daemon_running(prefix), f"restart in delivery mode: {restarted.errors}")
+        wait_for_cycle([str(codex), str(shared), True, True])
+        delivery_process = _daemon_runtime_record(folder, process=True)
+        assert_true(delivery_process is not None and delivery_process["token"] != first_process["token"],
+                    "restart starts a distinct lifetime")
+        assert_true(not daemon_autostart(prefix), "running does not opt in to autostart")
+
+        stopped, _ = operate("stop")
+        assert_true(not stopped.errors and not daemon_running(prefix), "cooperative stop releases the lifetime lock")
+        stale = dict(delivery_process, phase="running")
+        _daemon_write(folder / "process.json", stale)
+        _, status = operate("status")
+        assert_true("unexpected exit" in status and not daemon_running(prefix), "unlocked process record is stale")
+
+        blocked.touch()
+        native, _ = operate("start", "native")
+        assert_true(not native.errors, f"native test worker starts: {native.errors}")
+        wait_for_cycle([str(codex), str(shared), True, False])
+        current = _daemon_runtime_record(folder, process=True)
+        with patch(f"{__name__}.DAEMON_STOP_WAIT", 0.10):
+            stopping, _ = operate("restart")
+        assert_true(bool(stopping.errors) and daemon_running(prefix)
+                    and _daemon_runtime_record(folder, process=True) == current,
+                    "a blocked cooperative stop never launches a replacement")
+        _, status = operate("status")
+        assert_true("stopping" in status, "status distinguishes a requested stop")
+    finally:
+        blocked.unlink(missing_ok=True)
+        cleanup_ctx, _ = operate("stop")
+        assert_true(not cleanup_ctx.errors and not daemon_running(prefix), f"test worker must stop: {cleanup_ctx.errors}")
+
+    # Simulate headless WSL and retain arbitrary bytes and later user edits in the profile.
+    home = root / "synthetic home"
+    home.mkdir()
+    profile = home / ".bashrc"
+    original = "# пользовательские настройки\r\nexport EXISTING=1".encode("utf-8")
+    profile.write_bytes(original)
+    with (patch(f"{__name__}.is_windows", return_value=False),
+          patch(f"{__name__}.is_wsl", return_value=True),
+          patch(f"{__name__}._daemon_systemd", return_value=False),
+          patch.object(Path, "home", return_value=home),
+          patch.dict(os.environ, {"SHELL": "/bin/bash"}, clear=True)):
+        assert_true(_daemon_startup_target(prefix) == ("shell", profile), "headless WSL selects Bash startup")
+    with patch(f"{__name__}._daemon_startup_target", return_value=("shell", profile)):
+        enabled, _ = operate("enable", "delivery")
+        assert_true(not enabled.errors and daemon_autostart(prefix) and not daemon_running(prefix),
+                    f"enable writes startup only: {enabled.errors}")
+        active = profile.read_bytes()
+        assert_true(active.startswith(original) and b"daemon login --mode delivery --apply" in active,
+                    "shell entry preserves original bytes and uses explicit login mode")
+        repeated, _ = operate("enable", "delivery")
+        assert_true(not repeated.errors and profile.read_bytes() == active, "repeated enable is idempotent")
+        different, _ = operate("enable", "native")
+        assert_true(bool(different.errors) and profile.read_bytes() == active, "mode change requires disable")
+        profile.write_bytes(active.replace(b"daemon login", b"daemon edited"))
+        refused, _ = operate("disable")
+        assert_true(bool(refused.errors) and b"daemon edited" in profile.read_bytes(),
+                    "disable must not remove an edited managed block")
+        profile.write_bytes(active + b"# later user change\n")
+        disabled, _ = operate("disable")
+        assert_true(not disabled.errors and not daemon_autostart(prefix) and not daemon_running(prefix)
+                    and profile.read_bytes() == original + b"\n# later user change\n", "remove only the managed block")
+
+    shortcut = root / f"codex-shared-daemon-{_daemon_id(prefix)}.lnk"
+    with (patch(f"{__name__}._daemon_startup_target", return_value=("windows", shortcut)),
+          patch(f"{__name__}._daemon_windows_shortcut", return_value=b"fake owned shortcut")):
+        shortcut.write_bytes(b"existing shortcut")
+        conflict, _ = operate("enable")
+        assert_true(bool(conflict.errors) and shortcut.read_bytes() == b"existing shortcut",
+                    "enable never overwrites an unrelated startup file")
+        shortcut.unlink()
+        enabled, _ = operate("enable")
+        assert_true(not enabled.errors and daemon_autostart(prefix) and not daemon_running(prefix),
+                    "a synthetic Windows Startup entry enables without starting")
+
+        # Exercise the login route directly. The worker body is still entirely synthetic.
+        command = _daemon_command(Context(codex, shared, True), python, script, "login", "sync")
+        setup_lock = prefix / ".setup.lock"
+        rejected = subprocess.run(command, capture_output=True, timeout=8)
+        assert_true(rejected.returncode == 1 and not setup_lock.exists() and not daemon_running(prefix),
+                    "a stale login never recreates the installation lock")
+        _daemon_write(prefix / "install.json", {"version": APP_VERSION})
+        with memory_file_lock(setup_lock, "test setup lock", seed_byte=True):
+            rejected = subprocess.run(command, capture_output=True, timeout=8)
+            assert_true(rejected.returncode == 1 and b"installation operation is active" in rejected.stdout
+                        and not daemon_running(prefix), "login yields to an active installation operation")
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as child:
+            try:
+                wait_for_cycle([str(codex), str(shared), False, False])
+                assert_true(daemon_running(prefix), "registered login worker holds the lifetime lock")
+                with memory_file_lock(setup_lock, "startup retained the installation lock", seed_byte=True):
+                    pass
+                disabled, _ = operate("disable")
+                assert_true(not disabled.errors and not shortcut.exists() and daemon_running(prefix),
+                            "disable removes startup and leaves the current worker running")
+            finally:
+                blocked.unlink(missing_ok=True)
+                operate("stop")
+                child.wait(timeout=8)
+        assert_true(child.returncode == 0 and not daemon_running(prefix), "login worker stops cooperatively")
+
+    if not is_windows():
+        target = root / "xdg config" / "systemd" / "user" / f"codex-shared-daemon-{_daemon_id(prefix)}.service"
+        with (patch(f"{__name__}._daemon_startup_target", return_value=("systemd", target)),
+              patch(f"{__name__}._daemon_systemd", return_value=True) as systemctl):
+            enabled, _ = operate("enable")
+            link = target.parent / "default.target.wants" / target.name
+            assert_true(not enabled.errors and daemon_autostart(prefix) and link.is_symlink()
+                        and link.resolve() == target, "systemd registration uses the user target's wants link")
+            disabled, _ = operate("disable")
+            assert_true(not disabled.errors and not daemon_autostart(prefix) and not target.exists()
+                        and not link.is_symlink() and all(call.args == ("daemon-reload",) for call in systemctl.call_args_list),
+                        "systemd enable and disable only refresh unit configuration")
+
+    other = folder / "unrelated.txt"
+    other.write_bytes(b"preserve")
+    with contextlib.redirect_stdout(io.StringIO()):
+        daemon_cleanup(Context(codex, shared, False), prefix)
+        assert_true((folder / "process.json").exists(), "cleanup preview leaves managed state")
+        cleanup = Context(codex, shared, True)
+        daemon_cleanup(cleanup, prefix)
+    assert_true(not cleanup.errors and other.read_bytes() == b"preserve"
+                and not (folder / "process.json").exists(), "cleanup touches only owned state")
+    other.unlink()
+    with contextlib.redirect_stdout(io.StringIO()):
+        daemon_cleanup(cleanup, prefix)
+    assert_true(not cleanup.errors and not folder.exists(), "cleanup removes empty service directory")
 
 
 def self_test_daemon_presence(root: Path) -> None:
@@ -11072,6 +11984,7 @@ def command_self_test() -> int:
             junction_stub_backups = sorted(junction_stub_case.glob("local-link.link-stub-bak-*"))
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
+        self_test_daemon_manager(case_dir / "daemon_tests")
         self_test_overview(case_dir / "overview-tests")
         self_test_daemon_presence(case_dir / "daemon-presence-tests")
         self_test_memory_notes(case_dir / "notes-tests")
