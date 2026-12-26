@@ -25,12 +25,14 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -6864,6 +6866,10 @@ def add_setup_parsers(commands: argparse._SubParsersAction) -> None:
     setup.add_argument("--source", help="Migration only. Use active, current or a verified snapshot ID.")
     setup.add_argument("--from-installer", metavar="RUNTIME_ID", help=argparse.SUPPRESS)
 
+    update = command("update", "Check GitHub Releases or apply a verified update to the installed CLI.")
+    update.add_argument("--check", action="store_true", help="Check availability without installing.")
+    update.add_argument("--from", dest="package", type=Path, help="Use an offline release asset.")
+    update.add_argument("--sha256", help="Expected digest for --from. Defaults to the adjacent SHA256SUMS file.")
     uninstall = command("uninstall", "Remove the managed CLI and integrations. Keep projects, archives, memory and skills.")
     uninstall.add_argument("--from-installer", action="store_true", help=argparse.SUPPRESS)
     daemon = command("daemon", "Control this installation's background worker and user autostart.")
@@ -6961,7 +6967,7 @@ def setup_record(prefix: Path) -> dict | None:
 
 def setup_context(args: argparse.Namespace) -> Context:
     installed = setup_running_prefix()
-    lifecycle = args.command in {"setup", "uninstall", "daemon"}
+    lifecycle = args.command in {"setup", "uninstall", "update", "daemon"}
     prefix = None
     if lifecycle:
         prefix = setup_path(args.prefix or installed or setup_default_prefix())
@@ -7532,7 +7538,7 @@ def command_lifecycle(ctx: Context, args: argparse.Namespace) -> int:
     if command == "daemon" and args.action in ("run", "login", "status"):
         locked = False
     else:
-        locked = ctx.apply
+        locked = ctx.apply and command != "update"
     lock = prefix / ".setup.lock"
     fresh = cleanup = remove_prefix = False
     try:
@@ -7557,6 +7563,8 @@ def command_lifecycle(ctx: Context, args: argparse.Namespace) -> int:
                 setup_program(ctx, args, record)
             elif not record:
                 raise ValueError("Installation was removed before the operation started")
+            elif command == "update":
+                command_update(ctx, args, record)
             elif command == "uninstall":
                 setup_remove(ctx, record, args.from_installer)
                 cleanup = remove_prefix = True
@@ -8271,6 +8279,203 @@ def daemon_cleanup(ctx: Context, prefix: Path) -> None:
             folder.rmdir()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         ctx.error(f"Daemon cleanup refused: {exc}")
+
+
+UPDATE_REPOSITORY = "RealIlya/codex-shared-onboard"
+UPDATE_LATEST = f"https://api.github.com/repos/{UPDATE_REPOSITORY}/releases/latest"
+UPDATE_HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+                "objects.githubusercontent.com"}
+UPDATE_SCRIPT_LIMIT = 8 * 1024 * 1024
+
+
+def update_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc not in UPDATE_HOSTS:
+        raise ValueError("Refusing an unexpected GitHub release URL")
+    return url
+
+
+class UpdateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, update_url(newurl))
+
+
+def update_download(url: str, limit: int) -> bytes:
+    request = urllib.request.Request(update_url(url), headers={"User-Agent": f"codex-shared/{APP_VERSION}"})
+    with urllib.request.build_opener(UpdateRedirect()).open(request, timeout=30) as response:
+        data = response.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ValueError("Empty or oversized release response")
+    return data
+
+
+def update_asset_name(version: str, windows: bool) -> str:
+    return f"CodexShared-Setup-{version}.exe" if windows else f"codex-shared-{version}-linux.tar.gz"
+
+
+def update_release(windows: bool) -> tuple[str, dict[str, dict]] | None:
+    try:
+        document = json.loads(update_download(UPDATE_LATEST, 2 * 1024 * 1024))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if (not isinstance(document, dict) or document.get("draft") is not False
+            or document.get("prerelease") is not False or not isinstance(document.get("tag_name"), str)
+            or not document["tag_name"].startswith("v") or not isinstance(document.get("assets"), list)):
+        raise ValueError("Expected a published stable GitHub release")
+    version = document["tag_name"][1:]
+    setup_version(version)
+    assets = {}
+    for name in (update_asset_name(version, windows), "SHA256SUMS"):
+        matches = [a for a in document["assets"] if isinstance(a, dict) and a.get("name") == name]
+        if matches:
+            url = f"https://github.com/{UPDATE_REPOSITORY}/releases/download/v{version}/{name}"
+            if len(matches) != 1 or matches[0].get("browser_download_url") != url:
+                raise ValueError(f"Ambiguous or unexpected download for {name}")
+            assets[name] = matches[0]
+    return version, assets
+
+
+def update_checksum(data: bytes, name: str) -> str:
+    matches = []
+    for line in data.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)", line)
+        if not match:
+            raise ValueError("Invalid SHA256SUMS file")
+        if match[2] == name:
+            matches.append(match[1])
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one SHA256SUMS entry for {name}")
+    return matches[0]
+
+
+def update_source(package: bytes, version: str) -> bytes:
+    """Read just the Python entry point. Never extract archive paths onto disk."""
+    import gzip
+
+    limit = UPDATE_SCRIPT_LIMIT * 2
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(package)) as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Decompressed update is too large")
+        allowed = {SETUP_SCRIPT, "README.md", "README.ru.md", "install.sh", "LICENSE"}
+        source = None
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+            for member in archive:
+                if (member.name not in allowed or not member.isfile() or member.issparse()
+                        or not 0 <= member.size <= UPDATE_SCRIPT_LIMIT):
+                    raise ValueError("Unexpected, linked or duplicate file in update")
+                allowed.remove(member.name)
+                if member.name == SETUP_SCRIPT:
+                    with archive.extractfile(member) as stream:
+                        source = stream.read()
+    except (tarfile.TarError, EOFError, zlib.error) as exc:
+        raise ValueError("Damaged release archive") from exc
+    if not source or re.findall(rb'^APP_VERSION = "([^"]+)"\r?$', source, re.M) != [version.encode("ascii")]:
+        raise ValueError("Update source does not match the requested release")
+    return source
+
+
+def update_apply(ctx: Context, record: dict, data: bytes, version: str) -> None:
+    prefix = Path(record["prefix"])
+    running = daemon_running(prefix)
+    with tempfile.TemporaryDirectory(prefix="codex-shared-update-") as temp:
+        folder = notes_safe_path(Path(temp))
+        log = folder / "setup.log"
+        if any(folder.is_relative_to(root) for root in (ctx.codex_dir, ctx.shared_dir, prefix)):
+            raise ValueError("Select a local temporary directory outside Codex, sync and installation data")
+        if record["installer"]:
+            executable = folder / update_asset_name(version, True)
+            if not data.startswith(b"MZ"):
+                raise ValueError("Missing Windows executable header")
+            executable.write_bytes(data)
+            command = [str(executable), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATEONLY=1",
+                       f"/DIR={prefix}", f"/CODEXDIR={ctx.codex_dir}", f"/SHAREDDIR={ctx.shared_dir}", f"/LOG={log}"]
+            if (prefix / "runtime/CodexShared-Test-Python-LICENSE.txt").is_file():
+                command.append("/TESTPROFILE=1")
+        else:
+            script = folder / SETUP_SCRIPT
+            script.write_bytes(update_source(data, version))
+            command = [record["python"], "-I", "-B", "-X", "utf8", str(script),
+                       "--codex-dir", str(ctx.codex_dir), "--shared-dir", str(ctx.shared_dir),
+                       "setup", "--mode", "update", "--prefix", str(prefix), "--apply"]
+        if setup_record(prefix) != record:
+            raise ValueError("Installation changed during download. Check for updates again.")
+        result = subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL)
+        if result.returncode:
+            if log.is_file():
+                with tempfile.NamedTemporaryFile(prefix="codex-shared-update-", suffix=".log", delete=False) as saved:
+                    saved.write(log.read_bytes())
+                ctx.warn(f"Windows installer log: {saved.name}")
+            raise ValueError(f"Update process exited with code {result.returncode}. Run doctor before retrying.")
+    installed = setup_record(prefix)
+    script = setup_read(prefix / "app" / SETUP_SCRIPT)
+    if (not installed or installed["version"] != version or not script
+            or notes_hash(script) != installed["script_sha256"]):
+        raise ValueError("Could not confirm the installed version after the update")
+    ctx.info(f"Updated Codex Shared to {version}.")
+    if running and not daemon_running(prefix):
+        ctx.warn("The previous worker is no longer running. Check daemon status and run daemon start --apply.")
+
+
+def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None:
+    if args.check and ctx.apply:
+        raise ValueError("Choose either --check or --apply")
+    if args.sha256 is not None and (not args.package or not notes_digest(args.sha256)):
+        raise ValueError("--sha256 requires --from and one lowercase SHA-256 digest")
+    windows = record["installer"]
+    limit = (128 if windows else 8) * 1024 * 1024
+    package = args.package.expanduser() if args.package else None
+    if package:
+        name = package.name
+        pattern = re.escape(update_asset_name("VERSION", windows)).replace("VERSION", "(.*)")
+        match = re.fullmatch(pattern, name)
+        if not match:
+            raise ValueError(f"Expected {update_asset_name('X.Y.Z', windows)}")
+        version = match[1]
+        setup_version(version)
+        if args.sha256 is None:
+            checksums = setup_read(package.with_name("SHA256SUMS"), 65536)
+            if not checksums:
+                raise ValueError("Provide --sha256 or the SHA256SUMS from this release")
+            digest = update_checksum(checksums, name)
+        else:
+            digest = args.sha256
+        data = setup_read(package, limit)
+        if not data or notes_hash(data) != digest:
+            raise ValueError(f"Missing file or SHA-256 mismatch for {name}")
+        ctx.info(f"Verified SHA-256 for {name}")
+    else:
+        release = update_release(windows)
+        if release is None:
+            ctx.info("No published stable GitHub release is accessible. No changes made.")
+            return
+        version, assets = release
+        name = update_asset_name(version, windows)
+    ctx.info(f"installed={record['version']} candidate={version}")
+    if setup_version(version) <= setup_version(record["version"]):
+        ctx.info("No newer version. Downgrades are disabled.")
+        return
+    if not package and (name not in assets or "SHA256SUMS" not in assets):
+        raise ValueError(f"Release v{version} is incomplete. Expected {name} and SHA256SUMS")
+    ctx.plan(f"update {record['prefix']} to {version} using {name}")
+    if not ctx.apply:
+        ctx.info("Use update --apply to install this release. Keep --from and --sha256 for offline updates.")
+        return
+    if not package:
+        def fetch(key: str, size: int) -> bytes:
+            blob = update_download(assets[key]["browser_download_url"], size)
+            if assets[key].get("digest") not in (None, "sha256:" + notes_hash(blob)):
+                raise ValueError(f"GitHub asset digest mismatch for {key}")
+            return blob
+
+        digest = update_checksum(fetch("SHA256SUMS", 65536), name)
+        data = fetch(name, limit)
+        if notes_hash(data) != digest:
+            raise ValueError(f"SHA-256 mismatch for {name}")
+    update_apply(ctx, record, data, version)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -9416,6 +9621,79 @@ raise SystemExit(bool(ctx.errors))
     with contextlib.redirect_stdout(io.StringIO()):
         daemon_cleanup(cleanup, prefix)
     assert_true(not cleanup.errors and not folder.exists(), "cleanup removes empty service directory")
+
+
+def self_test_updates(root: Path) -> None:
+    from unittest.mock import patch
+
+    root = root.absolute()
+    prefix, codex, shared = root / "versioned app", root / "codex", root / "shared"
+    root.mkdir(parents=True)
+    previous = Path(__file__).read_bytes()
+    current = setup_version(APP_VERSION)
+    version = ".".join(map(str, (*current[:2], current[2] + 1)))
+    new = previous.replace(f'APP_VERSION = "{APP_VERSION}"'.encode(), f'APP_VERSION = "{version}"'.encode(), 1)
+    name = update_asset_name(version, False)
+    path = root / name
+
+    def bundle(items: list[tuple[str, bytes]]) -> bytes:
+        content = io.BytesIO()
+        with tarfile.open(fileobj=content, mode="w:gz") as archive:
+            for filename, data in items:
+                member = tarfile.TarInfo(filename)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        return content.getvalue()
+
+    for entries in ([(SETUP_SCRIPT, previous)], [(SETUP_SCRIPT, new), ("../outside", b"data")],
+                    [(SETUP_SCRIPT, new), (SETUP_SCRIPT, new)]):
+        try:
+            update_source(bundle(entries), version)
+        except ValueError:
+            continue
+        raise AssertionError("Untrusted update archive accepted")
+    try:
+        update_url("https://github.com.example.org/file")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Untrusted redirect accepted")
+
+    data = bundle([(SETUP_SCRIPT, new), ("install.sh", b"not executed")])
+    sums = f"{notes_hash(data)}  {name}\n".encode()
+    url = f"https://github.com/{UPDATE_REPOSITORY}/releases/download/v{version}/"
+    assets = [{"name": key, "browser_download_url": url + key, "digest": "sha256:" + notes_hash(blob)}
+              for key, blob in ((name, data), ("SHA256SUMS", sums))]
+    release = notes_bytes({"draft": False, "prerelease": False, "tag_name": "v" + version, "assets": assets})
+    path.write_bytes(data)
+    (root / "SHA256SUMS").write_bytes(sums)
+    args = ["--codex-dir", str(codex), "--shared-dir", str(shared)]
+    install = [*args, "setup", "--prefix", str(prefix), "--bin-dir", str(root / "bin"),
+               "--no-path-update", "--mode", "create", "--delivery", "--apply"]
+    check = [*args, "update", "--prefix", str(prefix)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert_true(main(install) == 0, "Install before update")
+        original = setup_record(prefix)
+        assert_true(main(check + ["--check", "--apply"]) == 1, "Check must never write")
+        assert_true(main(check + ["--from", str(path), "--sha256", "a" * 64, "--apply"]) == 1,
+                    "Damaged offline package must not run")
+        assert_true(main(check + ["--from", str(path)]) == 0, "Local offline preview")
+        with patch(f"{__name__}.update_download", return_value=release) as download:
+            assert_true(main(check + ["--check"]) == 0 and download.call_count == 1, "Check only gets metadata")
+        with patch(f"{__name__}.update_download", side_effect=(release, sums, b"tampered")):
+            assert_true(main(check + ["--apply"]) == 1, "A different artifact must not be executed")
+        with patch(f"{__name__}.update_download", side_effect=(release, sums, data)), \
+                patch(f"{__name__}.update_apply") as activate:
+            assert_true(main(check + ["--apply"]) == 0 and activate.call_args.args[2:] == (data, version),
+                        "Validated release should be offered to the platform installer")
+        assert_true(original == setup_record(prefix), "Rejected and previewed updates must preserve the receipt")
+        assert_true(main(check + ["--from", str(path), "--apply"]) == 0, "Verified offline update failed")
+        installed = setup_record(prefix)
+        assert_true(installed == {**original, "version": version, "script_sha256": notes_hash(new)}
+                    and (prefix / "app" / SETUP_SCRIPT).read_bytes() == new, "Preserve preferences during update")
+        assert_true(main(install) == 1 and setup_record(prefix) == installed, "Refuse an older installer")
+        assert_true(main([*args, "uninstall", "--prefix", str(prefix), "--apply"]) == 0,
+                    "Uninstall after update")
 
 
 def self_test_daemon_presence(root: Path) -> None:
@@ -12879,6 +13157,7 @@ def command_self_test() -> int:
 
         self_test_installer(case_dir / "installer_tests")
         self_test_daemon_manager(case_dir / "daemon_tests")
+        self_test_updates(case_dir / "update_tests")
         self_test_overview(case_dir / "overview-tests")
         self_test_daemon_presence(case_dir / "daemon-presence-tests")
         self_test_memory_notes(case_dir / "notes-tests")
@@ -12912,7 +13191,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Could not load installation profile: {exc}")
         return 1
 
-    if args.command in {"setup", "uninstall", "daemon"}:
+    if args.command in {"setup", "update", "uninstall", "daemon"}:
         return command_lifecycle(ctx, args)
     if args.command == "install":
         return command_install(ctx, configure_syncthing=args.configure_syncthing, args=args)
