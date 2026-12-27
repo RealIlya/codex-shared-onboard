@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-080).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-090).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -22,7 +22,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.8.0
+## Install Codex Shared 0.9.0
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +42,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.8.0.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.0.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.8.0.exe
+.\CodexShared-Setup-0.9.0.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +60,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.8.0-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.0-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -121,7 +121,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-080).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-090).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -173,14 +173,50 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.8.0.exe
-python installer/package_release.py --version 0.8.0 --windows-installer dist/CodexShared-Setup-0.8.0.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.0.exe
+python installer/package_release.py --version 0.9.0 --windows-installer dist/CodexShared-Setup-0.9.0.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.8.0`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.0`, runs the build and
 publishes the tested assets after the checks pass.
+
+## Optional Quest dashboard
+
+Applying managed setup or upgrading registers a local, read-only feed for
+Quest. Both programs run independently. Setup leaves the Codex profile
+untouched by this integration. It enables no capture, model calls, sync or
+worker startup. Previews, hooks, `doctor` and `status` do not register a feed.
+
+Quest and Shared must use the same profile and user state root. For a custom
+profile, supply `--codex-dir` to Shared. The two public files, `provider.json`
+and `status.json`, live under a SHA-256 key of the normalized absolute profile.
+
+- Windows uses `%LOCALAPPDATA%\CodexShared\integrations\quest\<key>`.
+- Linux and WSL use `$XDG_STATE_HOME/codex-shared/integrations/quest/<key>`.
+  A missing or relative state root defaults to `~/.local/state`.
+
+Use private local storage outside synced folders. Shared remembers the root
+in its installation receipt. If the environment changes, point the reader
+at the original state root. Only the owning installation can update or remove
+the feed. Retry uninstall if the owner is busy or a file is locked.
+
+In v1, `shared` covers the managed worker only. The Archivist indicates a
+confirmed CLI turn during extraction or semantic consolidation. A timer,
+manual command or archive import cannot start it. Lost observation clears
+activity. The latest interval records its end, without claiming a note was
+saved. Counts show configured projects, nonempty indexed notes, candidates
+awaiting review and conflicts among those candidates. Unavailable counts
+are unknown. The feed excludes text, paths, credentials, session IDs, native
+jobs and Syncthing activity.
+
+From a source checkout, run `python -I -B -X utf8 installer/quest_fixture.py`
+for one isolated cycle with synthetic CLI children and no exchange. Add
+`--output NEW_DIRECTORY --baseline-seconds 8 --hold-seconds 12` for a live
+reader test. Set its profile to `NEW_DIRECTORY/profile` and state root to
+`NEW_DIRECTORY/state`. The final pair is stopped. The eight captured pairs
+stay in `NEW_DIRECTORY/samples`. Use a new directory for every run.
 
 ## Quick Check
 
@@ -571,7 +607,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.8.0
+## Upgrading from 0.4.0 to 0.9.0
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
