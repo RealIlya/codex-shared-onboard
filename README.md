@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-074).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-080).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -17,10 +17,170 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 
 ## Requirements
 
-- Python 3.10+.
+- Python 3.10+ for WSL/Linux and source use. The Windows installer bundles Python.
 - Codex CLI installed.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
+
+## Install Codex Shared 0.8.0
+
+Choose the package for the environment where Codex runs. Install once per
+user, separately in Windows and in each WSL distribution. The installed
+commands work without a Git checkout. Setup looks for Codex, Git and
+Syncthing, previews the selected actions and finishes with a local `doctor`
+report. It does not install these tools, sign in, start model calls on a
+new machine or pair Syncthing devices.
+
+Download the asset and `SHA256SUMS` from the same trusted
+[GitHub release](https://github.com/RealIlya/codex-shared-onboard/releases).
+Compare the digest before running the installer. Checksums detect changed
+bytes. They do not establish the publisher's identity.
+
+### Windows x64
+
+Run these commands from the download folder in PowerShell. Check that the
+hash matches the line for the EXE, then run the last command.
+
+```powershell
+Get-FileHash .\CodexShared-Setup-0.8.0.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS
+.\CodexShared-Setup-0.8.0.exe
+```
+
+The English/Russian wizard includes a private Python runtime. It installs
+under `%LOCALAPPDATA%\Programs\CodexShared` by default without elevation.
+Keep the user PATH option selected to use both commands in a new terminal.
+To remove it, use Windows Installed apps or `codex-shared uninstall --apply`.
+The latter starts the Windows uninstaller and exits to release the runtime.
+A silent installation with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` keeps
+a fresh install CLI-only and leaves PATH unchanged. Updates reuse the
+saved options. Use the wizard for interactive choices and legacy adoption.
+
+### WSL and Linux
+
+The standalone release `install.sh` contains the application and needs only
+a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
+`codex-shared-0.8.0-linux.tar.gz` also support `sh install.sh`. Keep their
+adjacent Python file. Save the script before running it.
+
+```sh
+grep '  install.sh$' SHA256SUMS | sha256sum -c - && sh install.sh --wizard
+```
+
+The wizard asks for confirmation after the preview. For unattended setup,
+pass explicit flags. For example, to prepare the first device, review the
+first command and repeat it with `--apply`.
+
+```sh
+sh install.sh --mode create --shared-dir "$HOME/.codex-shared" --add-to-path
+sh install.sh --mode create --shared-dir "$HOME/.codex-shared" --add-to-path --apply
+"$HOME/.local/bin/codex-shared" doctor
+```
+
+The default program directory is `~/.local/share/codex-shared`. Launchers go
+to `~/.local/bin`. `--add-to-path` manages a marked block in `~/.profile` for
+login shells that read it. Open a new shell or add the directory to the
+current shell's PATH. Use `--prefix` and `--bin-dir` to choose other locations.
+
+In WSL, keep the program and Codex profile in the Linux home directory.
+When a single Windows user has a `.codex-shared` folder, WSL can detect it.
+To select it explicitly, replace `Alice` below. Run Syncthing once for that
+folder and keep the two local Codex profiles separate.
+
+```sh
+sh install.sh --mode connect --shared-dir /mnt/c/Users/Alice/.codex-shared --skills --exchange
+```
+
+### Choose what to enable
+
+The wizards and `python codex_shared_onboard.py setup` share a backend.
+In the Python CLI, put `--codex-dir` and `--shared-dir` **before** `setup`.
+The installation stores both local paths in `install.json`. Never place the
+program or its launchers in a shared folder or the Codex profile.
+
+- `connect` is the default. CLI-only setup can run before data arrives.
+  Wait for Syncthing to finish before linking `skills-user` with `--skills`.
+  `create` initializes a shared folder on the first device. Optional
+  `--configure-syncthing` requests local folder registration. Check warnings
+  and accept the shared folder on each peer separately.
+- `--exchange` initializes a local index. `--project demo --root /path/to/demo`
+  subscribes to that project as a receiver. Use the same slug on each device.
+  Add `--capture` only to include **all sessions** in that project. Review
+  and trust the hooks in Codex. This separate collection policy can process
+  sessions even when built-in memory creation is disabled. Use `#no-share`
+  to skip a turn. See [review and publication](#review-and-automatic-publication)
+  before enabling automatic publication.
+- `--autostart` registers a worker for future logins. It does not start a
+  new worker immediately. `sync` exchanges project notes. `--delivery` also
+  delivers to local ad hoc notes. `--native` also permits deferred native
+  consolidation. Enabled project extraction and consolidation can use
+  model quota in **all three** modes. Native wake-ups can use additional quota.
+- `update` and `repair` retain the profile and existing choices. A missing
+  launcher can be recreated with `setup --mode repair --apply`. An edited
+  application needs a trusted package in repair mode. Edited third-party
+  launchers are preserved. If upgrading from `install-cli`, choose the adoption
+  option or `--adopt-launchers` to back up recognized wrappers and rebind
+  their exact hooks. Stop any manually started worker first.
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-080).
+  Migration is separate and opt-in. For example, preview
+  `setup --mode connect --migrate --source active` before applying it.
+  Use an available snapshot ID instead of `active` when needed. Migration
+  creates a local recovery archive. Knowledge import from old summaries
+  remains a separate explicit operation.
+
+### Manage and update
+
+```sh
+codex-shared status
+codex-shared doctor
+codex-shared daemon status
+codex-shared daemon start --apply
+codex-shared daemon restart --apply
+codex-shared daemon stop --apply
+codex-shared daemon enable --mode delivery --apply
+codex-shared daemon disable --apply
+codex-shared update --check
+codex-shared update --apply
+codex-shared uninstall
+```
+
+Worker control and login registration are independent. Disable an existing
+registration before changing its mode. On Windows, startup uses a user
+Startup shortcut. Linux prefers a running systemd user manager, then desktop
+autostart on graphical Linux. On WSL without a user manager and on headless
+Linux it uses the supported shell's startup file. The worker starts when
+that session or shell opens. Nothing starts a stopped WSL distribution.
+A stop waits for the active cycle. If it times out, check `daemon status`,
+retry setup once stopped and use `daemon start --apply` if needed.
+
+Update checks contact the public repository's latest stable GitHub Release.
+Only `--apply` installs a newer package. It checks `SHA256SUMS` before running
+the EXE or applying the portable Python source. For offline updates use
+`codex-shared update --from PATH --apply` with the versioned EXE for a
+Windows wizard installation or the versioned Linux archive for a Python
+installation. Supply the adjacent `SHA256SUMS` or `--sha256 HEX`. Updates
+restart only a worker managed by this installation that was already running.
+
+Review `uninstall` and add `--apply` to remove owned files, startup entries
+and hooks. Original adopted launchers are restored. Existing projects,
+profiles, skills, Syncthing data, hook backups and migration archives remain
+on disk. To reverse a memory migration, use the separate rollback procedure.
+
+### Build and test the release
+
+On Windows, run `python installer/build_windows.py --output-dir dist`. The
+builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
+to reuse verified files. Then run the following commands from the repository.
+
+```sh
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.8.0.exe
+python installer/package_release.py --version 0.8.0 --windows-installer dist/CodexShared-Setup-0.8.0.exe --output-dir release-dist
+```
+
+On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
+The CI workflow tests both systems on pull requests and manual runs. Pushing
+a stable tag matching `APP_VERSION`, such as `v0.8.0`, runs the build and
+publishes the tested assets after the checks pass.
 
 ## Quick Check
 
@@ -34,7 +194,7 @@ python codex_shared_onboard.py doctor
 
 ### Reading the overview
 
-With 0.7.4, run `codex-shared status` for a short local report. The same report
+Run `codex-shared status` for a short local report. The same report
 starts `codex-shared doctor`, followed by individual findings and paths.
 Use `codex-shared memories status` to inspect individual notes and revisions.
 These checks run without model calls or network sync. Only the explicit
@@ -115,6 +275,10 @@ memories consolidate        Group published sources in the local index.
 memories daemon             Repeat extraction, exchange and grouping. --native can also start a Codex turn.
 memories search             Search one project or the private migration archive.
 memories forget             Hide or restore a topic locally.
+setup                       Install the CLI, connect a folder, upgrade or repair.
+update                      Check for releases or apply a verified package.
+daemon                      Inspect, run, stop or register the managed worker.
+uninstall                   Remove managed files while preserving data.
 install-cli                 Install local codex-shared-onboard and codex-shared launchers.
 version                     Print the tool version.
 self-test                   Run the script's temporary-directory test suite.
@@ -176,7 +340,8 @@ python codex_shared_onboard.py snapshot --apply
 
 ## CLI Launchers
 
-To install local command launchers:
+For development from a checkout, use the original lightweight launchers.
+They point at the source tree. Keep them separate from managed setup commands.
 
 ```bash
 python codex_shared_onboard.py install-cli
@@ -406,16 +571,16 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.7.4
+## Upgrading from 0.4.0 to 0.8.0
 
-Already migrated with 0.7.0 through 0.7.3? Replace the script and run
+Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
 without `--apply`. No repeat migration or archive import is required.
 The 0.4 whole-directory commands and layout migration are for V1. They refuse
 to switch a V2 profile back to V1. Existing private archives and ordinary
 `memories sync` work independently of the native version.
 
-Update `codex_shared_onboard.py` at its original local path on each device.
+For source installations only, update `codex_shared_onboard.py` at its original local path.
 Check `codex-shared-onboard memories migrate --help`. An existing launcher
 works if it points to the updated file. You can also substitute
 `python codex_shared_onboard.py` for `codex-shared-onboard`. Replacing
