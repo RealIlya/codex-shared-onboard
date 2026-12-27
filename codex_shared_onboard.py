@@ -7580,21 +7580,38 @@ def quest_state_root() -> Path:
             root = Path.home() / ".local/state"
     if not root.is_absolute():
         raise ValueError("No local user state directory")
-    return setup_local_path(root)
+    return root
+
+
+def quest_require_local(path: Path) -> None:
+    if is_windows():
+        import ctypes
+
+        if path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6):
+            raise ValueError("Quest requires local storage")
+    elif sys.platform.startswith("linux"):
+        # Check mount metadata before walking the destination. Reject common
+        # network filesystems, including bind mounts of a remote subtree.
+        for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            mount, _, details = line.partition(b" - ")
+            fs = details.split()[0]
+            if fs in (b"nfs", b"nfs4", b"cifs", b"smb3", b"ceph", b"afs", b"davfs", b"fuse.sshfs",
+                      b"fuse.rclone", b"fuse.s3fs", b"fuse.davfs", b"fuse.glusterfs", b"autofs"):
+                escaped = mount.split()[4]
+                folder = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), escaped)
+                if path.is_relative_to(os.fsdecode(folder)):
+                    raise ValueError("Quest requires local storage")
 
 
 def quest_folder(ctx: Context, root: Path) -> Path:
     if not root.is_absolute() or ".." in root.parts or root == Path(root.anchor):
         raise ValueError("Invalid local state root")
-    if is_windows():
-        import ctypes
-
-        if root.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(root.anchor) == 4:
-            raise ValueError("Quest requires local storage")
+    product = "CodexShared" if is_windows() else "codex-shared"
+    destination = root / product / "integrations" / "quest"
     profile = notes_safe_path(ctx.codex_dir.expanduser()).resolve(strict=False)
     key = notes_hash(os.path.normcase(str(profile)).encode("utf-8"))
-    product = "CodexShared" if is_windows() else "codex-shared"
-    folder = setup_local_path(root / product / "integrations" / "quest" / key)
+    quest_require_local(destination / key)
+    folder = setup_local_path(destination / key)
     for other in (profile, setup_local_path(ctx.shared_dir)):
         if folder.is_relative_to(other) or other.is_relative_to(folder):
             raise ValueError("Quest state overlaps a protected directory")
@@ -7622,6 +7639,50 @@ def quest_initial(daemon: str) -> dict:
         "observed_at_ms": now, "last": None}}}
 
 
+def quest_private_directory(folder: Path, *, create: bool = False) -> None:
+    if not is_windows():
+        if create:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = folder.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Quest directory must be private")
+        return
+
+    # Python versions before 3.13 may ignore mkdir(0700) on Windows. Protect
+    # the leaf at creation, including children, even under a shared parent.
+    import ctypes
+    from ctypes import wintypes
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+
+    api, kernel = ctypes.windll.advapi32, ctypes.windll.kernel32
+    acl = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    if create and not folder.exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = ctypes.c_void_p()
+        if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError()
+        try:
+            attrs = Attributes(ctypes.sizeof(Attributes), descriptor, False)
+            if not kernel.CreateDirectoryW(str(folder), ctypes.byref(attrs)) and kernel.GetLastError() != 183:
+                raise ctypes.WinError()
+        finally:
+            kernel.LocalFree(descriptor)
+    # Never change permissions on a directory we did not just create.
+    data, size = ctypes.create_string_buffer(4096), wintypes.DWORD()
+    if not api.GetFileSecurityW(str(folder), 4, data, len(data), ctypes.byref(size)):
+        raise ctypes.WinError()
+    value = ctypes.c_wchar_p()
+    if not api.ConvertSecurityDescriptorToStringSecurityDescriptorW(data, 1, 4, ctypes.byref(value), None):
+        raise ctypes.WinError()
+    try:
+        if value.value != acl:
+            raise ValueError("Quest directory must be private")
+    finally:
+        kernel.LocalFree(value)
+
+
 class QuestRegistration:
     """Serialize all mutations for a profile. The private file reserves revisions
     before publication and fences old workers, including a late shutdown."""
@@ -7641,9 +7702,7 @@ class QuestRegistration:
     def _check(self) -> None:
         if self.folder != quest_folder(self.ctx, self.root):
             raise ValueError("Quest folder changed")
-        info = self.folder.stat()
-        if not is_windows() and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-            raise ValueError("Quest directory must be private")
+        quest_private_directory(self.folder)
 
     def _write(self, path: Path, old: bytes | None, data: bytes | None) -> None:
         def unchanged() -> None:
@@ -7705,7 +7764,7 @@ class QuestRegistration:
 
     def mutate(self, action: str, snapshot: dict) -> None:
         if action == "register":
-            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            quest_private_directory(self.folder, create=True)
         with self.lock():
             state, public, expected, files = self._read(action)
             (provider, declaration), (status, previous), (private, old) = files

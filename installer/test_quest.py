@@ -274,6 +274,32 @@ class PublisherTests(unittest.TestCase):
         self.cli("setup", "--apply")
         self.assertFalse(list(target.iterdir()))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount metadata")
+    def test_network_and_public_storage(self):
+        mount = b"1 2 3:4 / /mnt/remote\\040state rw - cifs example rw"
+        with patch.object(Path, "read_bytes", return_value=mount):
+            with self.assertRaises(ValueError):
+                app.quest_folder(self.ctx, Path("/mnt/remote state"))
+        self.folder.mkdir(parents=True)
+        self.folder.chmod(0o755)
+        self.cli("setup", "--apply")
+        self.assertFalse(self.provider.exists())
+        self.assertEqual(self.folder.stat().st_mode & 0o777, 0o755)
+
+    @unittest.skipUnless(os.name == "nt", "Windows user ACL")
+    def test_private_windows_leaf_and_remote_drive(self):
+        import ctypes
+
+        with patch.object(ctypes.windll.kernel32, "GetDriveTypeW", return_value=4):
+            self.cli("setup", "--apply")
+            self.assertFalse(self.folder.exists())
+        self.cli("uninstall", "--apply")
+        self.cli("setup", "--apply")
+        app.quest_private_directory(self.folder)
+        self.assertTrue(self.provider.is_file())
+        with self.assertRaises(ValueError):
+            app.quest_private_directory(self.folder.parent)
+
     def test_protected_state(self):
         for state in (self.profile, self.shared, self.state):
             with self.subTest(state=state):
@@ -285,7 +311,7 @@ class PublisherTests(unittest.TestCase):
                     self.cli("uninstall", "--apply")
 
     def test_foreign_and_linked_files(self):
-        self.folder.mkdir(mode=0o700, parents=True)
+        app.quest_private_directory(self.folder, create=True)
         self.provider.write_bytes(b"foreign")
         self.cli("setup", "--apply")
         self.assertFalse(self.status.exists())
