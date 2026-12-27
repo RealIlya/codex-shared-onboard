@@ -2,20 +2,24 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGER = [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "installer/package_release.py")]
 
 
-def run(command: list[str], *, env: dict[str, str] | None = None, input_text: str = "", expect: int = 0) -> str:
-    result = subprocess.run(command, env=env, input=input_text, text=True, encoding="utf-8",
+def run(command: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None,
+        input_text: str = "", expect: int = 0) -> str:
+    result = subprocess.run(command, env=env, cwd=cwd, input=input_text, text=True, encoding="utf-8",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     if result.returncode != expect:
         raise AssertionError(f"{command} exited {result.returncode}, expected {expect}\n{result.stdout}")
@@ -28,8 +32,14 @@ def isolated_env(root: Path) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("CODEX_")}
     env.update(HOME=str(home), CODEX_HOME=str(root / "profile with spaces"),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
-               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(home / ".local/state"))
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(root / "local state"))
     return env
+
+
+def quest_registration(state_root: Path, profile: Path) -> tuple[Path, Path]:
+    key = hashlib.sha256(os.path.normcase(str(profile.resolve())).encode("utf-8")).hexdigest()
+    directory = state_root / "codex-shared" / "integrations" / "quest" / key
+    return directory / "provider.json", directory / "status.json"
 
 
 def install_smoke(entry: list[str], root: Path) -> None:
@@ -38,6 +48,7 @@ def install_smoke(entry: list[str], root: Path) -> None:
     shared = root / "shared data"
     prefix = root / "local install"
     bin_dir = root / "local bin"
+    provider_file, status_file = quest_registration(Path(env["XDG_STATE_HOME"]), profile)
     options = ["--prefix", str(prefix), "--codex-dir", str(profile),
                f"--shared-dir={shared}", "--bin-dir", str(bin_dir)]
     profile.mkdir()
@@ -47,16 +58,38 @@ def install_smoke(entry: list[str], root: Path) -> None:
     run([*entry, "--mode", "create", *options], env=env)
     assert not prefix.exists() and not bin_dir.exists() and not shared.exists(), "Dry-run created directories."
     assert list(profile.iterdir()) == [sentinel], "Dry-run changed the profile."
+    assert not provider_file.exists() and not status_file.exists(), "Dry-run registered with Quest."
+    setup_started_ms = time.time_ns() // 1_000_000
     run([*entry, "--mode", "create", *options, "--apply"], env=env)
     launcher = bin_dir / "codex-shared"
     onboarding = bin_dir / "codex-shared-onboard"
     assert launcher.is_file() and onboarding.is_file(), "Setup did not install both launchers."
     run([str(launcher), "status"], env=env)
 
+    provider = json.loads(provider_file.read_text(encoding="utf-8"))
+    installation_id = provider["installation_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", installation_id)
+    assert provider == {"schema_version": 1, "installation_id": installation_id, "capabilities": ["shared"]}
+
+    def quest_status(daemon: str, previous_revision: int = 0) -> dict:
+        assert json.loads(provider_file.read_text(encoding="utf-8")) == provider
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+        assert status["schema_version"] == 1 and status["installation_id"] == installation_id
+        assert type(status["revision"]) is int and status["revision"] > previous_revision, status
+        assert status["daemon"] == daemon and set(status["sources"]) == {"shared"}, status
+        source = status["sources"]["shared"]
+        assert source["state"] in {"idle", "unknown", "error"} and source["last"] is None, status
+        return status
+
+    fresh_status = quest_status("stopped")
+    assert fresh_status["memory"] is None, fresh_status
+    assert setup_started_ms <= fresh_status["written_at_ms"] <= time.time_ns() // 1_000_000 + 2_000
+
     try:
         run([str(onboarding), "daemon", "start", "--apply"], env=env)
         before = run([str(onboarding), "daemon", "status"], env=env)
         assert "daemon is running" in before
+        running_status = quest_status("running", fresh_status["revision"])
         launcher.unlink()
         run([*entry, "--mode", "repair", *options], env=env)
         assert not launcher.exists(), "Dry-run repair created the missing launcher."
@@ -64,30 +97,64 @@ def install_smoke(entry: list[str], root: Path) -> None:
         after = run([str(launcher), "daemon", "status"], env=env)
         assert "daemon is running" in after and after != before, "Repair must restart the managed worker."
         run([str(launcher), "status"], env=env)
+        restarted_status = quest_status("running", running_status["revision"])
     finally:
         run([str(onboarding), "daemon", "stop", "--apply"], env=env)
+    stopped_status = quest_status("stopped", restarted_status["revision"])
 
+    stopped_pair = (provider_file.read_bytes(), status_file.read_bytes())
+    run([*entry, "--mode", "update", *options], env=env)
+    assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Update preview rewrote the pair."
+    run([*entry, "--mode", "update", *options, "--apply"], env=env)
+    quest_status("stopped", stopped_status["revision"])
+    stopped_pair = (provider_file.read_bytes(), status_file.read_bytes())
     run([str(launcher), "uninstall"], env=env)
     assert launcher.is_file() and onboarding.is_file(), "Dry-run uninstall removed a launcher."
-    run([str(launcher), "uninstall", "--apply"], env=env)
+    assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Uninstall preview rewrote the pair."
+
+    original = onboarding.read_bytes()
+    edited = b"#!/bin/sh\nexit 2\n"
+    onboarding.write_bytes(edited)
+    try:
+        refused = run([*entry, "--mode", "update", *options, "--apply"], env=env, expect=1)
+        assert "Preserving independently edited launcher" in refused, refused
+        assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Update rewrote the pair."
+        refused = run([str(launcher), "uninstall", "--apply"], env=env, expect=1)
+        assert "Preserving independently edited launcher" in refused, refused
+        assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Uninstall rewrote the pair."
+        assert onboarding.read_bytes() == edited, "A refused operation changed the edited launcher."
+    finally:
+        onboarding.write_bytes(original)
+
+    neighbor = provider_file.with_name("user-owned.txt")
+    neighbor.write_bytes(b"unmanaged registration neighbor")
+    changed_env = {**env, "XDG_STATE_HOME": str(root / "other state")}
+    run([str(launcher), "uninstall", "--apply"], env=changed_env)
     assert not launcher.exists() and not onboarding.exists(), "Uninstall left a managed launcher."
+    assert not provider_file.exists() and not status_file.exists(), "Uninstall left the registered pair."
+    assert neighbor.read_bytes() == b"unmanaged registration neighbor", "Uninstall changed an unmanaged file."
     assert sentinel.read_bytes() == b'{"synthetic": true}\n', "The local profile fixture changed."
 
 
 def wizard_smoke(entry: list[str], root: Path) -> None:
     env = isolated_env(root)
+    env["XDG_STATE_HOME"] = "relative state"
     profile = Path(env["CODEX_HOME"])
+    provider_file, status_file = quest_registration(Path(env["HOME"]) / ".local" / "state", profile)
     shared = root / "wizard shared"
     prefix = root / "wizard prefix"
     bin_dir = root / "wizard bin"
     entry = [*entry, "--wizard", "--codex-dir", str(profile), "--shared-dir", str(shared)]
     answers = "\n".join(["create", str(prefix), str(bin_dir), "n", "n", "n", "n", "n", "n", "n", ""])
-    preview = run(entry, env=env, input_text=answers + "no\n")
+    preview = run(entry, env=env, cwd=root, input_text=answers + "no\n")
     assert "Preview:" in preview and "Apply this setup plan?" in preview
     assert not any(path.exists() for path in (profile, shared, prefix, bin_dir)), "Wizard declined changes."
-    run(entry, env=env, input_text=answers + "yes\n")
-    run([str(bin_dir / "codex-shared"), "status"], env=env)
-    run([str(bin_dir / "codex-shared"), "uninstall", "--apply"], env=env)
+    assert not provider_file.exists() and not status_file.exists(), "Declined setup registered with Quest."
+    run(entry, env=env, cwd=root, input_text=answers + "yes\n")
+    assert provider_file.is_file() and status_file.is_file(), "Setup ignored the fallback state root."
+    run([str(bin_dir / "codex-shared"), "status"], env=env, cwd=root)
+    run([str(bin_dir / "codex-shared"), "uninstall", "--apply"], env=env, cwd=root)
+    assert not provider_file.exists() and not status_file.exists(), "Uninstall left the registered pair."
 
 
 def release_smoke(release_dir: Path, root: Path) -> None:

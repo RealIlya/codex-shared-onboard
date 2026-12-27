@@ -40,7 +40,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [Files]
 Source: "..\codex_shared_onboard.py"; Flags: dontcopy
 Source: "{#RuntimeDir}\*"; DestDir: "{tmp}\preview-runtime"; Flags: dontcopy recursesubdirs
-Source: "{#RuntimeDir}\*"; DestDir: "{app}\runtime\{#RuntimeId}"; Excludes: "LICENSE.txt"; Flags: recursesubdirs replacesameversion
+Source: "{#RuntimeDir}\*"; DestDir: "{app}\runtime\{#RuntimeId}"; Excludes: "LICENSE.txt"; Flags: recursesubdirs replacesameversion; Check: RuntimeFileNeedsCopy
 Source: "..\codex_shared_onboard.py"; DestDir: "{app}\runtime"; DestName: "codex_shared_uninstall.py"; Flags: ignoreversion
 ; An Inno-owned file distinguishes a runtime-only install from an unrelated directory.
 Source: "{#RuntimeDir}\LICENSE.txt"; DestDir: "{app}\runtime"; DestName: "CodexShared-Python-LICENSE.txt"; Check: not IsTestProfile
@@ -489,6 +489,19 @@ begin
   else if FileExists(Runtime) or
     (DirectoryHasEntries(Runtime) and not OwnsRuntime(Prefix)) then
     Result := CustomMessage('UnsafeRuntime');
+end;
+
+function RuntimeFileNeedsCopy: Boolean;
+var
+  Target, Staged: String;
+begin
+  { The worker can hold an unversioned DLL open, including libffi used by
+    ctypes. Match the preflight digest check even for unversioned files. }
+  Result := True;
+  Target := ExpandConstant(CurrentFilename);
+  Staged := ExpandConstant('{tmp}\preview-runtime\') + ExtractFileName(Target);
+  if FileExists(Target) and FileExists(Staged) and not IsRedirected(Target) then
+    Result := GetSHA256OfFile(Target) <> GetSHA256OfFile(Staged);
 end;
 
 function RuntimeReplacementProblem: String;
