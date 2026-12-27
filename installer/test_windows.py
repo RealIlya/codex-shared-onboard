@@ -108,6 +108,9 @@ def short_alias(directory: Path) -> Path:
 def exercise(installer: Path, root: Path, version: str) -> None:
     env, codex, shared = fixture_env(root)
     prefix = root / "Codex Shared Ё"
+    key = hashlib.sha256(os.path.normcase(str(codex.resolve())).encode("utf-8")).hexdigest()
+    quest = Path(env["LOCALAPPDATA"]) / "CodexShared" / "integrations" / "quest" / key
+    provider_file, status_file = quest / "provider.json", quest / "status.json"
 
     def setup_command(parent: Path) -> list[str]:
         return [str(installer), *SILENT, "/LANG=english", f"/DIR={parent / prefix.name}",
@@ -131,8 +134,10 @@ def exercise(installer: Path, root: Path, version: str) -> None:
 
     installed([*setup, "/UPDATEONLY=1"], "missing-update-target", failure=True)
     assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
+    assert not provider_file.exists() and not status_file.exists(), "Refused setup registered with Quest."
     # The prefix does not exist yet. Only its parent can have an 8.3 name.
     short_root = short_alias(root)
+    setup_started_ms = time.time_ns() // 1_000_000
     fresh = installed(setup_command(short_root), "connect")
     record = json.loads(marker.read_text(encoding="utf-8"))
     python = Path(record["python"])
@@ -151,6 +156,38 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     assert output.strip() == f"codex-shared {version}", output
     assert set(codex.iterdir()) == {codex / "codex-data.txt"}
     assert set(shared.iterdir()) == {shared / "shared-data.txt"}
+
+    provider = json.loads(provider_file.read_text(encoding="utf-8"))
+    installation_id = provider["installation_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", installation_id)
+    assert provider == {"schema_version": 1, "installation_id": installation_id, "capabilities": ["shared"]}
+
+    def quest_status(daemon: str, previous_revision: int = 0) -> dict:
+        assert json.loads(provider_file.read_text(encoding="utf-8")) == provider
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+        assert status["schema_version"] == 1 and status["installation_id"] == installation_id
+        assert type(status["revision"]) is int and status["revision"] > previous_revision, status
+        assert status["daemon"] == daemon and set(status["sources"]) == {"shared"}, status
+        source = status["sources"]["shared"]
+        assert source["state"] in {"idle", "unknown", "error"} and source["last"] is None, status
+        return status
+
+    fresh_status = quest_status("stopped")
+    assert fresh_status["memory"] is None, fresh_status
+    assert setup_started_ms <= fresh_status["written_at_ms"] <= time.time_ns() // 1_000_000 + 2_000
+    initial_pair = (provider_file.read_bytes(), status_file.read_bytes())
+    preview_profile = root / "Preview Profile"
+    preview_key = hashlib.sha256(os.path.normcase(str(preview_profile.resolve())).encode("utf-8")).hexdigest()
+    preview_quest = quest.with_name(preview_key)
+    run([str(python), "-I", "-B", "-X", "utf8", str(script), "--codex-dir", str(preview_profile),
+         "--shared-dir", str(shared), "setup", "--mode", "connect", "--prefix", str(root / "preview install"),
+         "--no-path-update"], env=env, cwd=root)
+    assert not (preview_quest / "provider.json").exists() and not (preview_quest / "status.json").exists(), (
+        "Fresh setup preview registered with Quest."
+    )
+    run([str(python), "-I", "-B", "-X", "utf8", str(script), "setup", "--mode", "update", "--no-path-update"],
+        env=env, cwd=root)
+    assert (provider_file.read_bytes(), status_file.read_bytes()) == initial_pair, "Setup preview rewrote the pair."
 
     def rejected(target: Path, error: str, *options: str, profile: Path = codex) -> None:
         output = run([sys.executable, "-I", "-B", "-X", "utf8", str(script),
@@ -188,6 +225,7 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     launcher_bytes = launcher.read_bytes()
     try:
         daemon("start")
+        running_status = quest_status("running", fresh_status["revision"])
         token = json.loads(process.read_bytes())["token"]
         launcher.unlink()
         update = installed(setup, "update")
@@ -196,8 +234,14 @@ def exercise(installer: Path, root: Path, version: str) -> None:
         assert all(updated[key] == legacy[key] for key in keys), "Update changed existing path bindings"
         new_worker = json.loads(process.read_bytes())
         assert new_worker["token"] != token and new_worker["phase"] == "running"
+        restarted_status = quest_status("running", running_status["revision"])
     finally:
         daemon("stop")
+    quest_status("stopped", restarted_status["revision"])
+
+    stopped_pair = (provider_file.read_bytes(), status_file.read_bytes())
+    run([str(python), "-I", "-B", "-X", "utf8", str(script), "uninstall"], env=env, cwd=root)
+    assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Uninstall preview rewrote the pair."
 
     script_bytes = script.read_bytes()
     for edited_path, original, changed in (
@@ -207,7 +251,9 @@ def exercise(installer: Path, root: Path, version: str) -> None:
         edited_path.write_bytes(changed)
         try:
             installed(setup, f"update-refusal-{edited_path.suffix[1:]}", failure=True)
+            assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Update rewrote the pair."
             installed(uninstall, f"uninstall-refusal-{edited_path.suffix[1:]}", failure=True)
+            assert (provider_file.read_bytes(), status_file.read_bytes()) == stopped_pair, "Uninstall rewrote the pair."
             assert edited_path.read_bytes() == changed, f"Installer changed {edited_path}"
             assert python.is_file() and launcher.is_file() and marker.is_file() and uninstaller.is_file()
         finally:
@@ -216,14 +262,20 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     assert not (codex / "hooks.json").exists()
     existing[prefix / "user-owned.txt"] = b"unmanaged installation neighbor"
     (prefix / "user-owned.txt").write_bytes(existing[prefix / "user-owned.txt"])
+    existing[quest / "user-owned.txt"] = b"unmanaged registration neighbor"
+    (quest / "user-owned.txt").write_bytes(existing[quest / "user-owned.txt"])
     # A failed update can leave the prior app and receipt beside a newer Inno uninstaller.
     previous_script = script_bytes.replace(b"\r\n", b"\n") + b"\n# previously installed build\n"
     script.write_bytes(previous_script)
     record = json.loads(marker.read_text(encoding="utf-8"))
     record["script_sha256"] = hashlib.sha256(previous_script).hexdigest()
     marker.write_text(json.dumps(record), encoding="utf-8")
+    other_state_root = root / "other local state"
+    other_state_root.mkdir()
+    env["LOCALAPPDATA"] = str(other_state_root)
     installed(uninstall, "uninstall")
-    await_removed((python, script, launcher, onboarding, marker, uninstaller), Path(env["TEMP"]))
+    await_removed((python, script, launcher, onboarding, marker, uninstaller, provider_file, status_file),
+                  Path(env["TEMP"]))
     for path, data in existing.items():
         assert path.read_bytes() == data, f"Existing file changed: {path}"
 

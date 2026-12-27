@@ -66,6 +66,10 @@ jobs:
           export CODEX_HOME="$HOME/.codex" XDG_CONFIG_HOME="$HOME/.config"
           unset CODEX_SQLITE_HOME
           python -I -B -X utf8 codex_shared_onboard.py self-test
+      - name: Check profile ownership and managed turn observation
+        run: python -I -B -X utf8 -m unittest discover -s installer -p "test_quest*.py"
+      - name: Exercise a managed cycle with synthetic CLI children
+        run: python -I -B -X utf8 installer/quest_fixture.py
       - name: Smoke-test the source installer
         run: python -I -B -X utf8 installer/test_linux.py
 
@@ -93,6 +97,10 @@ jobs:
           $env:CODEX_HOME = Join-Path $testHome '.codex'
           Remove-Item Env:CODEX_SQLITE_HOME -ErrorAction SilentlyContinue
           python -I -B -X utf8 codex_shared_onboard.py self-test
+      - name: Check profile ownership and managed turn observation
+        run: python -I -B -X utf8 -m unittest discover -s installer -p "test_quest*.py"
+      - name: Exercise a managed cycle with synthetic CLI children
+        run: python -I -B -X utf8 installer/quest_fixture.py
       - name: Build the Windows installer
         run: python -B -X utf8 installer/build_windows.py --output-dir dist
       - name: Smoke-test the Windows installer

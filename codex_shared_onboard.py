@@ -44,7 +44,7 @@ from typing import Callable, Iterable
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -306,6 +306,8 @@ class Context:
     actions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    quest_turn: Callable[[str, str], None] | None = None
+    quest_sample: Callable[[sqlite3.Connection | None, bool], None] | None = None
 
     @property
     def skills_dir(self) -> Path:
@@ -1443,7 +1445,8 @@ def notes_receipts(store: Path) -> dict:
     return data["records"]
 
 
-def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
+def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False,
+                 before_replace: Callable[[], None] | None = None) -> None:
     notes_safe_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".stage-", dir=path.parent)
@@ -1454,6 +1457,8 @@ def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         notes_safe_path(path)
+        if before_replace is not None:
+            before_replace()
         if exclusive:
             # Publish a complete file atomically without clobbering a late writer.
             # A filesystem without hard-link support fails closed.
@@ -3187,6 +3192,178 @@ def _auto_scratch_root(roots: tuple[Path, ...]) -> Path:
     return scratch
 
 
+AUTO_TURN_LINE_LIMIT = 256 * 1024
+AUTO_TURN_HEARTBEAT = 3.0
+AUTO_TURN_DRAIN_GRACE = 0.2
+
+
+def _auto_turn_event(line: bytearray) -> str:
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        event = dict(pairs)
+        if len(event) != len(pairs):
+            raise ValueError
+        return event
+
+    def invalid_constant(_: str) -> None:
+        raise ValueError
+
+    event = json.loads(line.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"]:
+        raise ValueError
+    return event["type"]
+
+
+def _auto_run_observed(command: list[str], options: dict, request: bytes, stage: str,
+                       notify: Callable[[str, str], None],
+                       admit: Callable[[], contextlib.AbstractContextManager[bool]]) -> int | None:
+    # Asyncio uses cancellable overlapped pipes on Windows and nonblocking pipes on POSIX.
+    import asyncio
+
+    async def run() -> int | None:
+        loop = asyncio.get_running_loop()
+        # This private loop handles model I/O. Never print its raw pipe or callback diagnostics.
+        loop.set_exception_handler(lambda _loop, _context: None)
+
+        class TurnProtocol(asyncio.SubprocessProtocol):
+            def __init__(self) -> None:
+                self.line = bytearray()
+                self.active = False
+                self.observing = True
+                self.timer: asyncio.TimerHandle | None = None
+                self.transport: asyncio.SubprocessTransport | None = None
+                self.exited = asyncio.Event()
+                self.stdout_closed = asyncio.Event()
+                self.closed = asyncio.Event()
+
+            def connection_made(self, transport: asyncio.SubprocessTransport) -> None:
+                self.transport = transport
+
+            def emit(self, event: str) -> None:
+                with contextlib.suppress(Exception):  # Optional publication cannot fail inference.
+                    notify(stage, event)
+
+            def stop_heartbeat(self) -> None:
+                if self.timer is not None:
+                    self.timer.cancel()
+                    self.timer = None
+
+            def heartbeat(self) -> None:
+                if self.active and not self.stdout_closed.is_set() and not self.exited.is_set():
+                    self.emit("heartbeat")
+                    self.timer = loop.call_later(AUTO_TURN_HEARTBEAT, self.heartbeat)
+
+            def finish(self, event: str) -> None:
+                if self.observing:
+                    self.observing = self.active = False
+                    self.stop_heartbeat()
+                    self.line.clear()
+                    self.emit(event)
+
+            def pipe_data_received(self, fd: int, data: bytes) -> None:
+                if fd != 1:
+                    return
+                offset = 0
+                try:
+                    while self.observing and offset < len(data):
+                        newline = data.find(b"\n", offset)
+                        end = len(data) if newline < 0 else newline
+                        if len(self.line) + end - offset > AUTO_TURN_LINE_LIMIT:
+                            self.finish("unknown")
+                            return
+                        self.line.extend(data[offset:end])
+                        if newline < 0:
+                            return
+                        kind = _auto_turn_event(self.line)
+                        self.line.clear()
+                        offset = newline + 1
+                        if kind == "turn.started":
+                            if self.active:
+                                self.finish("unknown")
+                                return
+                            self.active = True
+                            self.emit("started")
+                            self.timer = loop.call_later(AUTO_TURN_HEARTBEAT, self.heartbeat)
+                        elif kind in ("turn.completed", "turn.failed"):
+                            event = "ended" if kind == "turn.completed" else "failed"
+                            self.finish(event if self.active else "unknown")
+                except Exception:
+                    self.finish("unknown")
+
+            def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+                if fd == 1:
+                    self.stdout_closed.set()
+                    self.stop_heartbeat()
+                    if exc is not None or self.line:
+                        self.finish("unknown")
+                    elif self.observing:
+                        # Allow a racing child-exit notification to supply the exit status.
+                        loop.call_later(AUTO_TURN_DRAIN_GRACE, self.stdout_lost)
+
+            def stdout_lost(self) -> None:
+                if not self.exited.is_set():
+                    self.finish("unknown")
+
+            def resume_writing(self) -> None:
+                self.transport.get_pipe_transport(0).close()
+
+            def process_exited(self) -> None:
+                self.exited.set()
+                self.stop_heartbeat()
+
+            def connection_lost(self, _exc: Exception | None) -> None:
+                self.closed.set()
+
+        protocol = TurnProtocol()
+        try:
+            with admit() as authorized:
+                if not authorized:
+                    return None
+                transport, _ = await loop.subprocess_exec(
+                    lambda: protocol, *command, **options, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                )
+            stdin = transport.get_pipe_transport(0)
+            stdin.set_write_buffer_limits(high=0, low=0)
+            stdin.write(request)
+            # Close after a pending write drains. Keeping it abortable allows bounded cleanup
+            # if an input reader still holds its handle after the child exits.
+            if not stdin.get_write_buffer_size():
+                stdin.close()
+            try:
+                await asyncio.wait_for(protocol.exited.wait(), AUTO_MODEL_TIMEOUT)
+            except asyncio.TimeoutError:
+                if protocol.active:
+                    protocol.finish("failed")
+                raise subprocess.TimeoutExpired("Codex inference", AUTO_MODEL_TIMEOUT) from None
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(protocol.stdout_closed.wait(), AUTO_TURN_DRAIN_GRACE)
+            returncode = transport.get_returncode()
+            if protocol.active:
+                protocol.finish("failed" if returncode else "unknown")
+            elif not protocol.stdout_closed.is_set():
+                protocol.finish("unknown")
+            return returncode
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            if protocol.active:
+                protocol.finish("interrupted")
+            raise
+        except Exception:
+            if protocol.active:
+                protocol.finish("unknown")
+            raise
+        finally:
+            protocol.observing = False
+            protocol.stop_heartbeat()
+            if protocol.transport is not None:
+                stdin = protocol.transport.get_pipe_transport(0)
+                if stdin is not None and not stdin.is_closing():
+                    stdin.abort()
+                protocol.transport.close()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(protocol.closed.wait(), 2)
+
+    return asyncio.run(run(), debug=False)
+
+
 def auto_infer(ctx: Context, payload: dict, schema: dict, prompt: str, *,
                stage: str, model_home: Path | None = None,
                generation: str | None = None, protected_roots: tuple[Path, ...] = ()) -> bytes | None:
@@ -3258,28 +3435,44 @@ def auto_infer(ctx: Context, payload: dict, schema: dict, prompt: str, *,
             ]
             # Serialize the final authorization check and process start with revocation.
             # Never hold the SQLite writer lock while waiting for model output.
-            authorization = auto_database(ctx, write=True) if generation is not None else contextlib.nullcontext()
-            with contextlib.ExitStack() as lifetime:
-                process = None
-                try:
-                    with authorization as db:
-                        if generation is not None:
-                            table = "consolidation_projects" if stage == "consolidate" else "projects"
-                            if db is None or not db.execute(
-                                f"SELECT 1 FROM {table} WHERE generation=?", (generation,)
-                            ).fetchone():
+            @contextlib.contextmanager
+            def admit() -> Iterable[bool]:
+                if generation is None:
+                    yield True
+                else:
+                    table = "consolidation_projects" if stage == "consolidate" else "projects"
+                    with auto_database(ctx, write=True) as db:
+                        yield db is not None and db.execute(
+                            f"SELECT 1 FROM {table} WHERE generation=?", (generation,),
+                        ).fetchone() is not None
+
+            options = {
+                "cwd": private, "env": env, "stderr": subprocess.DEVNULL,
+                "creationflags": subprocess.CREATE_NO_WINDOW if is_windows() else 0,
+            }
+            observer = ctx.quest_turn if stage in {"extract", "consolidate"} else None
+            if observer is not None:
+                command.insert(-1, "--json")
+                returncode = _auto_run_observed(command, options, request, stage, observer, admit)
+                if returncode is None:
+                    return None
+            else:
+                with contextlib.ExitStack() as lifetime:
+                    process = None
+                    try:
+                        with admit() as authorized:
+                            if not authorized:
                                 return None
-                        process = lifetime.enter_context(subprocess.Popen(
-                            command, cwd=private, env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW if is_windows() else 0,
-                        ))
-                    process.communicate(input=request, timeout=AUTO_MODEL_TIMEOUT)
-                except BaseException:
-                    if process is not None and process.poll() is None:
-                        process.kill()
-                    raise
-            if process.returncode != 0:
+                            process = lifetime.enter_context(subprocess.Popen(
+                                command, **options, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            ))
+                        process.communicate(input=request, timeout=AUTO_MODEL_TIMEOUT)
+                    except BaseException:
+                        if process is not None and process.poll() is None:
+                            process.kill()
+                        raise
+                returncode = process.returncode
+            if returncode != 0:
                 raise ValueError("Memory inference failed. Check Codex CLI compatibility, configured authentication and quotas")
             if is_link_like_path(response) or not response.is_file():
                 raise ValueError("Codex did not produce a regular memory response file")
@@ -3510,6 +3703,14 @@ def notes_revision(identity: str, project: str, topic: str, body: str, chain: li
     return record
 
 
+def auto_activity_counts(db: sqlite3.Connection) -> tuple[int, int, int, int]:
+    # Counts only. Archive entries and semantic grouping conflicts are separate.
+    return tuple(db.execute(
+        "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM knowledge WHERE body<>''), "
+        "count(*), count(CASE WHEN reason='conflict' THEN 1 END) FROM candidates WHERE state='review'"
+    ).fetchone())
+
+
 def auto_status(ctx: Context, overview: StatusOverview | None = None) -> None:
     ctx.info("memory_models extract={}/{} consolidate={}/{}".format(*AUTO_MODELS["extract"], *AUTO_MODELS["consolidate"]))
     with auto_database(ctx) as db:
@@ -3519,11 +3720,12 @@ def auto_status(ctx: Context, overview: StatusOverview | None = None) -> None:
                 overview.queue = "not configured"
             ctx.info("automatic_memory projects=0 capture=off")
             return
-        counts = db.execute(
-            "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM turns WHERE prompt IS NOT NULL), "
-            "(SELECT count(*) FROM candidates WHERE state='review'), (SELECT count(*) FROM candidates WHERE state='ready'), "
-            "(SELECT count(*) FROM knowledge WHERE body<>''), (SELECT count(*) FROM muted)"
+        projects_count, indexed, review, _ = auto_activity_counts(db)
+        queued, ready_count, muted = db.execute(
+            "SELECT (SELECT count(*) FROM turns WHERE prompt IS NOT NULL), "
+            "(SELECT count(*) FROM candidates WHERE state='ready'), (SELECT count(*) FROM muted)"
         ).fetchone()
+        counts = projects_count, queued, review, ready_count, indexed, muted
         ctx.info("automatic_memory projects={} queued={} review={} ready={} indexed={} muted={}".format(*counts))
         if overview is not None:
             projects = dict(db.execute("SELECT project,sessions FROM projects"))
@@ -4204,6 +4406,8 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
         try:
             with auto_database(ctx) as db:
                 configured = db is not None and db.execute("SELECT 1 FROM projects").fetchone()
+                if ctx.quest_sample is not None:
+                    ctx.quest_sample(db, True)
             if configured:
                 with notes_lock(auto_root(ctx) / "worker", ctx.apply):
                     auto_extract(ctx, args.idle_seconds, args.model_home)
@@ -4225,6 +4429,8 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
             project = getattr(args, "project", None)
             with auto_database(ctx) as db:
                 configured = bool(auto_consolidation_projects(db))
+                if ctx.quest_sample is not None:
+                    ctx.quest_sample(db, False)
             if configured:
                 with notes_lock(auto_root(ctx) / "worker", ctx.apply):
                     auto_consolidate(ctx, project, args.model_home, daemon=action == "daemon")
@@ -7360,6 +7566,389 @@ def setup_version(value: str) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
+# Quest is a passive local consumer. No hooks, model calls or synced files.
+QUEST_LIMIT = 16 * 1024
+QUEST_INTEGER = (1 << 53) - 1
+
+
+def quest_state_root() -> Path:
+    if is_windows():
+        root = Path(os.environ.get("LOCALAPPDATA", ""))
+    else:
+        root = Path(os.environ.get("XDG_STATE_HOME", ""))
+        if not root.is_absolute():
+            root = Path.home() / ".local/state"
+    if not root.is_absolute():
+        raise ValueError("No local user state directory")
+    return root
+
+
+def quest_require_local(path: Path) -> None:
+    if is_windows():
+        import ctypes
+
+        if path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6):
+            raise ValueError("Quest requires local storage")
+    elif sys.platform.startswith("linux"):
+        # Check mount metadata before walking the destination. Reject common
+        # network filesystems, including bind mounts of a remote subtree.
+        for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            mount, _, details = line.partition(b" - ")
+            fs = details.split()[0]
+            if fs in (b"nfs", b"nfs4", b"cifs", b"smb3", b"ceph", b"afs", b"davfs", b"fuse.sshfs",
+                      b"fuse.rclone", b"fuse.s3fs", b"fuse.davfs", b"fuse.glusterfs", b"autofs"):
+                escaped = mount.split()[4]
+                folder = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), escaped)
+                if path.is_relative_to(os.fsdecode(folder)):
+                    raise ValueError("Quest requires local storage")
+
+
+def quest_folder(ctx: Context, root: Path) -> Path:
+    if not root.is_absolute() or ".." in root.parts or root == Path(root.anchor):
+        raise ValueError("Invalid local state root")
+    product = "CodexShared" if is_windows() else "codex-shared"
+    destination = root / product / "integrations" / "quest"
+    profile = notes_safe_path(ctx.codex_dir.expanduser()).resolve(strict=False)
+    key = notes_hash(os.path.normcase(str(profile)).encode("utf-8"))
+    quest_require_local(destination / key)
+    folder = setup_local_path(destination / key)
+    for other in (profile, setup_local_path(ctx.shared_dir)):
+        if folder.is_relative_to(other) or other.is_relative_to(folder):
+            raise ValueError("Quest state overlaps a protected directory")
+    if any(path_exists_or_link(parent / ".stfolder") for parent in (folder, *folder.parents)):
+        raise ValueError("Quest state must stay outside synchronized folders")
+    return folder
+
+
+def quest_binding(ctx: Context, record: dict) -> None:
+    # The receipt is private. A different prefix must not inherit ownership by
+    # reading the public installation_id. Keep the chosen root across upgrades.
+    if ctx.apply and "quest" not in record:
+        try:
+            root = quest_state_root()
+            quest_folder(ctx, root)
+            record["quest"] = {"root": str(root), "token": uuid.uuid4().hex}
+        except (OSError, ValueError, RuntimeError):
+            ctx.warn("Quest registration skipped. Local state directory unavailable.")
+
+
+def quest_initial(daemon: str) -> dict:
+    now = time.time_ns() // 1_000_000
+    return {"daemon": daemon, "memory": None, "sources": {"shared": {
+        "state": "idle" if daemon == "running" else "unknown", "since_ms": now,
+        "observed_at_ms": now, "last": None}}}
+
+
+def quest_private_directory(folder: Path, *, create: bool = False) -> None:
+    if not is_windows():
+        if create:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = folder.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Quest directory must be private")
+        return
+
+    # Python versions before 3.13 may ignore mkdir(0700) on Windows. Protect
+    # the leaf at creation, including children, even under a shared parent.
+    import ctypes
+    from ctypes import wintypes
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+
+    api, kernel = ctypes.windll.advapi32, ctypes.windll.kernel32
+    acl = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    if create and not folder.exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = ctypes.c_void_p()
+        if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError()
+        try:
+            attrs = Attributes(ctypes.sizeof(Attributes), descriptor, False)
+            if not kernel.CreateDirectoryW(str(folder), ctypes.byref(attrs)) and kernel.GetLastError() != 183:
+                raise ctypes.WinError()
+        finally:
+            kernel.LocalFree(descriptor)
+    # Never change permissions on a directory we did not just create.
+    data, size = ctypes.create_string_buffer(4096), wintypes.DWORD()
+    if not api.GetFileSecurityW(str(folder), 4, data, len(data), ctypes.byref(size)):
+        raise ctypes.WinError()
+    value = ctypes.c_wchar_p()
+    if not api.ConvertSecurityDescriptorToStringSecurityDescriptorW(data, 1, 4, ctypes.byref(value), None):
+        raise ctypes.WinError()
+    try:
+        if value.value != acl:
+            raise ValueError("Quest directory must be private")
+    finally:
+        kernel.LocalFree(value)
+
+
+class QuestRegistration:
+    """Serialize all mutations for a profile. The private file reserves revisions
+    before publication and fences old workers, including a late shutdown."""
+
+    def __init__(self, ctx: Context, record: dict):
+        binding = record["quest"]
+        if (not ctx.apply or not isinstance(binding, dict) or not isinstance(binding.get("root"), str)
+                or not isinstance(binding.get("token"), str) or not re.fullmatch("[0-9a-f]{32}", binding["token"])):
+            raise ValueError("Invalid Quest registration")
+        self.ctx = ctx
+        self.root = Path(binding["root"])
+        self.folder = quest_folder(ctx, self.root)
+        prefix = os.path.normcase(str(setup_local_path(Path(record["prefix"]))))
+        self.owner = notes_hash(notes_bytes([prefix, binding["token"]]))
+        self.epoch = uuid.uuid4().hex
+
+    def _check(self) -> None:
+        if self.folder != quest_folder(self.ctx, self.root):
+            raise ValueError("Quest folder changed")
+        quest_private_directory(self.folder)
+
+    def _write(self, path: Path, old: bytes | None, data: bytes | None) -> None:
+        def unchanged() -> None:
+            self._check()
+            if setup_read(path, QUEST_LIMIT) != old:
+                raise ValueError("Quest file changed while publishing")
+
+        def commit() -> None:
+            unchanged()
+            if data is None:
+                if old is not None:
+                    path.unlink()
+            else:
+                # The profile lock serializes creators. Use a single rename even
+                # for new files so a crash cannot strand two staging hardlinks.
+                notes_atomic(path, data, before_replace=unchanged)
+
+        _daemon_retry_sharing(commit)
+
+    @contextlib.contextmanager
+    def lock(self) -> Iterable[None]:
+        self._check()
+        deadline = time.monotonic() + 1
+        with contextlib.ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(memory_file_lock(self.folder / ".lock", "Quest publisher busy", seed_byte=True))
+                    break
+                except ValueError as exc:
+                    if not isinstance(exc.__cause__, OSError):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise OSError("Quest publisher busy. Retry after the other operation finishes.") from exc
+                    time.sleep(0.025)
+            self._check()
+            yield
+
+    def _read(self, action: str) -> tuple[dict, dict, bytes, list[tuple[Path, bytes | None]]]:
+        folder = self.folder
+        private, provider, status = (folder / name for name in (".publisher.json", "provider.json", "status.json"))
+        old, declaration, previous = (setup_read(p, QUEST_LIMIT) for p in (private, provider, status))
+        if old is None:
+            if action != "register" or declaration is not None or previous is not None:
+                raise ValueError("Unowned Quest registration")
+            state = {"owner": self.owner, "id": uuid.uuid4().hex, "revision": 0}
+        else:
+            state = notes_json(private)
+            if (state.get("owner") != self.owner or not isinstance(state.get("id"), str)
+                    or not re.fullmatch("[0-9a-f]{32}", state["id"])
+                    or type(state.get("revision")) is not int or not 0 < state["revision"] <= QUEST_INTEGER):
+                raise ValueError("Different or damaged Quest registration")
+            if previous is not None and notes_hash(previous) not in (state.get("digest"), state.get("prior")):
+                raise ValueError("Unrecognized Quest status")
+        public = {"schema_version": 1, "installation_id": state["id"]}
+        expected = notes_bytes(dict(public, capabilities=["shared"]))
+        if declaration is not None and declaration != expected:
+            raise ValueError("Different Quest provider")
+        return state, public, expected, [(provider, declaration), (status, previous), (private, old)]
+
+    def mutate(self, action: str, snapshot: dict) -> None:
+        if action == "register":
+            quest_private_directory(self.folder, create=True)
+        with self.lock():
+            state, public, expected, files = self._read(action)
+            (provider, declaration), (status, previous), (private, old) = files
+            if action != "register" and declaration is None:
+                raise ValueError("Missing Quest provider")
+            if action not in ("register", "start") and state.get("epoch") != self.epoch:
+                raise ValueError("Stale Quest writer")
+            if state["revision"] >= QUEST_INTEGER:
+                raise ValueError("Quest revision exhausted")
+            state["epoch"] = self.epoch if action in ("start", "refresh") else None
+            state["revision"] += 1
+            now = time.time_ns() // 1_000_000
+            if snapshot is None or snapshot["sources"]["shared"]["observed_at_ms"] > now:
+                raise ValueError("Missing or future Quest sample")
+            data = notes_bytes(dict(public, **snapshot, written_at_ms=now, revision=state["revision"]))
+            if len(data) > QUEST_LIMIT:
+                raise ValueError("Oversized Quest snapshot")
+            # Either hash can be on disk if interrupted between these replacements.
+            state.update(digest=notes_hash(data), prior=notes_hash(previous) if previous is not None else None)
+            self._write(private, old, notes_bytes(state))
+            self._write(status, previous, data)
+            if declaration is None:
+                self._write(provider, None, expected)
+
+
+class QuestActivity:
+    """One bounded, coalescing publisher owned by a managed worker.
+
+    The inference pump only changes small in-memory values. It never waits for
+    filesystem I/O and never passes a prompt, response or event object here.
+    """
+
+    def __init__(self, registration: QuestRegistration):
+        self.registration = registration
+        self.source = quest_initial("running")["sources"]["shared"]
+        self.memory: dict | None = None
+        self.lock = threading.Lock()
+        self.changed = threading.Event()
+        self.stopping = False
+        self.thread = threading.Thread(target=self._run, name="shared-quest", daemon=True)
+
+    def sample(self, db: sqlite3.Connection | None, initial: bool = False) -> None:
+        # Bootstrap before the first potentially long call. Subsequent cycles
+        # reuse the existing post-extraction/indexing read transaction.
+        if initial and db is not None and self.memory is not None:
+            return
+        memory = None
+        if db is not None:
+            try:
+                # A cold or large optional aggregate must not monopolize the queue.
+                deadline = time.monotonic() + 0.1
+                db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                counts = auto_activity_counts(db)
+                if all(type(n) is int and 0 <= n <= 2147483647 for n in counts):
+                    memory = dict(observed_at_ms=time.time_ns() // 1_000_000, projects=counts[0],
+                                  indexed=counts[1], pending_review=counts[2], review_conflicts=counts[3])
+            except sqlite3.Error:
+                pass
+            finally:
+                db.set_progress_handler(None, 0)
+        with self.lock:
+            if self.memory != memory:
+                self.memory = memory
+                self.changed.set()
+
+    def turn(self, stage: str, event: str) -> None:
+        if stage not in ("extract", "consolidate"):
+            return
+        now = time.time_ns() // 1_000_000
+        with self.lock:
+            source = self.source
+            last = source["last"]
+            if now < source["observed_at_ms"]:
+                state, last = "unknown", None
+            elif event == "started":
+                state = stage
+            elif event == "heartbeat":
+                if source["state"] != stage:
+                    return
+                source["observed_at_ms"] = now
+                self.changed.set()
+                return
+            elif source["state"] == stage and event in ("ended", "failed", "interrupted"):
+                state = "idle"
+                last = dict(activity=stage, result=event, started_ms=source["since_ms"], ended_ms=now)
+            else:
+                state = "unknown"
+            self.source = dict(state=state, since_ms=now, observed_at_ms=now, last=last)
+            self.changed.set()
+
+    def _run(self) -> None:
+        while True:
+            self.changed.wait(DAEMON_INTERVAL)
+            with self.lock:
+                if self.stopping:
+                    return
+                self.changed.clear()
+                now = time.time_ns() // 1_000_000
+                # Only an open, continuously observed CLI stream can renew a turn.
+                if self.source["state"] in ("idle", "unknown"):
+                    if self.source["since_ms"] > now:
+                        self.source = quest_initial("unknown")["sources"]["shared"]
+                    self.source["observed_at_ms"] = now
+                memory = self.memory if self.memory and self.memory["observed_at_ms"] <= now else None
+                snapshot = dict(daemon="running", memory=memory, sources={"shared": self.source.copy()})
+            with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+                self.registration.mutate("refresh", snapshot)
+
+    def start(self) -> None:
+        self.registration.mutate("start", dict(daemon="running", memory=None, sources={"shared": self.source}))
+        self.thread.start()
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopping = True
+            self.changed.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
+        snapshot = quest_initial("stopped")
+        source = snapshot["sources"]["shared"]
+        last = self.source["last"]
+        if last and last["ended_ms"] <= source["since_ms"]:
+            source["last"] = last
+        self.registration.mutate("stop", snapshot)
+
+
+@contextlib.contextmanager
+def quest_worker(ctx: Context, prefix: Path) -> Iterable[QuestActivity | None]:
+    activity = None
+    try:
+        record = setup_record(prefix)
+        if record and "quest" in record:
+            activity = QuestActivity(QuestRegistration(ctx, record))
+            activity.start()
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        activity = None
+    try:
+        yield activity
+    finally:
+        if activity is not None:
+            with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+                activity.stop()
+
+
+@contextlib.contextmanager
+def quest_removal(ctx: Context, record: dict) -> Iterable[None]:
+    """Remove owned files before losing the receipt. Keep the lock through rollback."""
+    with contextlib.ExitStack() as stack:
+        files = []
+        if "quest" in record:
+            try:
+                registration = QuestRegistration(ctx, record)
+                if registration.folder.exists():
+                    stack.enter_context(registration.lock())
+                    _, _, _, files = registration._read("remove")
+            except (ValueError, TypeError, RuntimeError, KeyError):
+                # A foreign prefix, tampered file or redirected path is never ours to delete.
+                ctx.warn("Preserved unrecognized Quest registration.")
+        removed = []
+        try:
+            for path, before in files:
+                if before is not None:
+                    registration._write(path, before, None)
+                    removed.append((path, before))
+            yield
+        except Exception:
+            # A hard stop still leaves the original receipt and any remaining
+            # private owner record available for a subsequent uninstall.
+            for path, before in reversed(removed):
+                try:
+                    registration._write(path, None, before)
+                except (OSError, ValueError):
+                    ctx.warn("Could not restore Quest registration. Retry setup or uninstall.")
+            raise
+
+
+def quest_register(ctx: Context, record: dict) -> None:
+    if ctx.apply and "quest" in record:
+        try:
+            QuestRegistration(ctx, record).mutate("register", quest_initial("stopped"))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            ctx.warn("Quest registration unavailable. Check local state ownership and permissions.")
+
+
 def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None) -> None:
     prefix = args.prefix
     bin_dir = setup_bin(args, previous)
@@ -7401,6 +7990,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
                   codex_dir=str(ctx.codex_dir), shared_dir=str(ctx.shared_dir),
                   legacy=dict(previous["legacy"]) if previous else {},
                   mode="native" if args.native else "delivery" if args.delivery else record.get("mode", "sync"))
+    quest_binding(ctx, record)
     record.setdefault("path", "none")
     if not args.no_path_update and (args.add_to_path or (is_windows() and not previous)):
         record["path"] = "windows" if is_windows() else "profile"
@@ -7465,6 +8055,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
             if stopped:
                 setup_daemon(ctx, previous, "start")
         raise
+    quest_register(ctx, record)
     ctx.info(f"Installed Codex Shared {APP_VERSION} in {prefix}. Commands: {bin_dir}")
     if not is_windows() and record["path"] == "none":
         ctx.info(f"Check that {bin_dir} is on PATH or use setup --add-to-path.")
@@ -7531,7 +8122,8 @@ def setup_remove(ctx: Context, record: dict, from_installer: bool) -> None:
         if ctx.errors:
             raise ValueError("Resolve the daemon cleanup errors before uninstalling.")
         undo_path = setup_path_entry(changes, record, remove=True)()
-        changes.activate()
+        with quest_removal(ctx, record):
+            changes.activate()
     except Exception:
         changes.restore()
         undo_path()
@@ -7898,11 +8490,14 @@ def _daemon_run(ctx: Context, folder: Path, mode: str, *, login: bool) -> None:
         process = dict(request, pid=os.getpid(), phase="running", error="")
         with (log.open("w", encoding="utf-8", buffering=1) as stream,
               contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream),
-              auto_daemon_presence(ctx, options)):
+              auto_daemon_presence(ctx, options), quest_worker(ctx, folder.parent) as activity):
             _daemon_write(folder / "process.json", process)
             try:
                 while _daemon_runtime_record(folder) == request:
                     cycle = Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose)
+                    if activity is not None:
+                        cycle.quest_turn = activity.turn
+                        cycle.quest_sample = activity.sample
                     # Keep only the most recent cycle's diagnostics.
                     stream.seek(0)
                     stream.truncate()
@@ -13181,9 +13776,12 @@ def command_self_test() -> int:
             junction_stub_backups = sorted(junction_stub_case.glob("local-link.link-stub-bak-*"))
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
-        self_test_installer(case_dir / "installer_tests")
-        self_test_daemon_manager(case_dir / "daemon_tests")
-        self_test_updates(case_dir / "update_tests")
+        from unittest.mock import patch
+        user_state = str((case_dir / "user-state").absolute())
+        with patch.dict(os.environ, LOCALAPPDATA=user_state, XDG_STATE_HOME=user_state):
+            self_test_installer(case_dir / "installer_tests")
+            self_test_daemon_manager(case_dir / "daemon_tests")
+            self_test_updates(case_dir / "update_tests")
         self_test_overview(case_dir / "overview-tests")
         self_test_daemon_presence(case_dir / "daemon-presence-tests")
         self_test_memory_notes(case_dir / "notes-tests")
@@ -13191,7 +13789,6 @@ def command_self_test() -> int:
         self_test_native_session(case_dir / "native-session-tests")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
-        from unittest.mock import patch
         with (patch(f"{__name__}.native_app_server", side_effect=AssertionError("Unexpected service in self-test")),
               patch(f"{__name__}.auto_model", side_effect=AssertionError("Unexpected extraction in self-test")),
               patch(f"{__name__}.auto_infer", side_effect=AssertionError("Unexpected inference in self-test"))):
