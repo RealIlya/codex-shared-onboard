@@ -7360,6 +7360,155 @@ def setup_version(value: str) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
+# Quest is a passive local consumer. No hooks, model calls or synced files.
+QUEST_LIMIT = 16 * 1024
+QUEST_INTEGER = (1 << 53) - 1
+
+
+def quest_state_root() -> Path:
+    if is_windows():
+        root = Path(os.environ.get("LOCALAPPDATA", ""))
+    else:
+        root = Path(os.environ.get("XDG_STATE_HOME", ""))
+        if not root.is_absolute():
+            root = Path.home() / ".local/state"
+    if not root.is_absolute():
+        raise ValueError("No local user state directory")
+    return setup_local_path(root)
+
+
+def quest_folder(ctx: Context, root: Path) -> Path:
+    if not root.is_absolute() or ".." in root.parts or root == Path(root.anchor):
+        raise ValueError("Invalid local state root")
+    if is_windows():
+        import ctypes
+
+        if root.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(root.anchor) == 4:
+            raise ValueError("Quest requires local storage")
+    profile = notes_safe_path(ctx.codex_dir.expanduser()).resolve(strict=False)
+    key = notes_hash(os.path.normcase(str(profile)).encode("utf-8"))
+    product = "CodexShared" if is_windows() else "codex-shared"
+    folder = setup_local_path(root / product / "integrations" / "quest" / key)
+    for other in (profile, setup_local_path(ctx.shared_dir)):
+        if folder.is_relative_to(other) or other.is_relative_to(folder):
+            raise ValueError("Quest state overlaps a protected directory")
+    if any(path_exists_or_link(parent / ".stfolder") for parent in (folder, *folder.parents)):
+        raise ValueError("Quest state must stay outside synchronized folders")
+    return folder
+
+
+def quest_binding(ctx: Context, record: dict) -> None:
+    # The receipt is private. A different prefix must not inherit ownership by
+    # reading the public installation_id. Keep the chosen root across upgrades.
+    if ctx.apply and "quest" not in record:
+        try:
+            root = quest_state_root()
+            quest_folder(ctx, root)
+            record["quest"] = {"root": str(root), "token": uuid.uuid4().hex}
+        except (OSError, ValueError, RuntimeError):
+            ctx.warn("Quest registration skipped. Local state directory unavailable.")
+
+
+def quest_initial(daemon: str) -> dict:
+    now = time.time_ns() // 1_000_000
+    return {"daemon": daemon, "memory": None, "sources": {"shared": {
+        "state": "idle" if daemon == "running" else "unknown", "since_ms": now,
+        "observed_at_ms": now, "last": None}}}
+
+
+class QuestRegistration:
+    """Serialize all mutations for a profile. The private file reserves revisions
+    before publication and fences old workers, including a late shutdown."""
+
+    def __init__(self, ctx: Context, record: dict):
+        binding = record["quest"]
+        if (not ctx.apply or not isinstance(binding, dict) or not isinstance(binding.get("root"), str)
+                or not isinstance(binding.get("token"), str) or not re.fullmatch("[0-9a-f]{32}", binding["token"])):
+            raise ValueError("Invalid Quest registration")
+        self.ctx = ctx
+        self.root = Path(binding["root"])
+        self.folder = quest_folder(ctx, self.root)
+        prefix = os.path.normcase(str(setup_local_path(Path(record["prefix"]))))
+        self.owner = notes_hash(notes_bytes([prefix, binding["token"]]))
+        self.epoch = uuid.uuid4().hex
+
+    def _check(self) -> None:
+        if self.folder != quest_folder(self.ctx, self.root):
+            raise ValueError("Quest folder changed")
+        info = self.folder.stat()
+        if not is_windows() and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError("Quest directory must be private")
+
+    def _write(self, path: Path, old: bytes | None, data: bytes | None) -> None:
+        self._check()
+        if setup_read(path, QUEST_LIMIT) != old:
+            raise ValueError("Quest file changed while publishing")
+        if data is None:
+            if old is not None:
+                _daemon_retry_sharing(path.unlink)
+        else:
+            _daemon_retry_sharing(lambda: notes_atomic(path, data, exclusive=old is None))
+
+    def mutate(self, action: str, snapshot: dict | None = None) -> None:
+        folder = self.folder
+        if action == "register":
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._check()
+        with memory_file_lock(folder / ".lock", "Quest publisher busy", seed_byte=True):
+            self._check()
+            private, provider, status = (folder / name for name in (".publisher.json", "provider.json", "status.json"))
+            old, declaration, previous = (setup_read(p, QUEST_LIMIT) for p in (private, provider, status))
+            if old is None:
+                if action != "register" or declaration is not None or previous is not None:
+                    raise ValueError("Unowned Quest registration")
+                state = {"owner": self.owner, "id": uuid.uuid4().hex, "revision": 0}
+            else:
+                state = notes_json(private)
+                if (state.get("owner") != self.owner or not isinstance(state.get("id"), str)
+                        or not re.fullmatch("[0-9a-f]{32}", state["id"])
+                        or type(state.get("revision")) is not int or not 0 < state["revision"] <= QUEST_INTEGER):
+                    raise ValueError("Different or damaged Quest registration")
+                if previous is not None and notes_hash(previous) not in (state.get("digest"), state.get("prior")):
+                    raise ValueError("Unrecognized Quest status")
+            public = {"schema_version": 1, "installation_id": state["id"]}
+            expected = notes_bytes(dict(public, capabilities=["shared"]))
+            if declaration is not None and declaration != expected:
+                raise ValueError("Different Quest provider")
+            if action == "remove":
+                self._write(provider, declaration, None)
+                self._write(status, previous, None)
+                self._write(private, old, None)
+                return
+            if action != "register" and declaration is None:
+                raise ValueError("Missing Quest provider")
+            if action not in ("register", "start") and state.get("epoch") != self.epoch:
+                raise ValueError("Stale Quest writer")
+            if state["revision"] >= QUEST_INTEGER:
+                raise ValueError("Quest revision exhausted")
+            state["epoch"] = self.epoch if action in ("start", "refresh") else None
+            state["revision"] += 1
+            now = time.time_ns() // 1_000_000
+            if snapshot is None or snapshot["sources"]["shared"]["observed_at_ms"] > now:
+                raise ValueError("Missing or future Quest sample")
+            data = notes_bytes(dict(public, **snapshot, written_at_ms=now, revision=state["revision"]))
+            if len(data) > QUEST_LIMIT:
+                raise ValueError("Oversized Quest snapshot")
+            # Either hash can be on disk if interrupted between these replacements.
+            state.update(digest=notes_hash(data), prior=notes_hash(previous) if previous is not None else None)
+            self._write(private, old, notes_bytes(state))
+            self._write(status, previous, data)
+            if declaration is None:
+                self._write(provider, None, expected)
+
+
+def quest_lifecycle(ctx: Context, record: dict, action: str) -> None:
+    if ctx.apply and "quest" in record:
+        try:
+            QuestRegistration(ctx, record).mutate(action, quest_initial("stopped"))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            ctx.warn("Quest registration unavailable. Check local state ownership and permissions.")
+
+
 def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None) -> None:
     prefix = args.prefix
     bin_dir = setup_bin(args, previous)
@@ -7401,6 +7550,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
                   codex_dir=str(ctx.codex_dir), shared_dir=str(ctx.shared_dir),
                   legacy=dict(previous["legacy"]) if previous else {},
                   mode="native" if args.native else "delivery" if args.delivery else record.get("mode", "sync"))
+    quest_binding(ctx, record)
     record.setdefault("path", "none")
     if not args.no_path_update and (args.add_to_path or (is_windows() and not previous)):
         record["path"] = "windows" if is_windows() else "profile"
@@ -7465,6 +7615,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
             if stopped:
                 setup_daemon(ctx, previous, "start")
         raise
+    quest_lifecycle(ctx, record, "register")
     ctx.info(f"Installed Codex Shared {APP_VERSION} in {prefix}. Commands: {bin_dir}")
     if not is_windows() and record["path"] == "none":
         ctx.info(f"Check that {bin_dir} is on PATH or use setup --add-to-path.")
@@ -7540,6 +7691,7 @@ def setup_remove(ctx: Context, record: dict, from_installer: bool) -> None:
         if running:
             setup_daemon(ctx, record, "start")
         raise
+    quest_lifecycle(ctx, record, "remove")
     for directory in (prefix / "bin", prefix / "app", prefix / "backups"):
         with contextlib.suppress(OSError):
             directory.rmdir()
@@ -13181,9 +13333,12 @@ def command_self_test() -> int:
             junction_stub_backups = sorted(junction_stub_case.glob("local-link.link-stub-bak-*"))
             assert_true(len(junction_stub_backups) == 1, "junction empty link stub should be preserved as backup")
 
-        self_test_installer(case_dir / "installer_tests")
-        self_test_daemon_manager(case_dir / "daemon_tests")
-        self_test_updates(case_dir / "update_tests")
+        from unittest.mock import patch
+        user_state = str((case_dir / "user-state").absolute())
+        with patch.dict(os.environ, LOCALAPPDATA=user_state, XDG_STATE_HOME=user_state):
+            self_test_installer(case_dir / "installer_tests")
+            self_test_daemon_manager(case_dir / "daemon_tests")
+            self_test_updates(case_dir / "update_tests")
         self_test_overview(case_dir / "overview-tests")
         self_test_daemon_presence(case_dir / "daemon-presence-tests")
         self_test_memory_notes(case_dir / "notes-tests")
@@ -13191,7 +13346,6 @@ def command_self_test() -> int:
         self_test_native_session(case_dir / "native-session-tests")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
-        from unittest.mock import patch
         with (patch(f"{__name__}.native_app_server", side_effect=AssertionError("Unexpected service in self-test")),
               patch(f"{__name__}.auto_model", side_effect=AssertionError("Unexpected extraction in self-test")),
               patch(f"{__name__}.auto_infer", side_effect=AssertionError("Unexpected inference in self-test"))):
