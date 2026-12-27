@@ -1445,7 +1445,8 @@ def notes_receipts(store: Path) -> dict:
     return data["records"]
 
 
-def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
+def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False,
+                 before_replace: Callable[[], None] | None = None) -> None:
     notes_safe_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".stage-", dir=path.parent)
@@ -1456,6 +1457,8 @@ def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         notes_safe_path(path)
+        if before_replace is not None:
+            before_replace()
         if exclusive:
             # Publish a complete file atomically without clobbering a late writer.
             # A filesystem without hard-link support fails closed.
@@ -7643,45 +7646,69 @@ class QuestRegistration:
             raise ValueError("Quest directory must be private")
 
     def _write(self, path: Path, old: bytes | None, data: bytes | None) -> None:
-        self._check()
-        if setup_read(path, QUEST_LIMIT) != old:
-            raise ValueError("Quest file changed while publishing")
-        if data is None:
-            if old is not None:
-                _daemon_retry_sharing(path.unlink)
-        else:
-            _daemon_retry_sharing(lambda: notes_atomic(path, data, exclusive=old is None))
-
-    def mutate(self, action: str, snapshot: dict | None = None) -> None:
-        folder = self.folder
-        if action == "register":
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._check()
-        with memory_file_lock(folder / ".lock", "Quest publisher busy", seed_byte=True):
+        def unchanged() -> None:
             self._check()
-            private, provider, status = (folder / name for name in (".publisher.json", "provider.json", "status.json"))
-            old, declaration, previous = (setup_read(p, QUEST_LIMIT) for p in (private, provider, status))
-            if old is None:
-                if action != "register" or declaration is not None or previous is not None:
-                    raise ValueError("Unowned Quest registration")
-                state = {"owner": self.owner, "id": uuid.uuid4().hex, "revision": 0}
+            if setup_read(path, QUEST_LIMIT) != old:
+                raise ValueError("Quest file changed while publishing")
+
+        def commit() -> None:
+            unchanged()
+            if data is None:
+                if old is not None:
+                    path.unlink()
             else:
-                state = notes_json(private)
-                if (state.get("owner") != self.owner or not isinstance(state.get("id"), str)
-                        or not re.fullmatch("[0-9a-f]{32}", state["id"])
-                        or type(state.get("revision")) is not int or not 0 < state["revision"] <= QUEST_INTEGER):
-                    raise ValueError("Different or damaged Quest registration")
-                if previous is not None and notes_hash(previous) not in (state.get("digest"), state.get("prior")):
-                    raise ValueError("Unrecognized Quest status")
-            public = {"schema_version": 1, "installation_id": state["id"]}
-            expected = notes_bytes(dict(public, capabilities=["shared"]))
-            if declaration is not None and declaration != expected:
-                raise ValueError("Different Quest provider")
-            if action == "remove":
-                self._write(provider, declaration, None)
-                self._write(status, previous, None)
-                self._write(private, old, None)
-                return
+                # The profile lock serializes creators. Use a single rename even
+                # for new files so a crash cannot strand two staging hardlinks.
+                notes_atomic(path, data, before_replace=unchanged)
+
+        _daemon_retry_sharing(commit)
+
+    @contextlib.contextmanager
+    def lock(self) -> Iterable[None]:
+        self._check()
+        deadline = time.monotonic() + 1
+        with contextlib.ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(memory_file_lock(self.folder / ".lock", "Quest publisher busy", seed_byte=True))
+                    break
+                except ValueError as exc:
+                    if not isinstance(exc.__cause__, OSError):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise OSError("Quest publisher busy. Retry after the other operation finishes.") from exc
+                    time.sleep(0.025)
+            self._check()
+            yield
+
+    def _read(self, action: str) -> tuple[dict, dict, bytes, list[tuple[Path, bytes | None]]]:
+        folder = self.folder
+        private, provider, status = (folder / name for name in (".publisher.json", "provider.json", "status.json"))
+        old, declaration, previous = (setup_read(p, QUEST_LIMIT) for p in (private, provider, status))
+        if old is None:
+            if action != "register" or declaration is not None or previous is not None:
+                raise ValueError("Unowned Quest registration")
+            state = {"owner": self.owner, "id": uuid.uuid4().hex, "revision": 0}
+        else:
+            state = notes_json(private)
+            if (state.get("owner") != self.owner or not isinstance(state.get("id"), str)
+                    or not re.fullmatch("[0-9a-f]{32}", state["id"])
+                    or type(state.get("revision")) is not int or not 0 < state["revision"] <= QUEST_INTEGER):
+                raise ValueError("Different or damaged Quest registration")
+            if previous is not None and notes_hash(previous) not in (state.get("digest"), state.get("prior")):
+                raise ValueError("Unrecognized Quest status")
+        public = {"schema_version": 1, "installation_id": state["id"]}
+        expected = notes_bytes(dict(public, capabilities=["shared"]))
+        if declaration is not None and declaration != expected:
+            raise ValueError("Different Quest provider")
+        return state, public, expected, [(provider, declaration), (status, previous), (private, old)]
+
+    def mutate(self, action: str, snapshot: dict) -> None:
+        if action == "register":
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.lock():
+            state, public, expected, files = self._read(action)
+            (provider, declaration), (status, previous), (private, old) = files
             if action != "register" and declaration is None:
                 raise ValueError("Missing Quest provider")
             if action not in ("register", "start") and state.get("epoch") != self.epoch:
@@ -7823,10 +7850,42 @@ def quest_worker(ctx: Context, prefix: Path) -> Iterable[QuestActivity | None]:
                 activity.stop()
 
 
-def quest_lifecycle(ctx: Context, record: dict, action: str) -> None:
+@contextlib.contextmanager
+def quest_removal(ctx: Context, record: dict) -> Iterable[None]:
+    """Remove owned files before losing the receipt. Keep the lock through rollback."""
+    with contextlib.ExitStack() as stack:
+        files = []
+        if "quest" in record:
+            try:
+                registration = QuestRegistration(ctx, record)
+                if registration.folder.exists():
+                    stack.enter_context(registration.lock())
+                    _, _, _, files = registration._read("remove")
+            except (ValueError, TypeError, RuntimeError, KeyError):
+                # A foreign prefix, tampered file or redirected path is never ours to delete.
+                ctx.warn("Preserved unrecognized Quest registration.")
+        removed = []
+        try:
+            for path, before in files:
+                if before is not None:
+                    registration._write(path, before, None)
+                    removed.append((path, before))
+            yield
+        except Exception:
+            # A hard stop still leaves the original receipt and any remaining
+            # private owner record available for a subsequent uninstall.
+            for path, before in reversed(removed):
+                try:
+                    registration._write(path, None, before)
+                except (OSError, ValueError):
+                    ctx.warn("Could not restore Quest registration. Retry setup or uninstall.")
+            raise
+
+
+def quest_register(ctx: Context, record: dict) -> None:
     if ctx.apply and "quest" in record:
         try:
-            QuestRegistration(ctx, record).mutate(action, quest_initial("stopped"))
+            QuestRegistration(ctx, record).mutate("register", quest_initial("stopped"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             ctx.warn("Quest registration unavailable. Check local state ownership and permissions.")
 
@@ -7937,7 +7996,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
             if stopped:
                 setup_daemon(ctx, previous, "start")
         raise
-    quest_lifecycle(ctx, record, "register")
+    quest_register(ctx, record)
     ctx.info(f"Installed Codex Shared {APP_VERSION} in {prefix}. Commands: {bin_dir}")
     if not is_windows() and record["path"] == "none":
         ctx.info(f"Check that {bin_dir} is on PATH or use setup --add-to-path.")
@@ -8004,7 +8063,8 @@ def setup_remove(ctx: Context, record: dict, from_installer: bool) -> None:
         if ctx.errors:
             raise ValueError("Resolve the daemon cleanup errors before uninstalling.")
         undo_path = setup_path_entry(changes, record, remove=True)()
-        changes.activate()
+        with quest_removal(ctx, record):
+            changes.activate()
     except Exception:
         changes.restore()
         undo_path()
@@ -8013,7 +8073,6 @@ def setup_remove(ctx: Context, record: dict, from_installer: bool) -> None:
         if running:
             setup_daemon(ctx, record, "start")
         raise
-    quest_lifecycle(ctx, record, "remove")
     for directory in (prefix / "bin", prefix / "app", prefix / "backups"):
         with contextlib.suppress(OSError):
             directory.rmdir()

@@ -131,6 +131,60 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(baseline, self.pair())
         self.assertEqual(baseline[0], upgraded[0])
 
+    def test_uninstall_rollback_and_interruption(self):
+        self.cli("setup", "--apply")
+        receipt = self.root / "app" / app.SETUP_RECORD
+        private = self.folder / ".publisher.json"
+        original = self.pair()
+        owner = receipt.read_bytes(), private.read_bytes()
+        unlink = Path.unlink
+
+        def blocked(path, *args, **kwargs):
+            if path == self.status:
+                raise PermissionError("test sharing violation")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", blocked):
+            self.cli("uninstall", "--apply", fail=True)
+        self.assertEqual((receipt.read_bytes(), private.read_bytes()), owner)
+        self.assertEqual(self.pair(), original)
+        with app.memory_file_lock(self.folder / ".lock", "test"):
+            self.cli("uninstall", "--apply", fail=True)
+        self.assertEqual(self.pair(), original)
+        self.assertEqual(receipt.read_bytes(), owner[0])
+
+        def interrupt(path, *args, **kwargs):
+            if path == private:
+                raise SystemExit(22)
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(SystemExit):
+            self.cli("uninstall", "--apply")
+        self.assertFalse(self.provider.exists() or self.status.exists())
+        self.assertEqual((receipt.read_bytes(), private.read_bytes()), owner)
+        self.cli("uninstall", "--apply")
+        self.assertFalse(receipt.exists() or private.exists())
+        self.cli("setup", "--apply")
+        self.assertNotEqual(self.pair()[0]["installation_id"], original[0]["installation_id"])
+
+    def test_interrupted_first_publication(self):
+        replace = os.replace
+
+        def interrupt(source, target, *args, **kwargs):
+            replace(source, target, *args, **kwargs)
+            if target == self.status:
+                raise SystemExit(23)
+
+        with patch.object(os, "replace", interrupt), self.assertRaises(SystemExit):
+            self.cli("setup", "--apply")
+        self.assertFalse(self.provider.exists())
+        self.assertEqual(self.status.stat().st_nlink, 1)
+        original = json.loads(self.status.read_bytes())
+        self.cli("setup", "--mode", "update", "--apply")
+        provider, recovered = self.pair()
+        self.assertEqual(provider["installation_id"], original["installation_id"])
+        self.assertGreater(recovered["revision"], original["revision"])
+
     def test_clock_and_signal_loss(self):
         self.cli("setup", "--apply")
         record = app.setup_record(self.root / "app")
