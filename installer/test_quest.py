@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import sys
@@ -128,6 +130,87 @@ class PublisherTests(unittest.TestCase):
             current.mutate("stop", app.quest_initial("stopped"))
         self.assertEqual(baseline, self.pair())
         self.assertEqual(baseline[0], upgraded[0])
+
+    def test_clock_and_signal_loss(self):
+        self.cli("setup", "--apply")
+        record = app.setup_record(self.root / "app")
+        activity = app.QuestActivity(app.QuestRegistration(self.ctx, record))
+        activity.turn("archive", "started")
+        self.assertEqual(activity.source["state"], "idle")
+        activity.turn("extract", "started")
+        start = activity.source["since_ms"]
+        activity.turn("extract", "ended")
+        self.assertEqual(activity.source["last"]["started_ms"], start)
+        self.assertEqual(activity.source["last"]["result"], "ended")
+        activity.turn("consolidate", "started")
+        activity.turn("consolidate", "unknown")
+        unknown = activity.source.copy()
+        activity.turn("consolidate", "heartbeat")
+        self.assertEqual(activity.source, unknown)
+        self.assertEqual(unknown["state"], "unknown")
+        self.assertEqual(unknown["last"]["activity"], "extract")
+        activity.turn("extract", "started")
+        with patch.object(app.time, "time_ns", return_value=1):
+            activity.turn("extract", "heartbeat")
+            self.assertEqual(activity.source["state"], "unknown")
+            self.assertIsNone(activity.source["last"])
+
+    def test_quiet_refresh_does_not_renew_counts_or_turn(self):
+        self.cli("setup", "--apply")
+
+        def newer(previous, predicate):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                status = self.pair()[1]
+                if status["revision"] > previous["revision"] and predicate(status):
+                    return status
+                time.sleep(0.02)
+            self.fail("Missing expected publication")
+
+        with patch.object(app, "DAEMON_INTERVAL", 0.05), app.quest_worker(self.ctx, self.root / "app") as worker:
+            baseline = self.pair()[1]
+            self.assertEqual(baseline["daemon"], "running")
+            self.assertIsNone(baseline["memory"])
+            with app.auto_database(self.ctx, write=True, create=True) as db:
+                worker.sample(db)
+            initial = newer(baseline, lambda s: s["memory"] is not None)
+            self.assertEqual(initial["memory"]["pending_review"], 0)
+            worker.turn("extract", "started")
+            active = newer(initial, lambda s: s["sources"]["shared"]["state"] == "extract")
+            again = newer(active, lambda s: True)
+            self.assertEqual(active["sources"], again["sources"])
+            self.assertEqual(initial["memory"], again["memory"])
+            worker.turn("extract", "failed")
+            ended = newer(again, lambda s: s["sources"]["shared"]["state"] == "idle")
+            self.assertEqual(ended["sources"]["shared"]["last"]["result"], "failed")
+            with contextlib.closing(sqlite3.connect(":memory:")) as missing:
+                worker.sample(missing)
+            newer(ended, lambda s: s["memory"] is None)
+        final = self.pair()[1]
+        self.assertEqual(final["daemon"], "stopped")
+        self.assertGreater(final["revision"], ended["revision"])
+        self.assertEqual(final["sources"]["shared"]["last"], ended["sources"]["shared"]["last"])
+
+    def test_cycle_resamples_review_after_extraction(self):
+        self.cli("setup", "--apply")
+        record = app.setup_record(self.root / "app")
+        worker = app.QuestActivity(app.QuestRegistration(self.ctx, record))
+        self.ctx.quest_sample = worker.sample
+        with app.auto_database(self.ctx, write=True, create=True) as db:
+            db.execute("INSERT INTO projects VALUES('demo',?, '[]','[]','[]','fixture')", (str(self.root / "project"),))
+
+        def extract(*args):
+            self.assertEqual(worker.memory["pending_review"], 0)
+            with app.auto_database(self.ctx, write=True) as db:
+                for i, reason in enumerate(("conflict", "review")):
+                    db.execute("INSERT INTO candidates VALUES(?,'demo','example','fact','add','sample','[]','',"
+                               "'review',?,0)", (str(i), reason))
+
+        options = app.argparse.Namespace(memories_command="daemon", idle_seconds=600, model_home=None, native=False)
+        with patch.object(app, "auto_extract", extract), patch.object(app, "auto_sync", return_value=False):
+            app.auto_cycle(self.ctx, options)
+        self.assertEqual(worker.memory["pending_review"], 2)
+        self.assertEqual(worker.memory["review_conflicts"], 1)
 
     def test_link_ancestor(self):
         target = self.root / "target"

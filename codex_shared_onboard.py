@@ -307,6 +307,7 @@ class Context:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     quest_turn: Callable[[str, str], None] | None = None
+    quest_sample: Callable[[sqlite3.Connection | None, bool], None] | None = None
 
     @property
     def skills_dir(self) -> Path:
@@ -3699,6 +3700,14 @@ def notes_revision(identity: str, project: str, topic: str, body: str, chain: li
     return record
 
 
+def auto_activity_counts(db: sqlite3.Connection) -> tuple[int, int, int, int]:
+    # Counts only. Archive entries and semantic grouping conflicts are separate.
+    return tuple(db.execute(
+        "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM knowledge WHERE body<>''), "
+        "count(*), count(CASE WHEN reason='conflict' THEN 1 END) FROM candidates WHERE state='review'"
+    ).fetchone())
+
+
 def auto_status(ctx: Context, overview: StatusOverview | None = None) -> None:
     ctx.info("memory_models extract={}/{} consolidate={}/{}".format(*AUTO_MODELS["extract"], *AUTO_MODELS["consolidate"]))
     with auto_database(ctx) as db:
@@ -3708,11 +3717,12 @@ def auto_status(ctx: Context, overview: StatusOverview | None = None) -> None:
                 overview.queue = "not configured"
             ctx.info("automatic_memory projects=0 capture=off")
             return
-        counts = db.execute(
-            "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM turns WHERE prompt IS NOT NULL), "
-            "(SELECT count(*) FROM candidates WHERE state='review'), (SELECT count(*) FROM candidates WHERE state='ready'), "
-            "(SELECT count(*) FROM knowledge WHERE body<>''), (SELECT count(*) FROM muted)"
+        projects_count, indexed, review, _ = auto_activity_counts(db)
+        queued, ready_count, muted = db.execute(
+            "SELECT (SELECT count(*) FROM turns WHERE prompt IS NOT NULL), "
+            "(SELECT count(*) FROM candidates WHERE state='ready'), (SELECT count(*) FROM muted)"
         ).fetchone()
+        counts = projects_count, queued, review, ready_count, indexed, muted
         ctx.info("automatic_memory projects={} queued={} review={} ready={} indexed={} muted={}".format(*counts))
         if overview is not None:
             projects = dict(db.execute("SELECT project,sessions FROM projects"))
@@ -4393,6 +4403,8 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
         try:
             with auto_database(ctx) as db:
                 configured = db is not None and db.execute("SELECT 1 FROM projects").fetchone()
+                if ctx.quest_sample is not None:
+                    ctx.quest_sample(db, True)
             if configured:
                 with notes_lock(auto_root(ctx) / "worker", ctx.apply):
                     auto_extract(ctx, args.idle_seconds, args.model_home)
@@ -4414,6 +4426,8 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
             project = getattr(args, "project", None)
             with auto_database(ctx) as db:
                 configured = bool(auto_consolidation_projects(db))
+                if ctx.quest_sample is not None:
+                    ctx.quest_sample(db, False)
             if configured:
                 with notes_lock(auto_root(ctx) / "worker", ctx.apply):
                     auto_consolidate(ctx, project, args.model_home, daemon=action == "daemon")
@@ -7690,6 +7704,125 @@ class QuestRegistration:
                 self._write(provider, None, expected)
 
 
+class QuestActivity:
+    """One bounded, coalescing publisher owned by a managed worker.
+
+    The inference pump only changes small in-memory values. It never waits for
+    filesystem I/O and never passes a prompt, response or event object here.
+    """
+
+    def __init__(self, registration: QuestRegistration):
+        self.registration = registration
+        self.source = quest_initial("running")["sources"]["shared"]
+        self.memory: dict | None = None
+        self.lock = threading.Lock()
+        self.changed = threading.Event()
+        self.stopping = False
+        self.thread = threading.Thread(target=self._run, name="shared-quest", daemon=True)
+
+    def sample(self, db: sqlite3.Connection | None, initial: bool = False) -> None:
+        # Bootstrap before the first potentially long call. Subsequent cycles
+        # reuse the existing post-extraction/indexing read transaction.
+        if initial and db is not None and self.memory is not None:
+            return
+        memory = None
+        if db is not None:
+            try:
+                # A cold or large optional aggregate must not monopolize the queue.
+                deadline = time.monotonic() + 0.1
+                db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                counts = auto_activity_counts(db)
+                if all(type(n) is int and 0 <= n <= 2147483647 for n in counts):
+                    memory = dict(observed_at_ms=time.time_ns() // 1_000_000, projects=counts[0],
+                                  indexed=counts[1], pending_review=counts[2], review_conflicts=counts[3])
+            except sqlite3.Error:
+                pass
+            finally:
+                db.set_progress_handler(None, 0)
+        with self.lock:
+            if self.memory != memory:
+                self.memory = memory
+                self.changed.set()
+
+    def turn(self, stage: str, event: str) -> None:
+        if stage not in ("extract", "consolidate"):
+            return
+        now = time.time_ns() // 1_000_000
+        with self.lock:
+            source = self.source
+            last = source["last"]
+            if now < source["observed_at_ms"]:
+                state, last = "unknown", None
+            elif event == "started":
+                state = stage
+            elif event == "heartbeat":
+                if source["state"] != stage:
+                    return
+                source["observed_at_ms"] = now
+                self.changed.set()
+                return
+            elif source["state"] == stage and event in ("ended", "failed", "interrupted"):
+                state = "idle"
+                last = dict(activity=stage, result=event, started_ms=source["since_ms"], ended_ms=now)
+            else:
+                state = "unknown"
+            self.source = dict(state=state, since_ms=now, observed_at_ms=now, last=last)
+            self.changed.set()
+
+    def _run(self) -> None:
+        while True:
+            self.changed.wait(DAEMON_INTERVAL)
+            with self.lock:
+                if self.stopping:
+                    return
+                self.changed.clear()
+                now = time.time_ns() // 1_000_000
+                # Only an open, continuously observed CLI stream can renew a turn.
+                if self.source["state"] in ("idle", "unknown"):
+                    if self.source["since_ms"] > now:
+                        self.source = quest_initial("unknown")["sources"]["shared"]
+                    self.source["observed_at_ms"] = now
+                memory = self.memory if self.memory and self.memory["observed_at_ms"] <= now else None
+                snapshot = dict(daemon="running", memory=memory, sources={"shared": self.source.copy()})
+            with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+                self.registration.mutate("refresh", snapshot)
+
+    def start(self) -> None:
+        self.registration.mutate("start", dict(daemon="running", memory=None, sources={"shared": self.source}))
+        self.thread.start()
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopping = True
+            self.changed.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
+        snapshot = quest_initial("stopped")
+        source = snapshot["sources"]["shared"]
+        last = self.source["last"]
+        if last and last["ended_ms"] <= source["since_ms"]:
+            source["last"] = last
+        self.registration.mutate("stop", snapshot)
+
+
+@contextlib.contextmanager
+def quest_worker(ctx: Context, prefix: Path) -> Iterable[QuestActivity | None]:
+    activity = None
+    try:
+        record = setup_record(prefix)
+        if record and "quest" in record:
+            activity = QuestActivity(QuestRegistration(ctx, record))
+            activity.start()
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        activity = None
+    try:
+        yield activity
+    finally:
+        if activity is not None:
+            with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+                activity.stop()
+
+
 def quest_lifecycle(ctx: Context, record: dict, action: str) -> None:
     if ctx.apply and "quest" in record:
         try:
@@ -8239,11 +8372,14 @@ def _daemon_run(ctx: Context, folder: Path, mode: str, *, login: bool) -> None:
         process = dict(request, pid=os.getpid(), phase="running", error="")
         with (log.open("w", encoding="utf-8", buffering=1) as stream,
               contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream),
-              auto_daemon_presence(ctx, options)):
+              auto_daemon_presence(ctx, options), quest_worker(ctx, folder.parent) as activity):
             _daemon_write(folder / "process.json", process)
             try:
                 while _daemon_runtime_record(folder) == request:
                     cycle = Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose)
+                    if activity is not None:
+                        cycle.quest_turn = activity.turn
+                        cycle.quest_sample = activity.sample
                     # Keep only the most recent cycle's diagnostics.
                     stream.seek(0)
                     stream.truncate()
