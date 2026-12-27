@@ -306,6 +306,7 @@ class Context:
     actions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    quest_turn: Callable[[str, str], None] | None = None
 
     @property
     def skills_dir(self) -> Path:
@@ -3187,6 +3188,178 @@ def _auto_scratch_root(roots: tuple[Path, ...]) -> Path:
     return scratch
 
 
+AUTO_TURN_LINE_LIMIT = 256 * 1024
+AUTO_TURN_HEARTBEAT = 3.0
+AUTO_TURN_DRAIN_GRACE = 0.2
+
+
+def _auto_turn_event(line: bytearray) -> str:
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        event = dict(pairs)
+        if len(event) != len(pairs):
+            raise ValueError
+        return event
+
+    def invalid_constant(_: str) -> None:
+        raise ValueError
+
+    event = json.loads(line.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"]:
+        raise ValueError
+    return event["type"]
+
+
+def _auto_run_observed(command: list[str], options: dict, request: bytes, stage: str,
+                       notify: Callable[[str, str], None],
+                       admit: Callable[[], contextlib.AbstractContextManager[bool]]) -> int | None:
+    # Asyncio uses cancellable overlapped pipes on Windows and nonblocking pipes on POSIX.
+    import asyncio
+
+    async def run() -> int | None:
+        loop = asyncio.get_running_loop()
+        # This private loop handles model I/O. Never print its raw pipe or callback diagnostics.
+        loop.set_exception_handler(lambda _loop, _context: None)
+
+        class TurnProtocol(asyncio.SubprocessProtocol):
+            def __init__(self) -> None:
+                self.line = bytearray()
+                self.active = False
+                self.observing = True
+                self.timer: asyncio.TimerHandle | None = None
+                self.transport: asyncio.SubprocessTransport | None = None
+                self.exited = asyncio.Event()
+                self.stdout_closed = asyncio.Event()
+                self.closed = asyncio.Event()
+
+            def connection_made(self, transport: asyncio.SubprocessTransport) -> None:
+                self.transport = transport
+
+            def emit(self, event: str) -> None:
+                with contextlib.suppress(Exception):  # Optional publication cannot fail inference.
+                    notify(stage, event)
+
+            def stop_heartbeat(self) -> None:
+                if self.timer is not None:
+                    self.timer.cancel()
+                    self.timer = None
+
+            def heartbeat(self) -> None:
+                if self.active and not self.stdout_closed.is_set() and not self.exited.is_set():
+                    self.emit("heartbeat")
+                    self.timer = loop.call_later(AUTO_TURN_HEARTBEAT, self.heartbeat)
+
+            def finish(self, event: str) -> None:
+                if self.observing:
+                    self.observing = self.active = False
+                    self.stop_heartbeat()
+                    self.line.clear()
+                    self.emit(event)
+
+            def pipe_data_received(self, fd: int, data: bytes) -> None:
+                if fd != 1:
+                    return
+                offset = 0
+                try:
+                    while self.observing and offset < len(data):
+                        newline = data.find(b"\n", offset)
+                        end = len(data) if newline < 0 else newline
+                        if len(self.line) + end - offset > AUTO_TURN_LINE_LIMIT:
+                            self.finish("unknown")
+                            return
+                        self.line.extend(data[offset:end])
+                        if newline < 0:
+                            return
+                        kind = _auto_turn_event(self.line)
+                        self.line.clear()
+                        offset = newline + 1
+                        if kind == "turn.started":
+                            if self.active:
+                                self.finish("unknown")
+                                return
+                            self.active = True
+                            self.emit("started")
+                            self.timer = loop.call_later(AUTO_TURN_HEARTBEAT, self.heartbeat)
+                        elif kind in ("turn.completed", "turn.failed"):
+                            event = "ended" if kind == "turn.completed" else "failed"
+                            self.finish(event if self.active else "unknown")
+                except Exception:
+                    self.finish("unknown")
+
+            def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+                if fd == 1:
+                    self.stdout_closed.set()
+                    self.stop_heartbeat()
+                    if exc is not None or self.line:
+                        self.finish("unknown")
+                    elif self.observing:
+                        # Allow a racing child-exit notification to supply the exit status.
+                        loop.call_later(AUTO_TURN_DRAIN_GRACE, self.stdout_lost)
+
+            def stdout_lost(self) -> None:
+                if not self.exited.is_set():
+                    self.finish("unknown")
+
+            def resume_writing(self) -> None:
+                self.transport.get_pipe_transport(0).close()
+
+            def process_exited(self) -> None:
+                self.exited.set()
+                self.stop_heartbeat()
+
+            def connection_lost(self, _exc: Exception | None) -> None:
+                self.closed.set()
+
+        protocol = TurnProtocol()
+        try:
+            with admit() as authorized:
+                if not authorized:
+                    return None
+                transport, _ = await loop.subprocess_exec(
+                    lambda: protocol, *command, **options, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                )
+            stdin = transport.get_pipe_transport(0)
+            stdin.set_write_buffer_limits(high=0, low=0)
+            stdin.write(request)
+            # Close after a pending write drains. Keeping it abortable allows bounded cleanup
+            # if an input reader still holds its handle after the child exits.
+            if not stdin.get_write_buffer_size():
+                stdin.close()
+            try:
+                await asyncio.wait_for(protocol.exited.wait(), AUTO_MODEL_TIMEOUT)
+            except asyncio.TimeoutError:
+                if protocol.active:
+                    protocol.finish("failed")
+                raise subprocess.TimeoutExpired("Codex inference", AUTO_MODEL_TIMEOUT) from None
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(protocol.stdout_closed.wait(), AUTO_TURN_DRAIN_GRACE)
+            returncode = transport.get_returncode()
+            if protocol.active:
+                protocol.finish("failed" if returncode else "unknown")
+            elif not protocol.stdout_closed.is_set():
+                protocol.finish("unknown")
+            return returncode
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            if protocol.active:
+                protocol.finish("interrupted")
+            raise
+        except Exception:
+            if protocol.active:
+                protocol.finish("unknown")
+            raise
+        finally:
+            protocol.observing = False
+            protocol.stop_heartbeat()
+            if protocol.transport is not None:
+                stdin = protocol.transport.get_pipe_transport(0)
+                if stdin is not None and not stdin.is_closing():
+                    stdin.abort()
+                protocol.transport.close()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(protocol.closed.wait(), 2)
+
+    return asyncio.run(run(), debug=False)
+
+
 def auto_infer(ctx: Context, payload: dict, schema: dict, prompt: str, *,
                stage: str, model_home: Path | None = None,
                generation: str | None = None, protected_roots: tuple[Path, ...] = ()) -> bytes | None:
@@ -3258,28 +3431,44 @@ def auto_infer(ctx: Context, payload: dict, schema: dict, prompt: str, *,
             ]
             # Serialize the final authorization check and process start with revocation.
             # Never hold the SQLite writer lock while waiting for model output.
-            authorization = auto_database(ctx, write=True) if generation is not None else contextlib.nullcontext()
-            with contextlib.ExitStack() as lifetime:
-                process = None
-                try:
-                    with authorization as db:
-                        if generation is not None:
-                            table = "consolidation_projects" if stage == "consolidate" else "projects"
-                            if db is None or not db.execute(
-                                f"SELECT 1 FROM {table} WHERE generation=?", (generation,)
-                            ).fetchone():
+            @contextlib.contextmanager
+            def admit() -> Iterable[bool]:
+                if generation is None:
+                    yield True
+                else:
+                    table = "consolidation_projects" if stage == "consolidate" else "projects"
+                    with auto_database(ctx, write=True) as db:
+                        yield db is not None and db.execute(
+                            f"SELECT 1 FROM {table} WHERE generation=?", (generation,),
+                        ).fetchone() is not None
+
+            options = {
+                "cwd": private, "env": env, "stderr": subprocess.DEVNULL,
+                "creationflags": subprocess.CREATE_NO_WINDOW if is_windows() else 0,
+            }
+            observer = ctx.quest_turn if stage in {"extract", "consolidate"} else None
+            if observer is not None:
+                command.insert(-1, "--json")
+                returncode = _auto_run_observed(command, options, request, stage, observer, admit)
+                if returncode is None:
+                    return None
+            else:
+                with contextlib.ExitStack() as lifetime:
+                    process = None
+                    try:
+                        with admit() as authorized:
+                            if not authorized:
                                 return None
-                        process = lifetime.enter_context(subprocess.Popen(
-                            command, cwd=private, env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW if is_windows() else 0,
-                        ))
-                    process.communicate(input=request, timeout=AUTO_MODEL_TIMEOUT)
-                except BaseException:
-                    if process is not None and process.poll() is None:
-                        process.kill()
-                    raise
-            if process.returncode != 0:
+                            process = lifetime.enter_context(subprocess.Popen(
+                                command, **options, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            ))
+                        process.communicate(input=request, timeout=AUTO_MODEL_TIMEOUT)
+                    except BaseException:
+                        if process is not None and process.poll() is None:
+                            process.kill()
+                        raise
+                returncode = process.returncode
+            if returncode != 0:
                 raise ValueError("Memory inference failed. Check Codex CLI compatibility, configured authentication and quotas")
             if is_link_like_path(response) or not response.is_file():
                 raise ValueError("Codex did not produce a regular memory response file")
