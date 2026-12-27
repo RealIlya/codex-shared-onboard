@@ -1250,11 +1250,21 @@ def notes_safe_path(path: Path) -> Path:
     return path
 
 
+def local_path_identity(path: Path) -> Path:
+    # Check links on the supplied spelling first. On Windows resolve expands
+    # existing 8.3 ancestors even when the last directory is still missing.
+    return path.resolve(strict=False) if is_windows() else path
+
+
+def require_separate_roots(local: Path, shared: Path) -> None:
+    if local.is_relative_to(shared) or shared.is_relative_to(local):
+        raise ValueError("Codex and shared roots must be separate, non-overlapping directories")
+
+
 def notes_roots(ctx: Context) -> tuple[Path, Path]:
     local = notes_safe_path(ctx.codex_dir)
     shared = notes_safe_path(ctx.shared_dir)
-    if local.is_relative_to(shared) or shared.is_relative_to(local):
-        raise ValueError("Codex and shared roots must be separate, non-overlapping directories")
+    require_separate_roots(local, shared)
     return local / "shared-memory-notes", shared / "memory-notes"
 
 
@@ -2649,11 +2659,12 @@ def auto_project(ctx: Context, args: argparse.Namespace) -> None:
 
 def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
     path = notes_safe_path(args.root.expanduser())
-    if not path.is_dir() or path == Path(path.anchor) or path == Path.home():
+    root = local_path_identity(path)
+    if not path.is_dir() or root == Path(root.anchor) or root == local_path_identity(Path.home()):
         raise ValueError("Specify an existing project directory, not a drive or home directory")
     for protected in (ctx.codex_dir, ctx.shared_dir):
-        safe = notes_safe_path(protected)
-        if path.is_relative_to(safe) or safe.is_relative_to(path):
+        safe = local_path_identity(notes_safe_path(protected))
+        if root.is_relative_to(safe) or safe.is_relative_to(root):
             raise ValueError("Project and Codex/shared directories must not overlap")
     sessions = "receive" if args.receive_only else ("all" if args.all_sessions else sorted({auto_id(s) for s in args.session}))
     automatic = sorted({auto_slug(t) for t in args.auto_topic})
@@ -6895,29 +6906,36 @@ def setup_running_prefix() -> Path | None:
     return None
 
 
+def setup_local_path(value: Path) -> Path:
+    return local_path_identity(notes_safe_path(value))
+
+
 def setup_path(value: Path) -> Path:
-    path = notes_safe_path(value.expanduser())
-    if (path == Path(path.anchor) or path == Path.home()
+    path = setup_local_path(value.expanduser())
+    if (path == Path(path.anchor) or path == local_path_identity(Path.home())
             or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in str(path))
             or (is_windows() and any(c in str(path) for c in '"%;!'))):
         raise ValueError(f"Unsupported installation path: {path}")
     return path
 
 
-def setup_paths(prefix: Path, bin_dir: Path, ctx: Context) -> None:
-    notes_roots(ctx)
+def setup_paths(prefix: Path, bin_dir: Path, ctx: Context) -> tuple[Path, Path]:
+    prefix, bin_dir = setup_local_path(prefix), setup_local_path(bin_dir)
+    codex, shared = setup_local_path(ctx.codex_dir), setup_local_path(ctx.shared_dir)
+    require_separate_roots(codex, shared)
     for path in (prefix, bin_dir):
         if path.exists() and not path.is_dir():
             raise ValueError(f"Expected a directory: {path}")
         if any((p / ".stfolder").exists() for p in (path, *path.parents)):
             raise ValueError("Install the program outside synchronized folders")
-        for data in (ctx.codex_dir, ctx.shared_dir):
+        for data in (codex, shared):
             if path.is_relative_to(data) or data.is_relative_to(path):
                 raise ValueError("Program and launcher directories must not overlap Codex or shared data")
     if prefix.is_relative_to(bin_dir) or (bin_dir.is_relative_to(prefix) and bin_dir != prefix / "bin"):
         raise ValueError("Use a separate bin directory or the bin subdirectory of the installation")
     for path in (prefix / "app", prefix / "backups", prefix / "service"):
         notes_safe_path(path)
+    return codex, shared
 
 
 def setup_read(path: Path, limit: int = 8 * 1024 * 1024) -> bytes | None:
@@ -6948,19 +6966,20 @@ def setup_record(prefix: Path) -> dict | None:
     identity = ("prefix", "python", "bin_dir", "codex_dir", "shared_dir")
     if (record.get("product") != OPERATOR_APP_NAME or record.get("schema") != 1
             or any(not isinstance(record.get(k), str) or not Path(record[k]).is_absolute() for k in identity)
-            or Path(record["prefix"]) != prefix or record.get("mode") not in DAEMON_MODES
+            or record.get("mode") not in DAEMON_MODES
             or not isinstance(record.get("version"), str) or not SETUP_VERSION.fullmatch(record["version"])
             or type(record.get("installer")) is not bool or record.get("path") not in ("none", "profile", "windows")
             or any(type(record.get(k, False)) is not bool for k in ("profile_created", "path_owned", "path_created"))
             or (record["path"] == "windows" and not record.get("path_owned"))
             or any(Path(os.path.abspath(record[k])) != Path(record[k]) for k in identity)
+            or setup_local_path(Path(record["prefix"])) != setup_local_path(prefix)
             or not notes_digest(record.get("script_sha256"))
             or not isinstance(record.get("legacy"), dict)
             or any(k not in {cli_launcher_name(name) for name in cli_launcher_names()} or not notes_digest(v)
                    for k, v in record["legacy"].items())):
         raise ValueError(f"Unknown or damaged installation record: {path}")
     python = Path(record["python"])
-    if record["installer"] and python != setup_runtime(prefix, python.parent.name):
+    if record["installer"] and python != setup_runtime(Path(record["prefix"]), python.parent.name):
         raise ValueError("Unrecognized embedded interpreter path")
     return record
 
@@ -6978,9 +6997,14 @@ def setup_context(args: argparse.Namespace) -> Context:
     codex = args.codex_dir or (Path(record["codex_dir"]) if record else default_codex_dir())
     shared = args.shared_dir or (Path(record["shared_dir"]) if record else default_shared_dir())
     if lifecycle:
-        codex, shared = (notes_safe_path(p.expanduser()) for p in (codex, shared))
-        if record and (codex != Path(record["codex_dir"]) or shared != Path(record["shared_dir"])):
-            raise ValueError("This installation is bound to different Codex or shared directories")
+        codex, shared = (setup_local_path(p.expanduser()) for p in (codex, shared))
+        if record:
+            stored = Path(record["codex_dir"]), Path(record["shared_dir"])
+            if (codex, shared) != tuple(setup_local_path(p) for p in stored):
+                raise ValueError("This installation is bound to different Codex or shared directories")
+            # Existing daemon IDs, launcher contents and PATH entries use the original spellings.
+            args.prefix = Path(record["prefix"])
+            codex, shared = stored
     return Context(codex.expanduser(), shared.expanduser(), args.apply, args.verbose)
 
 
@@ -7043,7 +7067,7 @@ def setup_bin(args: argparse.Namespace, previous: dict | None) -> Path:
         existing = setup_path(Path(previous["bin_dir"]))
         if args.bin_dir and setup_path(args.bin_dir) != existing:
             raise ValueError("An update cannot move the command directory")
-        return existing
+        return Path(previous["bin_dir"])
     if args.bin_dir:
         return setup_path(args.bin_dir)
     old_bin = default_bin_dir()
@@ -7339,7 +7363,7 @@ def setup_version(value: str) -> tuple[int, int, int]:
 def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None) -> None:
     prefix = args.prefix
     bin_dir = setup_bin(args, previous)
-    setup_paths(prefix, bin_dir, ctx)
+    data_dirs = setup_paths(prefix, bin_dir, ctx)
     setup_preflight(ctx, args, previous)
     installed = prefix / "app" / SETUP_SCRIPT
     source = Path(__file__).resolve()
@@ -7350,7 +7374,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
     python = Path(sys.executable).resolve()
     if args.from_installer:
         python = setup_runtime(prefix, args.from_installer)
-        if ctx.apply and python != Path(sys.executable).resolve():
+        if ctx.apply and not same_resolved_path(python, Path(sys.executable)):
             raise ValueError("Run the Windows setup backend with its installed runtime")
     elif embedded:
         python = Path(previous["python"])
@@ -7360,14 +7384,14 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
         raise ValueError("This prefix belongs to a different installation type")
     if embedded and previous and not args.from_installer and notes_hash(payload) != previous["script_sha256"]:
         raise ValueError("Use the Windows installer to change the bundled application and runtime together")
-    if any(p.is_relative_to(ctx.shared_dir) or p.is_relative_to(ctx.codex_dir) for p in (source, python)):
+    if any(path.is_relative_to(data) for path in (source, local_path_identity(python)) for data in data_dirs):
         raise ValueError("Run setup from outside the Codex and shared data directories")
     before = setup_read(installed)
     if not previous and before is not None:
         raise ValueError("An unmanaged application already exists here. Choose an empty installation directory.")
     changes = SetupFiles(ctx)
     if previous and before is not None and notes_hash(before) != previous["script_sha256"]:
-        if args.mode != "repair" or source == installed:
+        if args.mode != "repair" or source == local_path_identity(installed):
             raise ValueError("Installed CLI was modified. Run setup --mode repair from a trusted copy.")
         changes.change(notes_safe_path(next_backup_path(installed)), None, before)
     changes.change(installed, before, payload)
@@ -8117,8 +8141,8 @@ def _daemon_enable(ctx: Context, folder: Path, python: Path, script: Path, mode:
     receipt = _daemon_startup(folder)
     if receipt is None:
         backend, target = _daemon_startup_target(folder.parent)
-        target = notes_safe_path(target)
-        if (any(target.is_relative_to(Path(path)) for path in _daemon_profile(ctx))
+        target = setup_local_path(target)
+        if (any(target.is_relative_to(setup_local_path(path)) for path in (ctx.codex_dir, ctx.shared_dir))
                 or any((parent / ".stfolder").exists() for parent in target.parents)):
             raise ValueError(f"Daemon autostart must be outside Codex and synchronized folders: {target}")
         current = _daemon_read(target, 1024 * 1024)
@@ -8382,9 +8406,9 @@ def update_apply(ctx: Context, record: dict, data: bytes, version: str) -> None:
     prefix = Path(record["prefix"])
     running = daemon_running(prefix)
     with tempfile.TemporaryDirectory(prefix="codex-shared-update-") as temp:
-        folder = notes_safe_path(Path(temp))
+        folder = setup_local_path(Path(temp))
         log = folder / "setup.log"
-        if any(folder.is_relative_to(root) for root in (ctx.codex_dir, ctx.shared_dir, prefix)):
+        if any(folder.is_relative_to(setup_local_path(root)) for root in (ctx.codex_dir, ctx.shared_dir, prefix)):
             raise ValueError("Select a local temporary directory outside Codex, sync and installation data")
         if record["installer"]:
             executable = folder / update_asset_name(version, True)
@@ -9084,6 +9108,8 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
     if installation:
         print(f"installation={installation} version={APP_VERSION}")
         try:
+            if receipt := setup_record(installation):
+                installation = Path(receipt["prefix"])
             print(f"managed_daemon running={daemon_running(installation)} autostart={daemon_autostart(installation)}")
         except (OSError, ValueError) as exc:
             ctx.warn(f"Cannot inspect managed service: {exc}")

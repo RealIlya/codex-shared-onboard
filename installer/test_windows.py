@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -86,11 +87,33 @@ def await_removed(paths: tuple[Path, ...], temporary: Path) -> None:
         time.sleep(0.05)
 
 
+def short_alias(directory: Path) -> Path:
+    """Use a real 8.3 alias when the test volume provides one."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(directory), buffer, len(buffer))
+    if not length:
+        raise ctypes.WinError()
+    assert length < len(buffer)
+    alias = Path(buffer.value)
+    assert alias.samefile(directory)
+    if alias == directory:
+        print("No distinct 8.3 name on this volume. Running the long-path checks only.")
+    else:
+        print("Testing a short install path and a long update path.")
+    return alias
+
+
 def exercise(installer: Path, root: Path, version: str) -> None:
     env, codex, shared = fixture_env(root)
     prefix = root / "Codex Shared Ё"
-    setup = [str(installer), *SILENT, "/LANG=english",
-             f"/DIR={prefix}", f"/CODEXDIR={codex}", f"/SHAREDDIR={shared}"]
+
+    def setup_command(parent: Path) -> list[str]:
+        return [str(installer), *SILENT, "/LANG=english", f"/DIR={parent / prefix.name}",
+                f"/CODEXDIR={parent / codex.relative_to(root)}", f"/SHAREDDIR={parent / shared.relative_to(root)}"]
+
+    setup = setup_command(root)
     uninstaller = prefix / "unins000.exe"
     uninstall = [str(uninstaller), *SILENT]
     script = prefix / "app" / "codex_shared_onboard.py"
@@ -108,9 +131,13 @@ def exercise(installer: Path, root: Path, version: str) -> None:
 
     installed([*setup, "/UPDATEONLY=1"], "missing-update-target", failure=True)
     assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
-    fresh = installed(setup, "connect")
+    # The prefix does not exist yet. Only its parent can have an 8.3 name.
+    short_root = short_alias(root)
+    fresh = installed(setup_command(short_root), "connect")
     record = json.loads(marker.read_text(encoding="utf-8"))
     python = Path(record["python"])
+    for key, path in (("prefix", prefix), ("bin_dir", prefix / "bin"), ("codex_dir", codex), ("shared_dir", shared)):
+        assert Path(record[key]) == path, f"Unexpected {key} in installation receipt"
     assert python.parent.parent == prefix / "runtime" and re.fullmatch(r"python-[a-f0-9]{16}", python.parent.name)
     assert "mode=connect" in fresh and "preview-runtime\\python.exe" in fresh, fresh
     assert all(path.is_file() for path in (python, script, launcher, onboarding, marker, uninstaller))
@@ -125,6 +152,33 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     assert set(codex.iterdir()) == {codex / "codex-data.txt"}
     assert set(shared.iterdir()) == {shared / "shared-data.txt"}
 
+    def rejected(target: Path, error: str, *options: str, profile: Path = codex) -> None:
+        output = run([sys.executable, "-I", "-B", "-X", "utf8", str(script),
+                      "--codex-dir", str(profile), "--shared-dir", str(shared),
+                      "setup", "--prefix", str(target), "--no-path-update", *options],
+                     env=env, cwd=root, failure=True)
+        assert error in output, output
+
+    short_prefix = short_root / prefix.name
+    rejected(short_prefix, "installed runtime", "--from-installer", python.parent.name, "--apply")
+    rejected(short_prefix, "bound to different Codex or shared directories", profile=root / "other-profile")
+    rejected(short_prefix, "cannot move the command directory", "--bin-dir", str(root / "other-bin"))
+    short_codex = short_root / codex.relative_to(root)
+    rejected(short_codex / "app", "must not overlap")
+    rejected(root / "other-app", "Project and Codex/shared directories must not overlap",
+             "--project", "fixture", "--root", str(short_codex))
+    run([cmd, "/d", "/c", "mklink", "/J", "junction", "temp"], env=env, cwd=root)
+    try:
+        rejected(root / "junction" / "app", "links/junctions")
+    finally:
+        (root / "junction").rmdir()
+
+    # Older receipts can use short names. Their exact strings identify the
+    # existing launchers, PATH entry and daemon, even during a long-name update.
+    keys = ("prefix", "python", "bin_dir", "codex_dir", "shared_dir")
+    legacy = {key: str(short_root / Path(record[key]).relative_to(root)) for key in keys}
+    marker.write_text(json.dumps({**record, **legacy}), encoding="utf-8")
+
     # Use an empty profile so the real worker never has model work to do.
     def daemon(action: str) -> str:
         return run([str(python), "-I", "-B", "-X", "utf8", str(script),
@@ -138,6 +192,8 @@ def exercise(installer: Path, root: Path, version: str) -> None:
         launcher.unlink()
         update = installed(setup, "update")
         assert "mode=update" in update and launcher.read_bytes() == launcher_bytes
+        updated = json.loads(marker.read_text(encoding="utf-8"))
+        assert all(updated[key] == legacy[key] for key in keys), "Update changed existing path bindings"
         new_worker = json.loads(process.read_bytes())
         assert new_worker["token"] != token and new_worker["phase"] == "running"
     finally:
@@ -185,7 +241,7 @@ def main() -> None:
 
     before = user_path(), installer_registration()
     with tempfile.TemporaryDirectory(prefix="codex-shared-test-", ignore_cleanup_errors=True) as folder:
-        exercise(installer, Path(folder), match[1])
+        exercise(installer, Path(folder).resolve(strict=True), match[1])
     assert (user_path(), installer_registration()) == before, "Test mode changed the user registry."
     print("Windows installer smoke test passed.")
 
