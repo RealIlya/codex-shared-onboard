@@ -2688,13 +2688,52 @@ def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) ->
     return values
 
 
+def auto_project_alias(path: Path) -> Path:
+    """Compare legacy spellings for collisions without opening the stored roots."""
+    if is_windows() and re.fullmatch(r"\\\\[?.]\\[a-zA-Z]:", path.drive):
+        return Path(str(path)[4:])
+    if path.anchor == "//":
+        return Path("/", *path.parts[1:])
+    return path
+
+
+def auto_project_spellings(path: Path) -> tuple[Path, Path]:
+    """Resolve just the supplied local directory, never unrelated or offline registrations."""
+    if not is_windows():
+        return path, path
+    try:
+        quest_require_local(path)
+    except ValueError:
+        return path, path  # Keep lexical matching for legacy nonlocal paths.
+    import ctypes
+    long = local_path_identity(path)
+    if os.path.normcase(long.drive) != os.path.normcase(path.drive):
+        raise ValueError("Ambiguous project drive mapping")
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(long), buffer, len(buffer))
+    short = Path(buffer.value)
+    if not 0 < size < len(buffer) or long.drive.lower() != short.drive.lower() or len(long.parts) != len(short.parts):
+        raise ValueError("Cannot verify the Windows project directory identity")
+    return long, short
+
+
+def auto_project_overlap(long: Path, short: Path, stored: Path) -> bool:
+    long, short, stored = auto_project_alias(long), auto_project_alias(short), auto_project_alias(stored)
+    if not is_windows():
+        return stored.is_relative_to(long) or long.is_relative_to(stored)
+    # Compare the common prefix, including the drive. A legacy path may use
+    # 8.3 names for just some components. Use Windows case mapping on each.
+    return all(os.path.normcase(c) in (os.path.normcase(a), os.path.normcase(b))
+               for a, b, c in zip(long.parts, short.parts, stored.parts))
+
+
 def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...]) -> bool:
-    project, path = values[0], Path(values[1])
+    project = values[0]
+    long, short = auto_project_spellings(Path(values[1]))
     for row in db.execute("SELECT * FROM projects") if db is not None else ():
         if tuple(row)[:5] == values:
             return True
-        other = Path(row["root"])
-        if project == row["project"] or path.is_relative_to(other) or other.is_relative_to(path):
+        if project == row["project"] or auto_project_overlap(long, short, Path(row["root"])):
             raise ValueError("Project or root already enabled. Disable before changing capture scope.")
     return False
 
@@ -2708,22 +2747,33 @@ def auto_project_insert(ctx: Context, db: sqlite3.Connection | None, values: tup
 
 
 def auto_target(db: sqlite3.Connection, cwd: Path, session: str) -> sqlite3.Row | None:
-    if not cwd.is_absolute():
+    if not cwd.is_absolute() or ".." in cwd.parts:
         return None
     cwd = notes_safe_path(cwd)
+    if not cwd.is_dir():
+        return None
+    long, short = auto_project_spellings(cwd)
+    match = None
     for row in db.execute("SELECT * FROM projects"):
         root = Path(row["root"])
-        if cwd.is_relative_to(root):
-            sessions = json.loads(row["sessions"])
-            if isinstance(sessions, list) and session not in sessions:
-                return None
-            # A nested repository needs its own opt-in.
-            while cwd != root:
-                if (cwd / ".git").exists():
-                    return None
-                cwd = cwd.parent
-            return row
-    return None
+        if not root.is_absolute() or len(root.parts) > len(long.parts) or not auto_project_overlap(long, short, root):
+            continue
+        if match is not None:
+            return None  # Even when just one of the overlapping policies allows this session.
+        if (auto_project_alias(root) != root or auto_project_alias(cwd) != cwd) and not cwd.is_relative_to(root):
+            return None  # A special legacy namespace can block an overlap but cannot grant new access.
+        match = row
+    if match is None:
+        return None
+    sessions = json.loads(match["sessions"])
+    if sessions not in ("all", "receive") and (not isinstance(sessions, list) or session not in sessions):
+        return None
+    # Check nested repositories on the same spelling used for traversal.
+    for _ in range(len(long.parts) - len(Path(match["root"]).parts)):
+        if (long / ".git").exists():
+            return None
+        long = long.parent
+    return match
 
 
 def auto_clean(value: object, limit: int = 4096) -> bool:
@@ -11516,6 +11566,68 @@ def self_test_native_session(root: Path) -> None:
     print("self-test: native service session PASS")
 
 
+def self_test_project_roots(root: Path) -> None:
+    """Compare both spellings of the active directory without probing stored paths."""
+    repo = root / "Long project parent" / "Project with a long name"
+    child = repo / "source files"
+    nested = child / "vendor"
+    (nested / ".git").mkdir(parents=True)
+    ctx = Context(root / "local", root / "shared", True)
+    allowed = auto_id("allowed")
+    sessions = json.dumps([allowed])
+    short = repo
+    if is_windows():
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(repo), buffer, len(buffer))
+        assert_true(0 < length < len(buffer), "obtain the test folder's real Windows spelling")
+        short = Path(buffer.value)
+        assert_true(short.samefile(repo), "validate the filesystem alias")
+        print(f"self-test: distinct Windows project alias={short != repo}")
+        assert_true(not auto_project_overlap(repo / "Straße", short / "Straße", repo / "Strasse"),
+                    "do not expand Unicode case folds when matching Windows names")
+    with auto_database(ctx, write=True, create=True) as db:
+        db.execute("INSERT INTO projects VALUES('first',?,?, '[]','[]','one')", (str(short), sessions))
+        for path in (repo, child, short, short / child.name, short.parent / repo.name):
+            row = auto_target(db, path, allowed)
+            assert_true(row is not None and row["project"] == "first", "honor a selected session via either spelling")
+            assert_true(auto_target(db, path, auto_id("other")) is None, "an alias cannot bypass a session restriction")
+        assert_true(auto_target(db, nested, allowed) is None, "preserve nested repository boundaries")
+        for path in (repo, repo.parent, child):
+            try:
+                auto_project_exists(db, ("other", str(path), '"all"', "[]", "[]"))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("refuse a second project at the same, parent or child root")
+        db.execute("INSERT INTO projects VALUES('second',?,?,'[]','[]','two')", (str(child), '"all"'))
+        for key in (allowed, auto_id("other")):
+            assert_true(auto_target(db, child, key) is None, "no first-match wins on overlapping legacy roots")
+        db.execute("DELETE FROM projects WHERE project='second'")
+        if short != repo:
+            db.execute("INSERT INTO projects VALUES('alias',?,?,'[]','[]','alias')", (str(repo), '"all"'))
+            assert_true(auto_target(db, child, allowed) is None, "ambiguous long/short alias grants no access")
+            db.execute("DELETE FROM projects WHERE project='alias'")
+        if is_windows():
+            for prefix in ("\\\\?\\", "\\\\.\\"):
+                special = Path(prefix + str(repo))
+                db.execute("UPDATE projects SET root=? WHERE project='first'", (str(special),))
+                assert_true(auto_project_overlap(*auto_project_spellings(child), special)
+                            and auto_target(db, child, allowed) is None,
+                            "legacy namespace blocks duplicates without granting access to other spellings")
+            assert_true(auto_project_alias(Path(r"\\?\UNC\host\share")) == Path(r"\\?\UNC\host\share"),
+                        "never translate UNC names into local project paths")
+        db.execute("UPDATE projects SET root=? WHERE project='first'", (str(repo),))
+        assert_true(auto_target(db, short, allowed) is not None, "a short cwd matches an existing long root")
+        repo.rename(repo.with_name("moved"))
+        assert_true(auto_target(db, repo, allowed) is None, "never capture from a missing working directory")
+        other = root / "different"
+        other.mkdir()
+        assert_true(not auto_project_exists(db, ("other", str(other), '"all"', "[]", "[]")),
+                    "unrelated missing project directories must not block registration")
+    print("self-test: project root identity PASS")
+
+
 def self_test_auto_hooks(root: Path) -> None:
     from types import SimpleNamespace
 
@@ -14818,6 +14930,7 @@ def command_self_test() -> int:
         self_test_memory_notes(case_dir / "notes-tests")
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
+        self_test_project_roots(case_dir / "project-roots")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
         self_test_multi_decision(case_dir / "multi-decision")
