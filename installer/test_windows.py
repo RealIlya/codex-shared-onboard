@@ -69,7 +69,7 @@ def fixture_env(root: Path) -> tuple[dict[str, str], Path, Path]:
     env.pop("CODEX_SQLITE_HOME", None)
     env.update(
         HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming),
-        TMP=str(temporary), TEMP=str(temporary), CODEX_HOME=str(codex),
+        TMP=str(temporary), TEMP=str(temporary), CODEX_HOME=str(codex), CODEX_SHARED_UI_LANGUAGE="en",
     )
     return env, codex, shared
 
@@ -105,6 +105,15 @@ def short_alias(directory: Path) -> Path:
     return alias
 
 
+def expected_setup_language() -> str:
+    import ctypes
+
+    get_ui_language = ctypes.windll.kernel32.GetUserDefaultUILanguage
+    get_ui_language.restype = ctypes.c_ushort
+    # Windows LANGID stores the primary language in the low ten bits.
+    return "russian" if get_ui_language() & 0x03FF == 0x19 else "english"
+
+
 def exercise(installer: Path, root: Path, version: str) -> None:
     env, codex, shared = fixture_env(root)
     prefix = root / "Codex Shared Ё"
@@ -112,9 +121,12 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     quest = Path(env["LOCALAPPDATA"]) / "CodexShared" / "integrations" / "quest" / key
     provider_file, status_file = quest / "provider.json", quest / "status.json"
 
-    def setup_command(parent: Path) -> list[str]:
-        return [str(installer), *SILENT, "/LANG=english", f"/DIR={parent / prefix.name}",
-                f"/CODEXDIR={parent / codex.relative_to(root)}", f"/SHAREDDIR={parent / shared.relative_to(root)}"]
+    def setup_command(parent: Path, language: str | None = "english") -> list[str]:
+        command = [str(installer), *SILENT, f"/DIR={parent / prefix.name}",
+                   f"/CODEXDIR={parent / codex.relative_to(root)}", f"/SHAREDDIR={parent / shared.relative_to(root)}"]
+        if language is not None:
+            command.append(f"/LANG={language}")
+        return command
 
     setup = setup_command(root)
     uninstaller = prefix / "unins000.exe"
@@ -127,14 +139,25 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     for path, data in existing.items():
         path.write_bytes(data)
 
-    def installed(command: list[str], name: str, *, failure: bool = False) -> str:
+    def installed(command: list[str], name: str, *, failure: bool = False, inherited_language: str = "en") -> str:
         log = root / f"{name}.log"
-        run([*command, f"/LOG={log}"], env=env, cwd=root, failure=failure, log=log)
+        process_env = dict(env, CODEX_SHARED_UI_LANGUAGE=inherited_language)
+        run([*command, f"/LOG={log}"], env=process_env, cwd=root, failure=failure, log=log)
         return log.read_text(encoding="utf-8-sig")
 
-    installed([*setup, "/UPDATEONLY=1"], "missing-update-target", failure=True)
-    assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
-    assert not provider_file.exists() and not status_file.exists(), "Refused setup registered with Quest."
+    localized_refusal = {
+        "english": ("Review the installation plan", "No managed installation here."),
+        "russian": ("План установки", "Установка Codex Shared не найдена"),
+    }
+    for language in (None, "english", "russian"):
+        expected_language = language or expected_setup_language()
+        log = installed([*setup_command(root, language), "/UPDATEONLY=1"],
+                        f"missing-update-target-{language or 'automatic'}", failure=True,
+                        inherited_language="en" if expected_language == "russian" else "ru")
+        heading, backend_error = localized_refusal[expected_language]
+        assert heading in log and backend_error in log, log
+        assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
+        assert not provider_file.exists() and not status_file.exists(), "Refused setup registered with Quest."
     # The prefix does not exist yet. Only its parent can have an 8.3 name.
     short_root = short_alias(root)
     setup_started_ms = time.time_ns() // 1_000_000

@@ -2,6 +2,17 @@
 
 [Русская версия](README.ru.md)
 
+The installers and CLI use English by default. A Russian Windows display
+language or Russian Linux message locale selects Russian automatically.
+Unsupported or unknown languages fall back to English. Linux checks
+`LC_ALL`, `LC_MESSAGES` and `LANG` in that order. Outside C/POSIX, the first
+nonempty `LANGUAGE` preference takes priority. To choose for one process,
+set `CODEX_SHARED_UI_LANGUAGE=en` or `ru`. Windows Setup honors
+`/LANG=english` or `/LANG=russian` and uses that choice for its child CLI.
+Commands, options, JSON, hook data, original notes and the English
+`daemon status` protocol stay unchanged. For scripts parsing other human
+diagnostics, set `CODEX_SHARED_UI_LANGUAGE=en`.
+
 `codex_shared_onboard.py` helps onboard a machine into a safe shared Codex layer:
 
 - `.codex-shared` is synced between machines with Syncthing.
