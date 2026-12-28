@@ -921,10 +921,13 @@ become evidence, appear in results or travel with the note. Other devices
 and older notes still use the original wording, topic and any local grouping.
 There is no backfill. Rejecting a proposal, replacing a revision, forgetting
 a topic or disabling a project discards its keys. Restoring a forgotten
-note restores the text alone.
+note restores the text alone. Ordinary positional searches also use these
+local terms for ranking. They still return the top three hits by default.
+`--id` and `--ids` look up exact topic IDs.
 
 For an explicit project overview, such as “Recap our project decisions”,
 the hook can offer every eligible source ID if there are at most eight.
+It skips the reformulation suggestion when it has already listed every ID.
 Specific questions use ranked matches. If a lookup missed part of the
 answer, the current agent can try one short paraphrase. For a recognized
 recall question with no direct matches, the hook offers a `--related TERMS`
