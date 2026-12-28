@@ -2850,10 +2850,6 @@ def auto_search_command(ctx: Context, project: str, topics: list[str]) -> str:
                     and setup_read(launcher, 65536) == setup_launchers(record)[launcher]):
                 path = "& '" + str(launcher).replace("'", "''") + "'" if is_windows() else shlex.quote(str(launcher))
                 return " ".join((path, "memories", *action))
-    if ctx.codex_dir == default_codex_dir() and ctx.shared_dir == default_shared_dir():
-        for name in (OPERATOR_APP_NAME, APP_NAME):
-            if (default_bin_dir() / cli_launcher_name(name)).is_file():
-                return " ".join((name, "memories", *action))
     # A bare launcher could query the wrong user's profile or might not exist.
     posix, windows = _auto_memory_commands(ctx, *action)
     return windows if is_windows() else posix
@@ -11543,8 +11539,14 @@ def self_test_multi_recall(root: Path) -> None:
         short = hint(query).splitlines()[-1]
         assert_true(str(launcher) in short and "--codex-dir" not in short and short.endswith(" ".join(args)),
                     "use the validated launcher for a bound custom installation")
-        launcher.write_bytes(b"changed")
-        assert_true(hint(query) == text, "fallback keeps the explicit profile when the launcher changed")
+        launcher.write_bytes(launcher.read_bytes() + b"\r\n")
+        with (patch(f"{__name__}.default_bin_dir", return_value=launcher.parent),
+              patch(f"{__name__}.default_codex_dir", return_value=ctx.codex_dir),
+              patch(f"{__name__}.default_shared_dir", return_value=ctx.shared_dir)):
+            assert_true(hint(query) == text and "--codex-dir" in text and "--shared-dir" in text,
+                        "changed default launcher must fall back to the explicit profile, never PATH")
+            with patch(f"{__name__}.setup_running_prefix", return_value=None):
+                assert_true(hint(query) == text, "do not trust a bare name without a binding")
     assert_true(len(search(*project, query)["results"]) == 3 and
                 len(search(*project, "--all", query)["results"]) == 6, "ordinary search behavior unchanged")
     assert_true(not hint("unmatched"), "no fallback to entire project")
