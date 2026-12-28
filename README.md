@@ -814,12 +814,82 @@ Each `codex exec` call explicitly selects the model and reasoning effort.
 These settings are independent of the main chat and native Codex memory.
 If the model is unavailable the worker retries later. There is no automatic fallback.
 
+### Register a local project from Quest or the CLI
+
+Register the project **separately on each computer**. Use the same project
+ID on both and choose the existing absolute folder on each machine. Use
+an ID of 1–64 characters. Lowercase ASCII letters and digits are allowed,
+with single hyphens between groups. Keep private information out of IDs.
+The local root stays on this device.
+
+```sh
+codex-shared memories project list --json
+codex-shared memories project create shop --root "/home/me/shop" --json
+codex-shared memories project create shop --root "/home/me/shop" --json --apply
+```
+
+Without `--apply`, creation is a preview. The default is receive-only,
+including lookup. To collect **new eligible turns in all chats** under
+this root, including existing chats, add `--capture` when creating the
+registration. With trusted hooks, a running worker can send those turns
+to the default Codex provider **before** review. Use `#no-share` to skip a
+turn. Each proposal needs manual approval for publication. Both modes
+start without automatic topics or semantic consolidation.
+
+Creation only changes the local Shared index. It leaves hooks, trust,
+workers, autostart, native memory and Syncthing settings alone. Existing
+workers continue under their configured delivery policies. A duplicate
+ID or overlapping folder is refused, including a parent, child or local
+Windows short-name alias. The existing policy stays intact. Use a direct
+local folder outside the Codex profile and exchange folder. Links,
+junctions, drive roots and the home directory are ineligible.
+
+On Windows a chat can use a short (8.3) path to a registered long path.
+New registrations store the expanded path. If a **stored** legacy path
+contains a short component that differs from the current long name beyond
+case, Shared skips automatic capture and recall. Windows can reuse the
+alias after deletion. The original registration, policy and manual search
+remain available. Shared also skips ambiguous registrations. On Linux,
+including WSL, use the registered spelling in chats. Case aliases on
+case-insensitive mounts cannot be registered as separate projects.
+On WSL Windows drives (DrvFS), choose the long path. A component shaped
+like a generated DOS name such as `PROJEC~1` is ambiguous there, even as
+a literal name. Shared refuses to register it and skips automatic routing
+for such legacy roots. Ordinary tildes and native ext4 names are unaffected.
+
+To reconnect, inspect `memories project list`, verify the original folder
+independently and review pending work with `memories review`. Back up
+local data first. **`memories project disable shop --apply` deletes the
+local queue, proposals, index and summaries** for that ID. Only after
+accepting this loss, disable the old registration and register the verified
+long path again. Use `project enable` below for a selected-session policy.
+
+JSON v1 writes one object to stdout. A successful list can look like this.
+
+```json
+{"schema":1,"ok":true,"hooks":3,"projects":[{"project":"shop","root":"/home/me/shop","capture":"receive","review_only":true,"consolidation":false}]}
+```
+
+A successful create returns one `project` object in place of `projects`
+and a `created` boolean, false for preview. Existing capture policies can
+be `receive`, `selected` or `all`. A false `review_only` means some topics
+allow automatic publication. `hooks` counts matching event registrations
+(0–3, or `null` if unknown). Check hook installation separately and verify
+trust in Codex even if the count is three. A count cannot confirm activity.
+
+Exit 0 indicates success. Exit 1 returns `{"schema":1,"ok":false,"error":"duplicate_project"}`
+or another code (`root_overlap`, `invalid_project`, `invalid_root`,
+`unavailable`). Syntax errors can exit 2 without JSON. If a response is lost,
+list again before deciding whether to retry. Pass arguments directly to
+the verified runtime and script when integrating on Windows. Keep folder
+names out of shell command strings.
+
 ### Set up two devices
 
 On device A, select a chat and its local project root. Replace `SESSION_ID`
 with a Codex session ID. Repeat `--session` to allow more chats, or use
 `--all-sessions` to allow all chats in the project. By default, every
-proposal waits for your approval. New projects with capture also enable
+proposal waits for your approval. New capture projects using `project enable` also enable
 consolidation. Add `--no-consolidation` to the command below to keep only
 extraction and exchange.
 
