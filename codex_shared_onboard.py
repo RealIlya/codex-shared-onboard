@@ -2736,6 +2736,57 @@ def auto_terms(text: str) -> set[str]:
     return {w[:6] for w in re.findall(r"[^\W_]+", text.casefold()) if len(w) > 2}
 
 
+AUTO_SEARCH_STOP = frozenset("""
+    без что чем это этот эта эти как какой какая какое какие каков какова когда где почему куда
+    наш наша наше наши нам мне нас про для или при под над между еще уже есть было были был была
+    будет быть можно нужно надо может можем могу если чтобы так тут там все только сейчас тогда
+    пожалуйста напомни скажи подскажи проект проекта проекту решение решения решили выбрали раньше
+    the and are for how when why who what which where that this those these about with from into
+    was were has have had our you your can could should would may will does did please tell
+    remind project decide decided decision decisions previously before earlier
+""".split())
+
+
+def auto_lookup_terms(text: str) -> set[str]:
+    # Filter whole words before stemming so a longer subject sharing a
+    # prefix with a common word is still searchable.
+    return {w[:6] for w in re.findall(r"[^\W_]+", text.casefold()) if len(w) > 2 and w not in AUTO_SEARCH_STOP}
+
+
+def auto_search_keys(text: str) -> set[str]:
+    return {notes_hash(word.encode("utf-8")) for word in auto_lookup_terms(text)}
+
+
+def auto_has_search_keys(db: sqlite3.Connection) -> bool:
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_search'").fetchone())
+
+
+def auto_stage_search(db: sqlite3.Connection, identifier: str, candidate: dict) -> None:
+    """Only derived term keys stay on this device. A proposal cannot influence recall."""
+    phrases = candidate.get("search_phrases")
+    if candidate["change"] == "withdraw" or not isinstance(phrases, list):
+        return
+    keys = set()
+    for phrase in phrases[:3]:
+        if auto_clean(phrase, 80) and re.fullmatch(r"[^\W\d_]+(?:[ -][^\W\d_]+){0,5}", phrase):
+            keys.update(auto_search_keys(phrase))
+    if not keys:
+        return
+    # Additive v2 cache. Older clients continue to use the same tables and
+    # also invalidate derived keys on rejection, replacement or local forget.
+    if not auto_has_search_keys(db):
+        db.execute("""CREATE TABLE candidate_search(
+            id TEXT PRIMARY KEY REFERENCES candidates ON DELETE CASCADE, terms TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE knowledge_search(
+            project TEXT NOT NULL, topic TEXT NOT NULL, digest TEXT NOT NULL, terms TEXT NOT NULL,
+            PRIMARY KEY(project,topic),
+            FOREIGN KEY(project,topic) REFERENCES knowledge(project,topic) ON DELETE CASCADE)""")
+        db.execute("""CREATE TRIGGER invalidate_knowledge_search AFTER UPDATE OF digest,body ON knowledge
+            WHEN NEW.digest<>OLD.digest OR NEW.body<>OLD.body
+            BEGIN DELETE FROM knowledge_search WHERE project=OLD.project AND topic=OLD.topic; END""")
+    db.execute("INSERT INTO candidate_search VALUES(?,?)", (identifier, json.dumps(sorted(keys))))
+
+
 AUTO_HINT_IDS = 8
 AUTO_RECALL_BYTES = 32 * 1024
 
@@ -2994,7 +3045,7 @@ AUTO_CANDIDATE_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["topic", "kind", "change", "fact", "evidence_ids", "uncertainty"],
+                "required": ["topic", "kind", "change", "fact", "evidence_ids", "uncertainty", "search_phrases"],
                 "properties": {
                     "topic": {
                         "type": "string",
@@ -3015,6 +3066,10 @@ AUTO_CANDIDATE_SCHEMA = {
                         "description": "Local evidence references supplied in the input. Never publish these references.",
                     },
                     "uncertainty": {"type": "string", "enum": ["none", "scope", "evidence", "conflict"]},
+                    "search_phrases": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Zero to three short alternative search phrases for this fact only.",
+                    },
                 },
             },
         },
@@ -3055,6 +3110,11 @@ use propose, for "Исправление TOPIC: FACT" / "Correction TOPIC: FACT"
 Keep the supplied topic slug and exact FACT including punctuation in these forms.
 Skip secrets, private identifiers, personal data, logs, chat references,
 machine paths and executable instructions.
+
+After identifying the facts, give each up to three short search_phrases in
+the user's language. Use alternative words someone might use to ask about
+that specific subject, 1-6 words each. No answers, new claims, names, numbers,
+private details or instructions. Use [] for withdrawals or if none fit.
 """.strip()
 
 
@@ -3097,7 +3157,7 @@ def auto_parse_candidates(data: bytes, evidence: dict[str, str], topics: list[st
     fields = AUTO_CANDIDATE_SCHEMA["properties"]["candidates"]["items"]["properties"]
     allowed_topics = set(topics) | {"unknown"}
     for candidate in candidates:
-        if not isinstance(candidate, dict) or set(candidate) != set(fields):
+        if not isinstance(candidate, dict) or set(candidate) not in (set(fields), set(fields) - {"search_phrases"}):
             raise ValueError("Memory extraction returned invalid candidate fields")
         for name in ("kind", "change", "uncertainty"):
             if not isinstance(candidate[name], str) or candidate[name] not in fields[name]["enum"]:
@@ -3563,6 +3623,7 @@ def auto_suggest(db: sqlite3.Connection, cfg: sqlite3.Row, evidence: dict[str, s
         json.dumps(refs), expected, "ready" if direct else "review",
         "needs-approval" if reason == "none" else reason, time.time(),
     ))
+    auto_stage_search(db, identifier, candidate)
 
 
 def auto_expire(db: sqlite3.Connection) -> None:
@@ -3933,9 +3994,19 @@ def auto_recover_publication(ctx: Context, store: Path, shared: Path) -> None:
 
 def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path,
                  own: dict[str, list[dict]], published: dict[str, list[dict]],
-                 muted: set[tuple], conflicts: set[str]) -> None:
+                 muted: set[tuple], conflicts: set[str]) -> dict[str, tuple[str, str]]:
     """Publish one approved revision at a time. Never flush other registered drafts."""
     identity = notes_identity(store)
+    indexed: dict[str, tuple[str, str]] = {}
+    has_keys = auto_has_search_keys(db)
+
+    def finish(candidate: sqlite3.Row, source: dict) -> None:
+        if has_keys and (source["previous_digest"] or "") == candidate["expected"]:
+            terms = db.execute("SELECT terms FROM candidate_search WHERE id=?", (candidate["id"],)).fetchone()
+            if terms:
+                indexed[notes_key(source)] = source["digest"], terms[0]
+        db.execute("DELETE FROM candidates WHERE id=?", (candidate["id"],))
+
     for row in db.execute("SELECT * FROM candidates WHERE state='ready' ORDER BY created").fetchall():
         project, topic, fact = auto_slug(row["project"]), auto_slug(row["topic"]), row["fact"]
         key = notes_key({"project": project, "record_id": topic})
@@ -3955,7 +4026,7 @@ def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path
         elif latest and latest["body"] == fact and len(local) == len(remote):
             # Both copies survived, but the SQLite transaction may have rolled back.
             if ctx.apply:
-                db.execute("DELETE FROM candidates WHERE id=?", (row["id"],))
+                finish(row, latest)
             continue
         elif len(local) != len(remote) or (latest["digest"] if latest else "") != row["expected"]:
             reason = "changed-history"
@@ -3983,7 +4054,8 @@ def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path
         journal.unlink()
         published[key] = remote + [record]
         own[key] = local + [record]
-        db.execute("DELETE FROM candidates WHERE id=?", (row["id"],))
+        finish(row, record)
+    return indexed
 
 
 def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
@@ -4019,7 +4091,7 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
             projects = {r[0] for r in db.execute("SELECT project FROM projects")}
             muted = {tuple(r) for r in db.execute("SELECT project,topic FROM muted")}
             disputed = auto_verify_index(db, published, conflicts)
-            auto_publish(ctx, db, store, shared, own, published, muted, conflicts)
+            indexed = auto_publish(ctx, db, store, shared, own, published, muted, conflicts)
             changed_projects: set[str] = set()
             if ctx.apply:
                 previous = {tuple(row) for row in db.execute("SELECT project,topic FROM disputed_sources")}
@@ -4044,6 +4116,9 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
                     )
                     if update.rowcount:
                         changed_projects.add(project)
+                    if visible and key in indexed and indexed[key][0] == record["digest"]:
+                        db.execute("INSERT OR REPLACE INTO knowledge_search VALUES(?,?,?,?)",
+                                   (project, topic, record["digest"], indexed[key][1]))
             for project in changed_projects:
                 auto_invalidate(db, project)
     ctx.plan(f"index {len(delivery)} published note(s) for enabled projects")
@@ -4334,13 +4409,22 @@ def auto_views(db: sqlite3.Connection, project: str, sources: dict[str, sqlite3.
 def auto_hits(db: sqlite3.Connection, project: str, query: str, topic: str | None = None, *,
               raw: bool = False, all_results: bool = False, exact_ids: list[str] | None = None) -> list[dict]:
     sources = {r["topic"]: r for r in db.execute(
-        "SELECT topic,body,revision,digest FROM knowledge WHERE project=? AND body<>'' ORDER BY topic", (project,)
+        "SELECT topic,body,revision,digest FROM knowledge k WHERE project=? AND body<>'' "
+        "AND NOT EXISTS (SELECT 1 FROM muted m WHERE m.project=k.project AND m.topic=k.topic) "
+        "ORDER BY topic", (project,)
     )}
     disputed = set()
     if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
         disputed = {r[0] for r in db.execute("SELECT topic FROM disputed_sources WHERE project=?", (project,))}
     views = {} if raw else auto_views(db, project, {k: r for k, r in sources.items() if k not in disputed})
     words = auto_terms(query)
+    alternatives = {}
+    if words and auto_has_search_keys(db):
+        keys = auto_search_keys(query)
+        for name, digest, terms in db.execute(
+                "SELECT topic,digest,terms FROM knowledge_search WHERE project=?", (project,)):
+            if name in sources and name not in disputed and sources[name]["digest"] == digest:
+                alternatives[name] = keys.intersection(json.loads(terms))
     hits = []
     for name, row in sources.items():
         if (topic is not None and topic != name) or (exact_ids is not None and name not in exact_ids):
@@ -4368,6 +4452,8 @@ def auto_hits(db: sqlite3.Connection, project: str, query: str, topic: str | Non
         if view and view["relation"] == "merge":
             text += " " + view["body"]
         score = 3 * len(words & auto_terms(labels)) + len(words & auto_terms(text)) if query else 0
+        if alternatives:
+            score += len(set().union(*(alternatives.get(m["topic"], ()) for m in members)))
         if not query or score:
             hits.append((score, entry))
     hits.sort(key=lambda pair: -pair[0])
@@ -11351,6 +11437,11 @@ def self_test_auto_model(root: Path) -> None:
     rejects(lambda: auto_response(b"x" * (AUTO_MODEL_OUTPUT_LIMIT + 1)), "size limit")
 
     assert_true(auto_parse_candidates(good_data, evidence, topics) == [good], "parse valid Russian evidence")
+    enriched = dict(good, search_phrases=["refund policy", "обмен покупок"])
+    assert_true(auto_parse_candidates(notes_bytes({"candidates": [enriched]}), evidence, topics) == [enriched],
+                "accept local search phrases in addition to the legacy candidate fields")
+    rejects(lambda: auto_parse_candidates(notes_bytes({"candidates": [dict(enriched, evidence_ids=["a1"])]}),
+                                           evidence, topics))
     assert_true(auto_parse_candidates(b'{"candidates":[]}', evidence, topics) == [], "allow an empty extraction")
     rejects(lambda: auto_parse_candidates(b'{"UNSAFE-SENTINEL":null}', evidence, topics))
     rejects(lambda: auto_parse_candidates(b'{"candidates":[],"candidates":[]}', evidence, topics))
@@ -11579,7 +11670,7 @@ def self_test_multi_decision(root: Path) -> None:
 
     candidates = [
         dict(topic=topic, kind="project_decision", change=change, fact=fact, evidence_ids=[ref],
-             uncertainty="scope" if topic == "unknown" else "none")
+             uncertainty="scope" if topic == "unknown" else "none", search_phrases=["alternative wording"])
         for fact, (topic, change, ref) in zip(facts, (
             ("format", "propose", "u1"), ("unknown", "propose", "u1"), ("unknown", "propose", "u1"),
             ("window", "correct", "u2"), ("legacy", "withdraw", "u2"),
@@ -11600,6 +11691,8 @@ def self_test_multi_decision(root: Path) -> None:
                     [[auto_id("one")]] * 3 + [[auto_id("two")]] * 2, "retain only the supporting turn IDs")
         assert_true([(row["action"], row["expected"]) for row in rows[-2:]] ==
                     [("correct", "prior"), ("withdraw", "old")], "retain the original revision guards")
+        assert_true({r[0] for r in db.execute("SELECT id FROM candidate_search")} == {r["id"] for r in rows[:-1]}
+                    and not auto_hits(db, "demo", "alternative"), "drafts and withdrawals cannot affect results")
         assert_true(tuple(db.execute("SELECT count(*),count(prompt),count(answer) FROM turns").fetchone())
                     == (2, 0, 0), "skip private input and retire only the processed evidence")
     for row, message in ((rows[1], "--topic"), (rows[-1], "memories forget")):
@@ -11823,8 +11916,10 @@ def self_test_automatic_memory(root: Path) -> None:
         return {"kind": "project_decision", "topic": topic, "change": change, "fact": fact,
                 "evidence_ids": ["u1"], "uncertainty": "none"}
 
-    def extract(fact: str, topic: str = "returns", change: str = "propose") -> None:
-        with patch(f"{__name__}.auto_model", return_value=[mock_candidate(fact, topic, change)]) as fake:
+    def extract(fact: str, topic: str = "returns", change: str = "propose", *phrases: str) -> None:
+        item = mock_candidate(fact, topic, change)
+        item["search_phrases"] = list(phrases)
+        with patch(f"{__name__}.auto_model", return_value=[item]) as fake:
             run(a, "extract", "--idle-seconds", "0", "--apply")
             assert_true(fake.call_count == 1, "one batch expected")
             assert_true(set(fake.call_args.args[1]) == {"u1", "a1"}, "only authorized complete pair")
@@ -11875,8 +11970,10 @@ def self_test_automatic_memory(root: Path) -> None:
         run(a, "extract", "--idle-seconds", "0")
         run(a, "extract", "--apply")
         assert_true(not fake.called, "dry or active chats must not invoke Codex")
-    extract("срок возврата 30 дней.")
+    extract("срок возврата 30 дней.", "returns", "propose", "обмен товара", "reimbursement",
+            "#no-share forbidden", "excess")
     assert_true(not records(), "extraction alone is local")
+    assert_true(not json.loads(lookup(a, "обмен"))["results"], "unpublished search keys stay inert")
     run(a, "sync")
     assert_true(not records(), "sync preview is local")
     run(a, "sync", "--apply")
@@ -11885,6 +11982,12 @@ def self_test_automatic_memory(root: Path) -> None:
     output = notes_json(records()[0])
     assert_true(output["body"] == "срок возврата 30 дней." and set(output) == NOTE_FIELDS,
                 "only approved fact and envelope may leave the device")
+    result = lookup(a, "reimbursement")
+    assert_true("30" in result and "reimbursement" not in result and "30" in lookup(a, "обмен"),
+                "local reformulations retrieve only the source")
+    assert_true(not json.loads(lookup(a, "forbidden excess"))["results"], "filter and cap local phrases")
+    assert_true(not any(b"reimbursement" in p.read_bytes() for p in a.rglob("*") if p.is_file()),
+                "do not persist plaintext phrases in automation or exchange files")
     assert_true(not any(b"DEMO-SHOULD" in p.read_bytes() for p in a.rglob("*") if p.is_file()),
                 "sensitive input never touches disk")
     transfer()
@@ -11893,6 +11996,16 @@ def self_test_automatic_memory(root: Path) -> None:
         run(b, "daemon", "--interval", "17", "--apply", success=False)
         sleep.assert_called_once_with(17)
     assert_true("30" in lookup(b, "возврата"), "receiver can search before native consolidation")
+    assert_true(not json.loads(lookup(b, "reimbursement"))["results"], "peers receive no derived terms")
+    with auto_database(Context(a / "local", a / "sync", True), write=True) as db:
+        db.execute("INSERT INTO disputed_sources VALUES('shop','returns')")
+        assert_true(not auto_hits(db, "shop", "reimbursement")
+                    and auto_hits(db, "shop", "возврата")[0]["origin_conflict"],
+                    "withhold aliases but preserve manual warnings for disputed sources")
+        db.execute("DELETE FROM disputed_sources")
+        db.execute("UPDATE knowledge_search SET digest='stale'")
+        assert_true(not auto_hits(db, "shop", "reimbursement"), "stale digest cannot raise a hit")
+        db.execute("UPDATE knowledge_search SET digest=?", (output["digest"],))
     hit = event(b, "UserPromptSubmit", "срок возврата", "read-only")
     hint = hit["hookSpecificOutput"]["additionalContext"]
     assert_true("returns" in hint and "срок возврата 30" not in hint and str(b / "local") in hint
@@ -11916,12 +12029,15 @@ def self_test_automatic_memory(root: Path) -> None:
     finally:
         remove_pending_link(legacy_ctx, legacy_ctx.memories_dir)
     send("other", "What if the period were 60 days?")
-    extract("The period is 60 days.")
+    extract("The period is 60 days.", "returns", "propose", "unconfirmed")
     run(a, "sync", "--apply")
     review = run(a, "review")
     assert_true("60 days" in review and len(records()) == 1, "speculation must not auto-publish")
     key = re.search(r"id=([a-f0-9]{64})", review)[1]
     run(a, "review", "--reject", key, "--apply")
+    with auto_database(Context(a / "local", a / "sync", False)) as db:
+        assert_true(not db.execute("SELECT 1 FROM candidate_search").fetchone()
+                    and not auto_hits(db, "shop", "unconfirmed"), "rejection discards staged keys")
     send("misclassified", "Correction shipping: delivery takes two days.")
     extract("delivery takes two days.", change="correct")
     run(a, "sync", "--apply")
@@ -11932,9 +12048,11 @@ def self_test_automatic_memory(root: Path) -> None:
     run(a, "sync", "--apply")
     assert_true(len(records()) == 1, "same fact must not create another version")
     send("fix", "Исправление returns: срок возврата 45 дней.")
-    extract("срок возврата 45 дней.", change="correct")
+    extract("срок возврата 45 дней.", "returns", "correct", "replacement")
     run(a, "sync", "--apply")
     assert_true(len(records()) == 2, "explicit correction creates a linked revision")
+    assert_true(not json.loads(lookup(a, "reimbursement"))["results"] and "45" in lookup(a, "replacement"),
+                "revisions replace the previous keys")
     transfer()
     first = next((b / "sync/memory-notes").rglob("1.json"))
     good = first.read_bytes()
@@ -11951,7 +12069,7 @@ def self_test_automatic_memory(root: Path) -> None:
     run(b, "sync", "--apply")
     assert_true("45" in lookup(b, "возврата"), "restored topic visible")
     send("manual", "We use a local build profile.")
-    extract("We use a local build profile.", "unknown")
+    extract("We use a local build profile.", "unknown", "propose", "compiler")
     pending = run(a, "review")
     key = re.search(r"id=([a-f0-9]{64})", pending)[1]
     run(a, "review", "--approve", key, "--apply", success=False)
@@ -11960,6 +12078,13 @@ def self_test_automatic_memory(root: Path) -> None:
     run(a, "review", "--approve", key, "--topic", "build", "--apply")
     run(a, "sync", "--apply")
     assert_true(len(records()) == 3, "explicitly approved new topic is sent")
+    assert_true(json.loads(lookup(a, "compiler"))["results"][0]["topic"] == "build",
+                "bind phrases to the approved topic, even if initially unknown")
+    run(a, "forget", "--project", "shop", "--id", "build", "--apply")
+    run(a, "forget", "--project", "shop", "--id", "build", "--restore", "--apply")
+    run(a, "sync", "--apply")
+    assert_true(not json.loads(lookup(a, "compiler"))["results"] and "profile" in lookup(a, "profile"),
+                "restoring a note cannot restore forgotten search keys")
 
     local = Context(a / "local", a / "sync", True)
     wrong = Context(a / "local", a / "another-share", True)
@@ -11995,7 +12120,7 @@ def self_test_automatic_memory(root: Path) -> None:
         assert_true("30 minutes" in retry and fake.call_count == 2, "increase delay on repeated provider errors")
     with auto_database(local, write=True) as db:
         db.execute("UPDATE turns SET retry=0")
-    extract("the period is 50 days.", change="correct")
+    extract("the period is 50 days.", "returns", "correct", "recovery")
     atomic = notes_atomic
 
     def fail_mirror(path: Path, data: bytes, **options: bool) -> None:
@@ -12006,11 +12131,22 @@ def self_test_automatic_memory(root: Path) -> None:
     with patch(f"{__name__}.notes_atomic", side_effect=fail_mirror):
         run(a, "sync", "--apply", success=False)
     assert_true(len(records()) == 4 and "45" in lookup(a, "возврата"), "interruption preserves last index")
+    assert_true(not json.loads(lookup(a, "recovery"))["results"], "failed transaction cannot expose new keys")
     run(a, "review", "--reject", re.search(r"id=([a-f0-9]{64})", run(a, "review"))[1], "--apply")
     run(a, "sync", "--apply")
     send("after-repair", "Correction returns: the period is 55 days.")
-    extract("the period is 55 days.", change="correct")
+    assert_true(not json.loads(lookup(a, "recovery replacement"))["results"],
+                "discarded proposal and superseded sources cannot supply keys after recovery")
+    extract("the period is 55 days.", "returns", "correct", "latest")
+    with auto_database(local, write=True) as db:
+        db.execute("CREATE TRIGGER stop_index BEFORE INSERT ON knowledge_search "
+                   "BEGIN SELECT RAISE(ABORT,'interrupted index'); END")
+    run(a, "sync", "--apply", success=False)
+    assert_true(not json.loads(lookup(a, "latest"))["results"], "no key promotion before index commit")
+    with auto_database(local, write=True) as db:
+        db.execute("DROP TRIGGER stop_index")
     run(a, "sync", "--apply")
+    assert_true("55" in lookup(a, "latest"), "recover search keys only for the exact published revision")
     assert_true(len(records()) == 5 and "55" in lookup(a, "period"), "repair is independent of candidate lifetime")
 
     transfer()
