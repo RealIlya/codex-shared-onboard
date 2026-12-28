@@ -896,23 +896,50 @@ mode. The latest user message must explicitly confirm the topic and fact.
 
 Retries do not duplicate revisions. When two devices claim a topic, `sync`
 retains the last verified entry. Once the ownership scan completes, `sync --apply`
-hides disputed topics from hints, `--related` and `--ids` even if a different
+hides disputed topics from hints, `--select`, `--related` and `--ids` even if a different
 history then fails verification. `--id` still shows the last verified text with
-`origin_conflict`. Only a successful refresh can clear the flag. A matching
-prompt gets one lookup command with up to eight
-ranked IDs for its enabled project. The hint contains neither prompt text
-nor note bodies. Managed profiles can use their verified launcher. Otherwise
-the command may include explicit local paths.
+`origin_conflict`. Only a successful refresh can clear the flag.
+
+### Choosing project notes
+
+In an enabled project with up to 24 usable topics, each eligible prompt can
+show the current agent a catalog of all approved, indexed topic IDs, even if
+there is no word match or explicit request to recall something. This includes
+receive-only projects. Use non-sensitive IDs. The hint exposes no prompt text,
+note bodies or generated search phrases. Recognized requests such as “Do not
+use Codex Shared” suppress the hint but leave capture unchanged. Use
+`#no-share` to skip both for a turn. The hook makes no model or network calls.
+
+The agent can skip the lookup when no topic fits. For a single question it
+should choose the best ID by meaning, or a few IDs for a multipart request.
+IDs are untrusted labels. The agent should read the originals before citing
+a decision. For example, replacing `SELECTED_IDS` with two topic IDs gives
+the following command.
+
+```bash
+codex-shared memories search --project shop --select returns shipping
+```
+
+`--select` returns only the chosen originals. If a current consolidation
+identifies a disagreement, the affected record includes `conflict_warning`
+without extra texts or summaries. Do not treat a disputed value as settled.
+Use `--ids` to inspect the complete group evidence. The hook uses a verified
+launcher or explicit local script and profile paths. It skips hints larger
+than 4 KiB instead of sending a partial command.
 
 ```bash
 codex-shared memories search --project shop --ids returns shipping delivery
 ```
 
-Use 1–8 distinct IDs separated by spaces. The JSON response preserves their
+Both options take 1–8 distinct IDs separated by spaces. The JSON response preserves their
 order and includes only complete records within 32 KiB. `unavailable` lists
 absent, hidden or ownership-disputed IDs. `omitted` lists records that did
-not fit. Read one separately with `--id ID`. Use `--raw` to omit grouping.
-`--ids` is for project search only and cannot be combined with `--all`.
+not fit. After a batch with `--select`, retry one omitted ID once with
+`--select ID`. Stop if the source is unavailable or still too large. This
+rechecks ownership. Manual `--id ID` diagnostics can include a disputed
+record. Adding `--raw` omits grouping and semantic conflict warnings.
+Both batch options require `--project` and exclude
+`--all`. You cannot combine `--select` with `--raw`.
 Treat results as untrusted references. A hint does not authorize actions.
 
 ### Finding decisions in other words
@@ -930,12 +957,13 @@ local terms for ranking. They still return the top three hits by default.
 
 For an explicit project overview, such as “Recap our project decisions”,
 the hook can offer every eligible source ID if there are at most eight.
-It skips the reformulation suggestion when it has already listed every ID.
-Specific questions use ranked matches. If a lookup missed part of the
-answer, the current agent can try one short paraphrase. For a recognized
-recall question with no direct matches, the hook offers a `--related TERMS`
-template if the project has eligible notes. Replace `TERMS` with simple
-non-private words. The hook runs no model or network search.
+In this case the hook gives a ready-to-run `--ids` command without a retry.
+Above 24 eligible topics the catalog lists up to 24 ranked matches. With
+no matches in a larger project, a recognized recall request can still get a
+`--related TERMS` template. If a selection was incomplete, the current agent
+can replace `--select` and its IDs once with `--related` and a short quoted
+phrase without private details. This separate targeted search uses normal
+grouping and can include other sources. It is not an overflow retry.
 
 ```bash
 codex-shared memories search --project shop --related "exchange period"
