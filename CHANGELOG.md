@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.2
+
+- The extractor now asks for each independently confirmed decision in a
+  message, including decisions approved together in a list. It accepts up to
+  eight proposals per batch in one model call. Topics that remain ambiguous
+  can be reviewed as `unknown`.
+- The same evidence requirements, approval rules and opt-outs apply. A valid
+  partial response does not trigger extra calls.
+
+Upgrade from 0.9.1 with the usual installer. No database migration is needed.
+
 ## 0.9.1
 
 - A project hint offers one search for up to eight matching topic IDs.
