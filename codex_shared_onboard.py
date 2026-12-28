@@ -45,7 +45,7 @@ from typing import Callable, Iterable, Mapping
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.9.5"
+APP_VERSION = "0.9.6"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -421,7 +421,7 @@ class CliParser(argparse.ArgumentParser):
 
 
 def cli_human_output(args: argparse.Namespace) -> bool:
-    if args.command in ("version", "self-test") or getattr(args, "project_json", False):
+    if args.command in ("version", "self-test", "manage") or getattr(args, "project_json", False):
         return False
     if args.command == "daemon" and args.action in ("status", "run", "login"):
         return False  # Existing Quest versions parse the English status literally.
@@ -9951,6 +9951,437 @@ def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None
     update_apply(ctx, record, data, version)
 
 
+# Local, explicit management requests. No command here starts a worker,
+# synchronizes a profile or changes the Codex trust decision.
+class ManageError(ValueError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def manage_revision(ctx: Context, *parts: object) -> str:
+    return notes_hash(notes_bytes(["management-v1", str(ctx.codex_dir.absolute()),
+                                   str(ctx.shared_dir.absolute()), *parts]))[:32]
+
+
+def manage_match(args: argparse.Namespace, revision: str) -> None:
+    if not re.fullmatch("[0-9a-f]{32}", args.if_match or ""):
+        raise ManageError("invalid_request")
+    if args.if_match != revision:
+        raise ManageError("stale")
+
+
+class ManageOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("Repeated management option")
+        setattr(namespace, self.dest, values)
+
+
+class ManageParser(CliParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **{**kwargs, "allow_abbrev": False})
+
+    def error(self, message: str) -> None:
+        # argparse diagnostics can include arbitrary user input.
+        self.exit(2, "Invalid management request.\n")
+
+
+def add_manage_parsers(commands: argparse._SubParsersAction) -> None:
+    manage = commands.add_parser("manage", help="Manage local Shared settings and review proposals using JSON.")
+    areas = manage.add_subparsers(dest="area", required=True, parser_class=ManageParser)
+
+    def request(group, action: str, *, write: bool = False) -> argparse.ArgumentParser:
+        item = group.add_parser(action)
+        item.add_argument("--json", action="store_true", required=True)
+        if write:
+            item.add_argument("--if-match", required=True, action=ManageOption)
+            item.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
+        return item
+
+    hooks = areas.add_parser("hooks").add_subparsers(dest="op", required=True)
+    request(hooks, "list")
+    for action in ("install", "remove"):
+        request(hooks, action, write=True)
+    project = areas.add_parser("project").add_subparsers(dest="op", required=True)
+    request(project, "show").add_argument("project")
+    change = request(project, "update", write=True)
+    change.add_argument("project")
+    change.add_argument("--capture", choices=("receive", "all"), action=ManageOption)
+    change.add_argument("--consolidation", choices=("on", "off"), action=ManageOption)
+    change.add_argument("--review-only", action="store_true")
+    change.add_argument("--discard-turns", action="store_true")
+    disable = request(project, "disable", write=True)
+    disable.add_argument("project")
+    disable.add_argument("--confirm-delete", action="store_true")
+    review = areas.add_parser("review").add_subparsers(dest="op", required=True)
+    listing = request(review, "list")
+    listing.add_argument("--project", action=ManageOption)
+    listing.add_argument("--offset", type=int, default=0)
+    for action in ("detail", "approve", "reject"):
+        item = request(review, action, write=action != "detail")
+        item.add_argument("id")
+        if action == "approve":
+            item.add_argument("--topic", action=ManageOption)
+
+
+def command_manage(args: argparse.Namespace) -> int:
+    try:
+        if args.apply and not hasattr(args, "if_match"):
+            raise ManageError("invalid_request")
+        ctx = setup_context(args)
+        handler = {"hooks": manage_hooks, "project": manage_project, "review": manage_review}[args.area]
+        # Legacy helpers may print human plans and private diagnostic details.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            payload = handler(ctx, args)
+        response = {"schema": 1, "ok": True, **payload}
+    except ManageError as exc:
+        code = exc.code if exc.code in ("invalid_request", "stale", "not_found", "conflict", "blocked") else "unavailable"
+        response = {"schema": 1, "ok": False, "error": code}
+    except (*AUTO_ERRORS, RuntimeError, TypeError, IndexError, KeyError, OverflowError):
+        response = {"schema": 1, "ok": False, "error": "unavailable"}
+    print(json.dumps(response, ensure_ascii=True, separators=(",", ":")))
+    return 0 if response["ok"] else 1
+
+
+def _manage_hooks_read(path: Path) -> bytes | None:
+    try:
+        return setup_read(path, NOTE_JSON_LIMIT)
+    except ValueError as exc:
+        raise ManageError("blocked") from exc
+    except OSError as exc:
+        raise ManageError("unavailable") from exc
+
+
+def _manage_hooks_events(document: dict, commands: tuple[str, str]) -> list[str]:
+    return [event for event in AUTO_MEMORY_HOOK_EVENTS
+            if any(_hook_owned(handler, *commands) for group in document["hooks"].get(event, [])
+                   for handler in group["hooks"])]
+
+
+def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
+    """Inspect or change only this profile's existing Shared hook registrations."""
+    op = args.op
+    if op not in ("list", "install", "remove"):
+        raise ManageError("invalid_request")
+    try:
+        profile = Path(os.path.abspath(ctx.codex_dir))
+        quest_require_local(profile)
+        path = notes_safe_path(profile / "hooks.json")
+        if op == "install" and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve())
+                                    for p in (sys.executable, __file__)):
+            raise ValueError("Install the hook script and Python outside the shared folder")
+        commands = _auto_memory_commands(ctx)
+        lock = auto_root(ctx) / "setup" if op != "list" else None
+    except (ValueError, RuntimeError) as exc:
+        raise ManageError("blocked") from exc
+    except OSError as exc:
+        raise ManageError("unavailable") from exc
+
+    # Exact bytes include unowned entries and formatting. The command pair binds
+    # ownership to this launcher and profile without returning either path.
+    def revision(raw: bytes | None) -> str:
+        return manage_revision(ctx, "hooks", str(path), list(commands), None if raw is None else notes_hash(raw))
+
+    before = _manage_hooks_read(path)
+    current_revision = revision(before)
+    if op != "list":
+        manage_match(args, current_revision)
+
+    def recheck() -> None:
+        if _manage_hooks_read(path) != before:
+            raise ManageError("stale")
+
+    try:
+        document = auto_hook_document(path, *commands)
+    except (ValueError, RecursionError) as exc:
+        recheck()
+        raise ManageError("conflict") from exc
+    except OSError as exc:
+        recheck()
+        raise ManageError("unavailable") from exc
+    recheck()
+    document = document if document is not None else {"hooks": {}}
+    result = {"revision": current_revision, "events": _manage_hooks_events(document, commands), "trust": "unknown"}
+    if op == "list":
+        return result
+
+    empty_events = [event for event in AUTO_MEMORY_HOOK_EVENTS if document["hooks"].get(event) == []]
+    original = notes_bytes(document)
+    if edit_auto_hooks(document, *commands, install=op == "install") and op == "remove":
+        # Legacy removal prunes empty event arrays as well as owned handlers.
+        for event in empty_events:
+            document["hooks"][event] = []
+    after = notes_bytes(document)
+    result.update(events=_manage_hooks_events(document, commands), applied=ctx.apply)
+    if len(after) > NOTE_JSON_LIMIT:
+        raise ManageError("blocked")
+    if not ctx.apply or after == original:
+        return result
+
+    # Share the legacy `memories hooks` profile lock. A last exact-byte compare
+    # also protects against external edits while staging the new document.
+    def before_replace() -> None:
+        recheck()
+        if before is not None:
+            backup = notes_safe_path(next_backup_path(path))
+            notes_atomic(backup, before, exclusive=True)
+            recheck()
+
+    with contextlib.ExitStack() as active:
+        try:
+            active.enter_context(notes_lock(lock, True))
+        except (OSError, ValueError) as exc:
+            raise ManageError("blocked") from exc
+        recheck()
+        try:
+            notes_atomic(path, after, exclusive=before is None, before_replace=before_replace)
+        except ManageError:
+            raise
+        except ValueError as exc:
+            recheck()
+            raise ManageError("blocked") from exc
+        except OSError as exc:
+            raise ManageError("unavailable") from exc
+    result["revision"] = revision(after)
+    return result
+
+
+def manage_project_view(ctx: Context, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """Bind a destructive preview to every affected row, including same-count replacements."""
+    name = row["project"]
+    tables = ("turns", "candidates", "knowledge", "muted", "disputed_sources",
+              "consolidation_projects", "consolidation_batches", "knowledge_search", "candidate_search")
+    present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    effects = hashlib.sha256()
+    counts = dict(turns=0, review=0, ready=0, indexed=0, muted=0, batches=0)
+    for table in tables:
+        if table not in present:
+            continue
+        query = f"SELECT * FROM {table} WHERE project=? ORDER BY rowid"
+        if table == "candidate_search":
+            query = ("SELECT * FROM candidate_search WHERE id IN "
+                     "(SELECT id FROM candidates WHERE project=?) ORDER BY id")
+        for record in db.execute(query, (name,)):
+            effects.update(notes_bytes([table, list(record)]))
+            if table == "turns":
+                counts["turns"] += int(record["prompt"] is not None or record["answer"] is not None)
+            elif table == "candidates":
+                counts[record["state"]] += 1
+            elif table == "knowledge":
+                counts["indexed"] += 1
+            elif table == "muted":
+                counts["muted"] += 1
+            elif table == "consolidation_batches":
+                counts["batches"] += 1
+    return {"revision": manage_revision(ctx, "project", list(row), effects.hexdigest()),
+            "project": auto_project_summary(row, auto_consolidation_projects(db)), "counts": counts}
+
+
+def manage_capture_root(ctx: Context, db: sqlite3.Connection, row: sqlite3.Row) -> None:
+    # A change granting access must not reactivate an unverified legacy alias.
+    path = Path(row["root"])
+    try:
+        long, short = auto_project_spellings(auto_registration_root(ctx, path))
+        if not auto_project_authorized(path, long):
+            raise ManageError("blocked")
+        for other in db.execute("SELECT root FROM projects WHERE project<>?", (row["project"],)):
+            if auto_project_overlap(long, short, Path(other["root"])):
+                raise ManageError("conflict")
+    except ManageError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ManageError("blocked") from exc
+
+
+def manage_project(ctx: Context, args: argparse.Namespace) -> dict:
+    name = args.project
+    if not notes_slug(name):
+        raise ManageError("invalid_request")
+    with auto_database(ctx, write=ctx.apply, timeout=5 if ctx.apply else 1) as db:
+        row = db.execute("SELECT * FROM projects WHERE project=?", (name,)).fetchone() if db else None
+        if row is None:
+            raise ManageError("not_found" if args.op == "show" else "stale")
+        result = manage_project_view(ctx, db, row)
+        if args.op == "show":
+            return result
+        manage_match(args, result["revision"])
+        if args.op == "disable":
+            if not args.confirm_delete:
+                raise ManageError("blocked")
+            if ctx.apply:
+                db.execute("DELETE FROM projects WHERE project=?", (name,))
+            return {"project": name, "counts": result["counts"], "applied": ctx.apply}
+
+        policy = result["project"]
+        if (not (args.capture or args.consolidation or args.review_only)
+                or args.discard_turns and args.capture != "receive"):
+            raise ManageError("invalid_request")
+        if args.capture == "all" and policy["capture"] != "all":
+            if not policy["review_only"] and not args.review_only:
+                raise ManageError("blocked")
+            manage_capture_root(ctx, db, row)
+        if args.capture == "receive":
+            if (result["counts"]["turns"] and not args.discard_turns
+                    or not policy["review_only"] and not args.review_only):
+                raise ManageError("blocked")
+            if ctx.apply and args.discard_turns:
+                # Retain only short-lived deduplication markers, no prompts or answers.
+                db.execute("UPDATE turns SET prompt=NULL,answer=NULL WHERE project=?", (name,))
+        sessions = json.dumps(args.capture) if args.capture else row["sessions"]
+        automatic = "[]" if args.review_only else row["automatic"]
+        if ctx.apply and (sessions != row["sessions"] or automatic != row["automatic"] or args.discard_turns):
+            # Invalidate the model admission token and any in-flight results in the
+            # same transaction as the policy and queue change.
+            db.execute("UPDATE projects SET sessions=?,automatic=?,generation=? WHERE project=?",
+                       (sessions, automatic, uuid.uuid4().hex, name))
+            if args.review_only:
+                db.execute("UPDATE candidates SET state='review',reason='needs-approval' "
+                           "WHERE project=? AND state='ready' AND reason='confirmed'", (name,))
+        if args.consolidation:
+            enabled = args.consolidation == "on"
+            if ctx.apply and enabled != policy["consolidation"]:
+                auto_set_consolidation(ctx, db, name, enabled)
+            policy["consolidation"] = enabled
+        if args.capture:
+            policy["capture"] = args.capture
+        if args.review_only:
+            policy["review_only"] = True
+        if ctx.apply:
+            updated = db.execute("SELECT * FROM projects WHERE project=?", (name,)).fetchone()
+            result = manage_project_view(ctx, db, updated)
+            if result["project"] != policy or (args.discard_turns and result["counts"]["turns"]):
+                raise ManageError("unavailable")
+        return {**result, "applied": ctx.apply}
+
+
+MANAGE_REVIEW_PAGE = 50
+MANAGE_REVIEW_REASONS = frozenset({
+    "needs-approval", "scope", "evidence", "conflict", "newer-context", "multiple-owners",
+    "suppressed", "unsafe", "foreign-owner", "unpublished-local-revision", "changed-history", "legacy-import",
+})
+MANAGE_REVIEW_FIELDS = AUTO_CANDIDATE_SCHEMA["properties"]["candidates"]["items"]["properties"]
+
+
+def manage_review_item(row: sqlite3.Row) -> dict:
+    if (not notes_digest(row["id"]) or not notes_slug(row["project"]) or not notes_slug(row["topic"])
+            or row["kind"] not in MANAGE_REVIEW_FIELDS["kind"]["enum"]
+            or row["action"] not in MANAGE_REVIEW_FIELDS["change"]["enum"]):
+        raise ManageError("unavailable")
+    return {
+        "id": row["id"][:32], "project": row["project"], "topic": row["topic"],
+        "kind": row["kind"], "action": row["action"],
+        "reason": row["reason"] if row["reason"] in MANAGE_REVIEW_REASONS else "other",
+    }
+
+
+def manage_review_queue(db: sqlite3.Connection | None, project: str | None, offset: int) -> dict:
+    if (project is not None and not notes_slug(project)) or not 0 <= offset <= (1 << 63) - 1:
+        raise ManageError("invalid_request")
+    items: list[dict] = []
+    total = 0
+    if db is not None:
+        where = "WHERE state='review'"
+        params = ()
+        if project is not None:
+            where += " AND project=?"
+            params = (project,)
+        total = db.execute(f"SELECT count(*) FROM candidates {where}", params).fetchone()[0]
+        items = [manage_review_item(row) for row in db.execute(
+            "SELECT id,project,topic,kind,action,reason FROM candidates "
+            f"{where} ORDER BY created,id LIMIT ? OFFSET ?", (*params, MANAGE_REVIEW_PAGE, offset),
+        )]
+    next_offset = offset + len(items)
+    return {"items": items, "total": total, "next_offset": next_offset if next_offset < total else None}
+
+
+def manage_review_find(db: sqlite3.Connection | None, handle: str, op: str) -> sqlite3.Row:
+    if not re.fullmatch(r"[0-9a-f]{32}", handle or ""):
+        raise ManageError("invalid_request")
+    rows = db.execute("SELECT * FROM candidates WHERE id BETWEEN ? AND ? LIMIT 2",
+                      (handle + "0" * 32, handle + "f" * 32)).fetchall() if db is not None else []
+    if len(rows) > 1:
+        raise ManageError("conflict")
+    if not rows or rows[0]["state"] != "review":
+        raise ManageError("not_found" if op == "detail" else "stale")
+    return rows[0]
+
+
+def manage_review_topic(db: sqlite3.Connection, project: str, topic: str, identity: str | None,
+                        version: int) -> tuple[dict, str | None, str | None]:
+    key = (project, topic)
+    muted = db.execute("SELECT 1 FROM muted WHERE project=? AND topic=?", key).fetchone() is not None
+    disputed = version >= 2 and db.execute(
+        "SELECT 1 FROM disputed_sources WHERE project=? AND topic=?", key,
+    ).fetchone() is not None
+    note = db.execute("SELECT origin,revision,digest,body FROM knowledge WHERE project=? AND topic=?", key).fetchone()
+    details = {"muted": muted, "disputed": disputed, "note": dict(note) if note else None}
+    if muted or disputed:
+        return details, None, "conflict" if disputed else "blocked"
+    if note is None:
+        return details, None, None
+    # Automatic review can replace a current note only when it can display a
+    # safe comparison. Legacy/manual notes can contain arbitrary long bodies.
+    current = note["body"] if auto_clean(note["body"], AUTO_FACT_MAX_LENGTH) else None
+    return details, current, "blocked" if current is None or note["origin"] != identity else None
+
+
+def manage_review(ctx: Context, args: argparse.Namespace) -> dict:
+    """Private review previews and explicit local queue transitions."""
+    with auto_database(ctx, write=ctx.apply and args.op in {"approve", "reject"}) as db:
+        if args.op == "list":
+            return manage_review_queue(db, args.project, args.offset)
+
+        row = manage_review_find(db, args.id, args.op)
+        item = manage_review_item(row)
+        project, source = row["project"], row["topic"]
+        generation = db.execute("SELECT generation FROM projects WHERE project=?", (project,)).fetchone()
+        if generation is None:
+            raise ManageError("unavailable")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        identity = notes_identity(notes_roots(ctx)[0])
+        original, current, blocked = manage_review_topic(db, project, source, identity, version)
+        safe_fact = row["reason"] != "unsafe" and auto_clean(row["fact"], AUTO_FACT_MAX_LENGTH)
+        if (not safe_fact or row["action"] == "withdraw"
+                or row["reason"] in {"suppressed", "foreign-owner", "unpublished-local-revision"}):
+            blocked = blocked or "blocked"
+        if row["reason"] == "multiple-owners":
+            blocked = "conflict"
+        detail_rev = manage_revision(ctx, "review-detail", dict(row), generation[0], identity, original)
+        if args.op == "detail":
+            hidden = original["muted"] or original["disputed"] or row["reason"] in {"suppressed", "multiple-owners"}
+            return {"item": item, "revision": detail_rev, "fact": row["fact"] if safe_fact and not hidden else "",
+                    "current": None if hidden else current, "can_approve": blocked is None}
+        if args.op == "reject":
+            manage_match(args, detail_rev)
+            if ctx.apply:
+                db.execute("DELETE FROM candidates WHERE id=?", (row["id"],))
+            return {"id": item["id"], "state": "rejected", "applied": ctx.apply}
+
+        topic = source if args.topic is None else args.topic
+        if not notes_slug(topic) or topic == "unknown":
+            raise ManageError("invalid_request")
+        target, target_blocked = original, blocked
+        if topic != source:
+            target, current, target_blocked = manage_review_topic(db, project, topic, identity, version)
+        others = [dict(candidate) for candidate in db.execute(
+            "SELECT * FROM candidates WHERE project=? AND topic=? AND id<>? ORDER BY id", (project, topic, row["id"]),
+        )]
+        preview_rev = manage_revision(ctx, "review-approve", detail_rev, args.topic, topic, target, others)
+        manage_match(args, preview_rev if ctx.apply else detail_rev)
+        if blocked or target_blocked:
+            raise ManageError(blocked or target_blocked)
+
+        if ctx.apply:
+            expected = target["note"]["digest"] if target["note"] is not None else ""
+            db.execute("UPDATE candidates SET state='review',reason='conflict' WHERE project=? AND topic=? AND id<>?",
+                       (project, topic, row["id"]))
+            db.execute("UPDATE candidates SET topic=?,expected=?,state='ready',reason='approved' WHERE id=?",
+                       (topic, expected, row["id"]))
+        return {"id": item["id"], "state": "ready", "applied": ctx.apply, "topic": topic, "current": current,
+                "conflicting_ready": sum(candidate["state"] == "ready" for candidate in others), "revision": preview_rev}
+
+
 def build_parser() -> argparse.ArgumentParser:
     prog_name = cli_display_name()
     parser = CliParser(
@@ -9970,6 +10401,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
     add_setup_parsers(sub)
+    add_manage_parsers(sub)
     install = sub.add_parser(
         "install",
         help="Prepare shared folder and link shared user skills. Options: --apply, --configure-syncthing.",
@@ -11924,6 +12356,532 @@ def self_test_native_session(root: Path) -> None:
         assert_true(calls[-1] == "thread/archive" and calls.count("thread/archive") == 2,
                     "cleanup also runs for failed paid turns")
     print("self-test: native service session PASS")
+
+
+def self_test_manage_hooks(root: Path) -> None:
+    from unittest.mock import patch
+
+    profile, shared = root / "hooks profile", root / "hooks exchange"
+    config = profile / "hooks.json"
+    events = list(AUTO_MEMORY_HOOK_EVENTS)
+
+    def request(op: str, revision: str | None = None, *, apply: bool = False, codex: Path = profile) -> dict:
+        ctx = Context(codex, shared, apply)
+        args = argparse.Namespace(op=op, if_match=revision)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = manage_hooks(ctx, args)
+        assert_true(not output.getvalue() and not ctx.actions and not ctx.warnings, "hooks JSON has no text side effects")
+        return result
+
+    def rejected(code: str, op: str, revision: str | None = None, *, apply: bool = False) -> None:
+        try:
+            request(op, revision, apply=apply)
+        except ManageError as exc:
+            assert_true(exc.code == code, f"expected hooks error {code}, received {exc.code}")
+        else:
+            raise AssertionError(f"expected hooks error {code}")
+
+    missing = request("list")
+    revision = missing["revision"]
+    assert_true(missing == {"revision": revision, "events": [], "trust": "unknown"}, "missing hooks list shape")
+    assert_true(bool(re.fullmatch(r"[0-9a-f]{32}", revision)), "opaque hooks revision")
+    assert_true(request("list", codex=root / "other profile")["revision"] != revision, "profile-bound hooks revision")
+    assert_true(request("install", revision) == {**missing, "events": events, "applied": False}, "install preview")
+    assert_true(request("remove", revision, apply=True) == {**missing, "applied": True}, "missing remove is a no-op")
+    assert_true(not profile.exists() and not shared.exists(), "missing list/preview/no-op create no state")
+    rejected("invalid_request", "reset")
+    rejected("invalid_request", "install", "invalid", apply=True)
+    rejected("invalid_request", "install")
+
+    ctx = Context(profile, shared, True)
+    lock = auto_root(ctx) / "setup"
+    with notes_lock(lock, True):
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(request("list") == missing, "list does not wait for the write lock")
+    assert_true(not config.exists() and not shared.exists(), "blocked install changes no hook or exchange files")
+    installed = request("install", revision, apply=True)
+    assert_true(installed["applied"] and installed["events"] == events and installed["revision"] != revision,
+                "first install opts into the three registrations")
+    assert_true(config.exists() and not list(profile.glob("hooks.json.bak-local-*")), "new hooks need no backup")
+    assert_true(request("install", installed["revision"], apply=True) == installed
+                and not list(profile.glob("hooks.json.bak-local-*")), "repeat install has no side effects")
+    rejected("stale", "remove", revision, apply=True)
+    absent_after = request("remove", installed["revision"], apply=True)
+    assert_true(absent_after["events"] == [] and absent_after["revision"] != revision, "empty existing hooks are distinct")
+
+    original_doc = {
+        "metadata": {"keep": True},
+        "hooks": {"Stop": [{"matcher": "keep", "hooks": [{"type": "command", "command": "other-command"}]}],
+                  "Interrupt": [], "SessionStart": [{"hooks": []}]},
+    }
+    original = json.dumps(original_doc, indent=2).encode()
+    config.write_bytes(original)
+    unrelated = request("list")
+    assert_true(unrelated["events"] == [], "unrelated hooks never count as Shared")
+    backup_set = set(profile.glob("hooks.json.bak-local-*"))
+    updated = request("install", unrelated["revision"], apply=True)
+    assert_true(updated == {**request("list"), "applied": True} and updated["events"] == events, "stable applied revision")
+    added = set(profile.glob("hooks.json.bak-local-*")) - backup_set
+    assert_true(len(added) == 1 and next(iter(added)).read_bytes() == original, "backup preserves the exact prior bytes")
+    changed = json.loads(config.read_bytes())
+    assert_true(changed["hooks"]["Stop"][0] == original_doc["hooks"]["Stop"][0], "install preserves unrelated groups")
+
+    # Retain an already owned registration in a group with a non-Shared handler.
+    shared_stop = changed["hooks"]["Stop"].pop()["hooks"][0]
+    changed["hooks"]["Stop"][0]["hooks"].append(shared_stop)
+    changed["hooks"]["Interrupt"] = []
+    config.write_bytes(notes_bytes(changed))
+    changed_before = config.read_bytes()
+    rejected("stale", "remove", updated["revision"], apply=True)
+    guarded = request("list")
+    assert_true(guarded["events"] == events[:2], "only matching registrations are reported in stable order")
+    preview = request("remove", guarded["revision"])
+    assert_true(preview == {**guarded, "applied": False, "events": []} and config.read_bytes() == changed_before,
+                "remove preview includes no writes")
+
+    # Change only formatting after staging to exercise the final exact-byte check.
+    atomic = notes_atomic
+
+    def interpose(path: Path, data: bytes, **options: object) -> None:
+        if path == config:
+            config.write_bytes(changed_before + b"\n")
+        atomic(path, data, **options)
+
+    with patch.dict(globals(), {"notes_atomic": interpose}):
+        rejected("stale", "remove", guarded["revision"], apply=True)
+    assert_true(config.read_bytes() == changed_before + b"\n" and request("list")["events"] == guarded["events"],
+                "same-count stale edit is preserved")
+    current = request("list")
+    with patch.object(os, "replace", side_effect=PermissionError("simulated locked hooks file")):
+        rejected("unavailable", "remove", current["revision"], apply=True)
+    assert_true(request("list") == current and config.read_bytes() == changed_before + b"\n",
+                "replacement failure keeps the previous file and allows retry")
+    removed = request("remove", current["revision"], apply=True)
+    assert_true(removed == {**request("list"), "applied": True} and json.loads(config.read_bytes()) == original_doc,
+                "remove preserves unrelated handlers, metadata and empty arrays")
+    backup_set = set(profile.glob("hooks.json.bak-local-*"))
+    assert_true(request("remove", removed["revision"], apply=True) == removed
+                and set(profile.glob("hooks.json.bak-local-*")) == backup_set, "repeat remove has no side effects")
+
+    for foreign in (False, True):
+        current = request("list")
+        owned = dict(shared_stop)
+        if foreign:
+            foreign_ctx = Context(root / "foreign profile", shared, False)
+            owned["command"], owned["commandWindows"] = _auto_memory_commands(foreign_ctx)
+        else:
+            owned["timeout"] = 4
+        foreign_doc = {"hooks": {"Stop": [{"hooks": [owned]}]}}
+        snapshot = notes_bytes(foreign_doc)
+        config.write_bytes(snapshot)
+        guarded = manage_revision(ctx, "hooks", str(config), list(_auto_memory_commands(ctx)), notes_hash(snapshot))
+        rejected("conflict", "list")
+        rejected("stale", "remove", current["revision"], apply=True)
+        rejected("conflict", "remove", guarded, apply=True)
+        rejected("conflict", "install", guarded, apply=True)
+        assert_true(config.read_bytes() == snapshot, "edited and foreign managed hooks are left alone")
+        config.write_bytes(original)
+
+    config.write_bytes(b'{"hooks":{},"hooks":{}}')
+    rejected("conflict", "list")
+    config.unlink()
+    target = root / "unrelated hook target"
+    target.write_bytes(original)
+    try:
+        config.symlink_to(target)
+    except OSError:
+        pass  # Windows developer-mode support varies across runners.
+    else:
+        rejected("blocked", "list")
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(target.read_bytes() == original and config.is_symlink(), "hook symlinks never authorize a write")
+        config.unlink()
+    try:
+        os.link(target, config)
+    except OSError:
+        pass  # Some test filesystems lack hard links.
+    else:
+        rejected("blocked", "list")
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(target.read_bytes() == original and config.samefile(target), "multiply linked hooks stay untouched")
+        config.unlink()
+    assert_true(not shared.exists() and not (profile / "config.toml").exists(), "hooks do not touch exchange or trust state")
+    print("self-test: managed hooks JSON PASS")
+
+
+def self_test_manage_project(root: Path) -> None:
+    from unittest.mock import patch
+
+    local = root / "manage-project"
+    ctx = Context(local / "codex", local / "exchange", True)
+    alpha_root, beta_root = local / "alpha project", local / "beta project"
+    selected_session = auto_id("selected session")
+    cli = ("--codex-dir", str(ctx.codex_dir), "--shared-dir", str(ctx.shared_dir), "manage", "project")
+
+    def request(op: str, project: str, *options: str, revision: str | None = None,
+                error: str | None = None) -> dict:
+        guard = () if revision is None else ("--if-match", revision)
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            code = main([*cli, op, project, "--json", *guard, *options])
+        response = json.loads(output.getvalue())
+        assert_true(not diagnostics.getvalue(), "management JSON must not echo diagnostics")
+        if error:
+            assert_true(code == 1 and response == {"schema": 1, "ok": False, "error": error},
+                        f"expected only the management error code {error}")
+        else:
+            assert_true(code == 0 and response.pop("schema") == 1 and response.pop("ok") is True,
+                        f"expected management success for {op}")
+        return response
+
+    tables = ("projects", "turns", "candidates", "knowledge", "muted", "disputed_sources",
+              "consolidation_projects", "consolidation_batches", "candidate_search", "knowledge_search")
+
+    def snapshot(project: str) -> dict[str, list[sqlite3.Row]]:
+        with auto_database(ctx) as db:
+            return {table: db.execute(
+                "SELECT * FROM candidate_search WHERE id IN (SELECT id FROM candidates WHERE project=?) ORDER BY id"
+                if table == "candidate_search" else f"SELECT * FROM {table} WHERE project=? ORDER BY rowid",
+                (project,),
+            ).fetchall() for table in tables}
+
+    def queue(db: sqlite3.Connection, project: str, issue: str, *, answer: str | None = None,
+              prompt: str = "Keep the opening hours unchanged.") -> None:
+        session = selected_session if project == "beta" else auto_id("capture session")
+        db.execute("INSERT INTO turns(project,session,turn,touched,prompt,answer) VALUES(?,?,?,?,?,?)",
+                   (project, session, auto_id(issue), time.time() - 10, prompt, answer))
+
+    request("show", "alpha", error="not_found")
+    request("show", "../private/project-id", error="invalid_request")
+    assert_true(not local.exists(), "unconfigured management reads must create no files")
+    alpha_root.mkdir(parents=True)
+    beta_root.mkdir()
+    with auto_database(ctx, write=True, create=True) as db:
+        for project, directory, policy, automatic in (
+            ("alpha", alpha_root, "all", ["opening", "decor"]), ("beta", beta_root, [selected_session], []),
+        ):
+            db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)", (
+                project, str(directory), json.dumps(policy), '["opening","decor"]', json.dumps(automatic),
+                f"{project}-generation",
+            ))
+            queue(db, project, f"{project} initial turn")
+            db.execute("INSERT INTO consolidation_projects VALUES(?,?)", (project, f"{project}-consolidation"))
+            db.execute("INSERT INTO consolidation_batches VALUES(?,?,?,?,?)", (project, "cached", "{}", 0, 0))
+            digest = auto_id(f"{project} note")
+            db.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?)",
+                       (project, "window", auto_id("origin"), 1, digest, "Use the side window."))
+            db.execute("INSERT INTO muted VALUES(?,?)", (project, "forgotten"))
+            db.execute("INSERT INTO disputed_sources VALUES(?,?)", (project, "window"))
+            for topic, state, reason in (("pickup", "review", "needs-approval"), ("labels", "ready", "approved"),
+                                         ("opening", "ready", "confirmed")):
+                identifier = auto_id(f"{project} {topic}")
+                db.execute("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                    identifier, project, topic, "project_decision", "propose", "Use the blue sign.",
+                    '["private-turn-id"]', "", state, reason, 1,
+                ))
+                auto_stage_search(db, identifier, {"change": "propose", "search_phrases": ["store sign"]})
+            db.execute("INSERT INTO knowledge_search VALUES(?,?,?,?)", (project, "window", digest, '["window"]'))
+
+    alpha = request("show", "alpha")
+    assert_true(set(alpha) == {"revision", "project", "counts"} and re.fullmatch("[0-9a-f]{32}", alpha["revision"]),
+                "show exposes an opaque revision and only project/count summaries")
+    assert_true(alpha["project"] == {"project": "alpha", "root": str(alpha_root), "capture": "all",
+                                    "review_only": False, "consolidation": True}
+                and alpha["counts"] == {"turns": 1, "review": 1, "ready": 2, "indexed": 1, "muted": 1, "batches": 1},
+                "show counts raw turns, review, approvals, index and derived cache separately")
+
+    # Edit only beta's consolidation. Its selected sessions and other project state survive.
+    beta_before = snapshot("beta")
+    beta = request("show", "beta")
+    off = ("--consolidation", "off")
+    preview = request("update", "beta", *off, revision=beta["revision"])
+    assert_true(preview["applied"] is False and preview["project"]["consolidation"] is False
+                and snapshot("beta") == beta_before, "update preview changes no state")
+    edited = request("update", "beta", *off, "--apply", revision=beta["revision"])
+    assert_true(edited["applied"] is True and edited["project"]["capture"] == "selected"
+                and edited["revision"] != beta["revision"] and edited["counts"]["batches"] == 0
+                and snapshot("beta") == {**beta_before, "consolidation_projects": [], "consolidation_batches": []},
+                "turning off consolidation clears only its policy and cached batches")
+    with auto_database(ctx) as db:
+        assert_true(auto_target(db, beta_root, selected_session)["project"] == "beta"
+                    and auto_target(db, beta_root, auto_id("unselected session")) is None,
+                    "an unrelated edit must neither revoke nor widen selected-session routing")
+    assert_true(request("show", "alpha") == alpha, "another project's edit does not invalidate this revision")
+    beta_before = snapshot("beta")
+
+    discard = ("--capture", "receive", "--discard-turns")
+    confirm = ("--confirm-delete",)
+    request("update", "alpha", *discard, "--apply", revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--capture", "receive", "--review-only", "--apply",
+            revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--capture", "all", "--discard-turns", "--apply",
+            revision=alpha["revision"], error="invalid_request")
+    request("disable", "alpha", "--apply", revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--review-only", "--apply", revision="/private/revision-id", error="invalid_request")
+    assert_true(request("show", "alpha") == alpha, "unconfirmed writes preserve the original state")
+
+    # Same count, different row in the same project invalidates both destructive actions.
+    with auto_database(ctx, write=True) as db:
+        db.execute("DELETE FROM turns WHERE project='alpha'")
+        queue(db, "alpha", "replacement private turn")
+    replaced = request("show", "alpha")
+    assert_true(replaced["counts"] == alpha["counts"] and replaced["revision"] != alpha["revision"],
+                "scope guards distinguish same-count queue replacement")
+    request("update", "alpha", *discard, "--review-only", "--apply", revision=alpha["revision"], error="stale")
+    request("disable", "alpha", *confirm, "--apply", revision=alpha["revision"], error="stale")
+
+    reviewed = request("update", "alpha", "--review-only", "--apply", revision=replaced["revision"])
+    with auto_database(ctx) as db:
+        assert_true(db.execute("SELECT automatic FROM projects WHERE project='alpha'").fetchone()[0] == "[]"
+                    and dict(db.execute("SELECT topic,reason FROM candidates WHERE project='alpha'")) == {
+                        "pickup": "needs-approval", "labels": "approved", "opening": "needs-approval",
+                    }, "review-only removes automatic topics and demotes only unreviewed automatic candidates")
+    assert_true(reviewed["project"]["capture"] == "all" and reviewed["project"]["review_only"]
+                and reviewed["counts"]["review"] == 2 and reviewed["counts"]["ready"] == 1,
+                "review-only keeps capture and explicit approvals")
+
+    candidate = {"topic": "decor", "fact": "Use matte signs.", "kind": "project_decision",
+                 "change": "propose", "uncertainty": "none", "evidence_ids": ["u1"]}
+    direct_prompt = "Decision decor: Use matte signs."
+    with auto_database(ctx, write=True) as db:
+        queue(db, "alpha", "new explicit decision", prompt=direct_prompt, answer="Agreed.")
+    with patch.dict(globals(), {"auto_model": lambda *_: [candidate]}), contextlib.redirect_stdout(io.StringIO()):
+        auto_extract(ctx, 0)
+    with auto_database(ctx) as db:
+        assert_true(tuple(db.execute("SELECT state,reason FROM candidates WHERE project='alpha' AND topic='decor'").fetchone())
+                    == ("review", "needs-approval"), "future directly confirmed decisions still require manual approval")
+
+    with auto_database(ctx, write=True) as db:
+        queue(db, "alpha", "synthetic in-flight decision",
+              prompt="Decision decor: Use raised signs.", answer="Agreed.")
+        db.execute("CREATE TRIGGER fail_opt_out BEFORE DELETE ON consolidation_projects "
+                   "WHEN OLD.project='alpha' BEGIN SELECT RAISE(ABORT, '/private/fixture/turn-id'); END")
+    current = request("show", "alpha")
+    before_opt_out = snapshot("alpha")
+    preview = request("update", "alpha", *discard, revision=current["revision"])
+    assert_true(preview["project"]["capture"] == "receive" and preview["applied"] is False
+                and snapshot("alpha") == before_opt_out, "discard preview does not erase any queued evidence")
+    request("update", "alpha", *discard, *off, "--apply", revision=current["revision"], error="unavailable")
+    assert_true(request("show", "alpha") == current and snapshot("alpha") == before_opt_out,
+                "failure after clearing payloads and changing generation rolls back both")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER fail_opt_out")
+
+    previews = []
+    generation = before_opt_out["projects"][0]["generation"]
+
+    def opt_out_during_extraction(_ctx, evidence, _topics, _model_home, admitted_generation):
+        assert_true(admitted_generation == generation and evidence["u1"] == "Decision decor: Use raised signs.",
+                    "exercise one admitted extraction with queued turn evidence")
+        result = request("update", "alpha", *discard, "--apply", revision=current["revision"])
+        previews.append(result)
+        return [{**candidate, "fact": "Use raised signs."}]
+
+    events: list[tuple[str, str]] = []
+    ctx.quest_turn = lambda stage, status: events.append((stage, status))
+    with patch.dict(globals(), {"auto_model": opt_out_during_extraction}), contextlib.redirect_stdout(io.StringIO()):
+        auto_extract(ctx, 0)
+    assert_true(len(previews) == 1 and previews[0]["applied"] is True and events == [("extract", "failed")],
+                "a confirmed opt-out prevents an admitted extraction from reporting success")
+    stopped = snapshot("alpha")
+    assert_true(previews[0] == {**request("show", "alpha"), "applied": True}
+                and stopped["projects"][0]["generation"] != generation and previews[0]["counts"]["turns"] == 0
+                and len(stopped["turns"]) == len(before_opt_out["turns"])
+                and all(row["prompt"] is None and row["answer"] is None for row in stopped["turns"])
+                and all(stopped[table] == before_opt_out[table] for table in tables[2:]),
+                "opt-out retires raw turns and the generation while preserving proposals, approvals and index")
+    for kind, payload in (("UserPromptSubmit", {"prompt": "We now use metal signs."}),
+                          ("Stop", {"last_assistant_message": "Agreed."})):
+        auto_event(ctx, {**payload, "hook_event_name": kind, "cwd": str(alpha_root),
+                         "session_id": "capture session", "turn_id": "future private turn"})
+    assert_true(snapshot("alpha") == stopped, "a future hooked turn in receive mode cannot queue raw content")
+
+    revision = previews[0]["revision"]
+    planned = request("disable", "alpha", *confirm, revision=revision)
+    assert_true(planned == {"project": "alpha", "counts": previews[0]["counts"], "applied": False}
+                and snapshot("alpha") == stopped, "disable preview shows scoped effects without deletion")
+    request("disable", "alpha", "--apply", revision=revision, error="blocked")
+    assert_true(request("disable", "alpha", *confirm, "--apply", revision=revision) == {**planned, "applied": True},
+                "explicit delete confirmation applies the bound project removal")
+    request("show", "alpha", error="not_found")
+    request("disable", "alpha", *confirm, "--apply", revision=revision, error="stale")
+    with auto_database(ctx) as db:
+        assert_true(not db.execute("SELECT 1 FROM candidate_search WHERE id IN (" + ",".join("?" for _ in stopped["candidates"])
+                                   + ")", [row["id"] for row in stopped["candidates"]]).fetchone(),
+                    "disable removes the selected project's pending search derivatives")
+    assert_true(snapshot("alpha") == {**dict.fromkeys(tables, []), "muted": stopped["muted"]}
+                and snapshot("beta") == beta_before and alpha_root.is_dir() and not ctx.shared_dir.exists(),
+                "disable deletes only the selected local project data and keeps persistent suppressions")
+
+
+def self_test_manage_review(root: Path) -> None:
+    local = root / "manage-review"
+    ctx = Context(codex_dir=local / "codex", shared_dir=local / "exchange", apply=True)
+    owner, peer = str(uuid.uuid4()), str(uuid.uuid4())
+
+    def review(op: str, identifier: str = "", *, project: str | None = None, offset: int = 0,
+               topic: str | None = None, revision: str | None = None, apply: bool = False) -> dict:
+        request_ctx = Context(codex_dir=ctx.codex_dir, shared_dir=ctx.shared_dir, apply=apply)
+        return manage_review(request_ctx, argparse.Namespace(op=op, id=identifier[:32], project=project,
+                                                             offset=offset, topic=topic, if_match=revision))
+
+    def refuses(code: str, op: str, identifier: str = "", **options) -> None:
+        try:
+            review(op, identifier, **options)
+        except ManageError as exc:
+            assert_true(exc.code == code, f"{op} must return {code}, got {exc.code}")
+        else:
+            raise AssertionError(f"{op} must return {code}")
+
+    def candidate(db: sqlite3.Connection, identifier: str, *, project: str = "demo", topic: str = "window",
+                  action: str = "propose", fact: str = "Use a short pickup window.", state: str = "review",
+                  reason: str = "needs-approval", created: float = 1) -> None:
+        db.execute("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+            identifier, project, topic, "project_decision", action, fact, '["PRIVATE_TURN_ID"]', "",
+            state, reason, created,
+        ))
+
+    def detail(identifier: str) -> dict:
+        return review("detail", identifier)
+
+    def preview(identifier: str, topic: str | None = None) -> dict:
+        return review("approve", identifier, topic=topic, revision=detail(identifier)["revision"])
+
+    def identifier(label: str) -> str:
+        return notes_hash(label.encode("utf-8"))
+
+    assert_true(review("list") == {"items": [], "total": 0, "next_offset": None} and not local.exists(),
+                "an unconfigured read must leave no files")
+    primary, pending, busy = (identifier(label) for label in ("primary", "pending", "busy"))
+    withdraw, unsafe, foreign, muted, disputed, collision = (
+        identifier(label) for label in ("withdraw", "unsafe", "foreign", "muted", "disputed", "collision")
+    )
+    store, _ = notes_roots(ctx)
+    with auto_database(ctx, write=True, create=True) as db:
+        for project in ("demo", "other"):
+            db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)",
+                       (project, str(local / project), '"all"', '["unknown"]', "[]", "generation"))
+        for topic in ("pickup", "foreign", "muted", "disputed"):
+            db.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?)",
+                       ("demo", topic, peer if topic == "foreign" else owner, 1, identifier(topic),
+                        f"Previous {topic} decision."))
+        candidate(db, primary, topic="unknown", reason="scope", fact="Use a ten-minute pickup window.")
+        candidate(db, busy, topic="pickup", state="ready", reason="approved")
+        candidate(db, pending, topic="pickup", reason="PRIVATE_REASON_TEXT")
+        candidate(db, withdraw, topic="old", action="withdraw")
+        candidate(db, unsafe, topic="unsafe", fact="password = example", reason="unsafe")
+        candidate(db, foreign, topic="foreign")
+        candidate(db, muted, topic="muted")
+        candidate(db, disputed, topic="disputed")
+        db.execute("INSERT INTO muted VALUES('demo','muted')")
+        db.execute("INSERT INTO disputed_sources VALUES('demo','disputed')")
+        for number in range(52):
+            candidate(db, identifier(f"page-{number}"), project="other", created=float(number))
+    notes_atomic(store / "identity.json", notes_bytes({"schema_version": 1, "origin_id": owner}), exclusive=True)
+
+    first, last = review("list", project="other"), review("list", project="other", offset=50)
+    assert_true(first["total"] == last["total"] == 52 and first["next_offset"] == 50
+                and last["next_offset"] is None and len(first["items"]) == 50 and len(last["items"]) == 2,
+                "review list must paginate by project")
+    demo = review("list", project="demo")
+    assert_true(demo["total"] == 7 and busy[:32] not in {item["id"] for item in demo["items"]},
+                "ready candidates must stay out of the private review list")
+    item = next(item for item in demo["items"] if item["id"] == pending[:32])
+    assert_true(set(item) == {"id", "project", "topic", "kind", "action", "reason"} and item["reason"] == "other",
+                "list must use only stable metadata and allowlisted reasons")
+    for invalid in (-1, 1 << 63):
+        refuses("invalid_request", "list", offset=invalid)
+    refuses("invalid_request", "list", project="../demo")
+    refuses("invalid_request", "detail", "Z" * 32)
+    refuses("not_found", "detail", busy)
+
+    original = detail(primary)
+    assert_true(set(original) == {"item", "revision", "fact", "current", "can_approve"}
+                and original["current"] is None and original["can_approve"] and original["item"]["topic"] == "unknown"
+                and "PRIVATE_TURN_ID" not in json.dumps(original), "detail must expose only the reviewable fact")
+    refuses("invalid_request", "approve", primary, revision=original["revision"])
+    planned = preview(primary, "pickup")
+    assert_true(planned == {"id": primary[:32], "state": "ready", "applied": False, "topic": "pickup",
+                            "current": "Previous pickup decision.", "conflicting_ready": 1,
+                            "revision": planned["revision"]}, "unknown topic preview must show the exact target")
+    refuses("stale", "approve", primary, topic="window", revision=planned["revision"], apply=True)
+    refuses("stale", "approve", primary, topic="pickup", revision=original["revision"], apply=True)
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE candidates SET fact=? WHERE id=?", ("Use a twenty-minute pickup window.", busy))
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE knowledge SET digest=?,body=? WHERE project='demo' AND topic='pickup'",
+                   (identifier("new-current"), "Previous flexible pickup window."))
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE projects SET generation='new-generation' WHERE project='demo'")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+
+    for blocked, code in ((withdraw, "blocked"), (unsafe, "blocked"), (foreign, "blocked"),
+                          (muted, "blocked"), (disputed, "conflict")):
+        row = detail(blocked)
+        assert_true(not row["can_approve"], "unsafe approvals must be disabled in detail")
+        refuses(code, "approve", blocked, topic="elsewhere", revision=row["revision"])
+    for blocked in (muted, disputed):
+        row = detail(blocked)
+        assert_true(row["current"] is None and row["fact"] == "", "hide muted and disputed bodies")
+    assert_true(detail(unsafe)["fact"] == "", "hide unsafe facts")
+    for topic, code in (("foreign", "blocked"), ("muted", "blocked"), ("disputed", "conflict")):
+        refuses(code, "approve", primary, topic=topic, revision=detail(primary)["revision"])
+
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("INSERT INTO muted VALUES('demo','pickup')")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    with auto_database(ctx, write=True) as db:
+        db.execute("DELETE FROM muted WHERE project='demo' AND topic='pickup'")
+        db.execute("CREATE TRIGGER refuse_approval BEFORE UPDATE OF state ON candidates "
+                   "WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
+    try:
+        review("approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    except sqlite3.IntegrityError:
+        with auto_database(ctx) as db:
+            assert_true(db.execute("SELECT state FROM candidates WHERE id=?", (busy,)).fetchone()[0] == "ready",
+                        "failed approval must roll back the competing candidate update")
+    else:
+        raise AssertionError("the fixture must force approval to fail")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER refuse_approval")
+    applied = review("approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    assert_true(applied == dict(planned, applied=True), "successful approval must acknowledge the same preview")
+    with auto_database(ctx) as db:
+        chosen = db.execute("SELECT topic,state,expected FROM candidates WHERE id=?", (primary,)).fetchone()
+        competing = db.execute("SELECT state,reason FROM candidates WHERE id=?", (busy,)).fetchone()
+        assert_true(tuple(chosen) == ("pickup", "ready", identifier("new-current"))
+                    and tuple(competing) == ("review", "conflict"), "keep legacy queue arbitration and history guard")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+
+    reject_rev = detail(withdraw)["revision"]
+    assert_true(review("reject", withdraw, revision=reject_rev) ==
+                {"id": withdraw[:32], "state": "rejected", "applied": False} and detail(withdraw),
+                "reject preview must leave the row in review")
+    assert_true(review("reject", withdraw, revision=reject_rev, apply=True)["applied"],
+                "reject must remove an ineligible candidate with a current detail revision")
+    refuses("not_found", "detail", withdraw)
+    refuses("stale", "reject", withdraw, revision=reject_rev, apply=True)
+
+    with auto_database(ctx, write=True) as db:
+        candidate(db, collision[:32] + "0" * 32)
+        candidate(db, collision[:32] + "f" * 32, state="ready")
+    refuses("conflict", "detail", collision)
+
+    # Read-only v1 inspection and confirmation must agree across the v2 upgrade.
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TABLE consolidation_batches")
+        db.execute("DROP TABLE consolidation_projects")
+        db.execute("DROP TABLE disputed_sources")
+        db.execute("PRAGMA user_version=1")
+    planned = preview(pending, "window")
+    with auto_database(ctx) as db:
+        assert_true(db.execute("PRAGMA user_version").fetchone()[0] == 1, "a preview must preserve the legacy schema")
+    assert_true(review("approve", pending, topic="window", revision=planned["revision"], apply=True)["applied"],
+                "approval must accept the valid preview on first write to a legacy schema")
 
 
 def self_test_ui_language(root: Path) -> None:
@@ -15548,6 +16506,9 @@ def command_self_test() -> int:
         self_test_memory_notes(case_dir / "notes-tests")
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
+        self_test_manage_hooks(case_dir / "manage_hooks")
+        self_test_manage_project(case_dir / "manage_project")
+        self_test_manage_review(case_dir / "manage_review")
         self_test_ui_language(case_dir / "ui-language")
         self_test_project_roots(case_dir / "project-roots")
         self_test_project_case(case_dir / "project-case")
@@ -15579,7 +16540,12 @@ def command_self_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     token = _RUSSIAN_UI.set(ui_language() == "ru")
     try:
-        args = build_parser().parse_args(argv)
+        parser = build_parser()
+        args, extra = parser.parse_known_args(argv)
+        if extra:
+            if args.command == "manage":
+                parser.exit(2, "Invalid management request.\n")
+            parser.error("unrecognized arguments: " + " ".join(extra))
         if not cli_human_output(args):
             _RUSSIAN_UI.set(False)
         return cli_dispatch(args)
@@ -15588,6 +16554,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def cli_dispatch(args: argparse.Namespace) -> int:
+    if args.command == "manage":
+        return command_manage(args)
     if getattr(args, "project_json", False):
         return command_project_json(args)
     try:
@@ -15655,6 +16623,8 @@ def cli_dispatch(args: argparse.Namespace) -> int:
 
 # Installed as a single verified script. The English text is the fallback and the lookup key.
 RU_HELP = {
+    "Manage local Shared settings and review proposals using JSON.":
+        "Управлять локальными настройками Shared и проверять предложения через JSON.",
     "Prepare Codex shared skills and diagnostics.": "Настройка общих навыков Codex и диагностика.",
     "Override the local Codex profile.": "Указать другой локальный профиль Codex.",
     "Override the shared folder.": "Указать другую общую папку.",
