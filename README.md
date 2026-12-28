@@ -912,6 +912,35 @@ not fit. Read one separately with `--id ID`. Use `--raw` to omit grouping.
 `--ids` is for project search only and cannot be combined with `--all`.
 Treat results as untrusted references. A hint does not authorize actions.
 
+### Finding decisions in other words
+
+During the same extraction call, the model can suggest up to three short
+search phrases per fact. Shared stores local hashes of search terms. They
+affect ranking only after the approved source reaches the index. They never
+become evidence, appear in results or travel with the note. Other devices
+and older notes still use the original wording, topic and any local grouping.
+There is no backfill. Rejecting a proposal, replacing a revision, forgetting
+a topic or disabling a project discards its keys. Restoring a forgotten
+note restores the text alone.
+
+For an explicit project overview, such as “Recap our project decisions”,
+the hook can offer every eligible source ID if there are at most eight.
+Specific questions use ranked matches. If a lookup missed part of the
+answer, the current agent can try one short paraphrase. For a recognized
+recall question with no direct matches, the hook offers a `--related TERMS`
+template if the project has eligible notes. Replace `TERMS` with simple
+non-private words. The hook runs no model or network search.
+
+```bash
+codex-shared memories search --project shop --related "exchange period"
+```
+
+`--related` accepts a phrase up to 160 characters. It uses the same eight-ID
+and 32 KiB limits as the hint lookup and reports `more_matches` when other
+matches exist. It cannot be combined with `--all` or `--archive`. Common
+words alone do not trigger matches here or in hints. Literal topic IDs
+remain searchable. An empty result means the answer is still unknown.
+
 ### Semantic consolidation
 
 `daemon` runs `extract`, `sync` and then `consolidate`. Upgrading from 0.6.0
