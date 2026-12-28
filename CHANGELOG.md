@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.1
+
+- A project hint offers one search for up to eight matching topic IDs.
+  The new `--ids` option returns complete records within 32 KiB and lists
+  unavailable or oversized entries. Single-topic `--id` searches still work.
+- If the managed launcher is missing or changed, the hint uses explicit
+  interpreter, script and profile paths to avoid selecting a different installation.
+- The worker skips extraction for clear requests to recall earlier decisions.
+  Mixed requests, corrections and unfamiliar phrasing still go through extraction.
+- Quest reports `ended` after Shared validates the result and commits it
+  locally. Rejected results and failed commits report `failed`.
+
+Upgrade from 0.9.0 with the usual installer. The memory database and Quest v1
+feed require no migration.
+
 ## 0.9.0
 
 - Managed installations publish an optional private local feed for Quest v1.
