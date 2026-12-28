@@ -3299,7 +3299,7 @@ def _auto_run_observed(command: list[str], options: dict, request: bytes, stage:
                             self.emit("started")
                             self.timer = loop.call_later(AUTO_TURN_HEARTBEAT, self.heartbeat)
                         elif kind in ("turn.completed", "turn.failed"):
-                            event = "ended" if kind == "turn.completed" else "failed"
+                            event = "completed" if kind == "turn.completed" else "failed"
                             self.finish(event if self.active else "unknown")
                 except Exception:
                     self.finish("unknown")
@@ -3594,6 +3594,26 @@ def auto_batch(db: sqlite3.Connection, project: str, session: str, topics: list[
     return rows, evidence
 
 
+@contextlib.contextmanager
+def auto_quest_result(ctx: Context, stage: str) -> Iterable[Callable[[], None]]:
+    """Report the result of the current observed turn after validation and persistence."""
+    result = "failed"
+
+    def persisted() -> None:
+        nonlocal result
+        result = "ended"
+
+    try:
+        yield persisted
+    except KeyboardInterrupt:
+        result = "interrupted"
+        raise
+    finally:
+        if ctx.quest_turn is not None:
+            with contextlib.suppress(Exception):
+                ctx.quest_turn(stage, result)
+
+
 def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> None:
     with auto_database(ctx, write=ctx.apply) as db:
         if db is None:
@@ -3618,33 +3638,39 @@ def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> Non
             rows, evidence = auto_batch(db, project, session, topics)
         if not rows:
             continue
-        try:
-            # Never hold the local queue or note lock during inference.
-            candidates = auto_model(ctx, evidence, topics, model_home, cfg["generation"])
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            attempts = max(r["attempts"] for r in rows)
-            minutes = AUTO_RETRY_MINUTES[min(attempts, len(AUTO_RETRY_MINUTES) - 1)]
-            retry = time.time() + 60 * minutes
+        with auto_quest_result(ctx, "extract") as persisted:
+            try:
+                # Never hold the local queue or note lock during inference.
+                candidates = auto_model(ctx, evidence, topics, model_home, cfg["generation"])
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                attempts = max(r["attempts"] for r in rows)
+                minutes = AUTO_RETRY_MINUTES[min(attempts, len(AUTO_RETRY_MINUTES) - 1)]
+                retry = time.time() + 60 * minutes
+                with auto_database(ctx, write=True) as db:
+                    if db is None:
+                        raise ValueError("Memory extraction database unavailable") from None
+                    db.executemany("UPDATE turns SET retry=?,attempts=attempts+1 WHERE project=? AND session=? "
+                                   "AND turn=? AND touched=? AND answer IS NOT NULL",
+                                   [(retry, *key, r["turn"], r["touched"]) for r in rows])
+                ctx.error(f"Extraction failed for {project}; retry in {minutes} minutes: {exc}")
+                continue
             with auto_database(ctx, write=True) as db:
-                db.executemany("UPDATE turns SET retry=?,attempts=attempts+1 WHERE project=? AND session=? "
-                               "AND turn=? AND touched=? AND answer IS NOT NULL",
-                               [(retry, *key, r["turn"], r["touched"]) for r in rows])
-            ctx.error(f"Extraction failed for {project}; retry in {minutes} minutes: {exc}")
-            continue
-        with auto_database(ctx, write=True) as db:
-            active = db.execute("SELECT generation FROM projects WHERE project=?", (project,)).fetchone()
-            if not active or active[0] != cfg["generation"]:
-                continue
-            fresh, _ = auto_batch(db, project, session, topics)
-            if fresh != rows or db.execute(
-                "SELECT 1 FROM turns WHERE project=? AND session=? AND prompt IS NOT NULL "
-                "AND touched>?", (*key, time.time() - idle)
-            ).fetchone():
-                continue
-            for candidate in candidates:
-                auto_suggest(db, cfg, evidence, rows, candidate)
-            db.executemany("UPDATE turns SET prompt=NULL,answer=NULL WHERE project=? AND session=? AND turn=?",
-                           [(*key, row["turn"]) for row in rows])
+                if db is None:
+                    raise ValueError("Memory extraction database unavailable")
+                active = db.execute("SELECT generation FROM projects WHERE project=?", (project,)).fetchone()
+                if not active or active[0] != cfg["generation"]:
+                    continue
+                fresh, _ = auto_batch(db, project, session, topics)
+                if fresh != rows or db.execute(
+                    "SELECT 1 FROM turns WHERE project=? AND session=? AND prompt IS NOT NULL "
+                    "AND touched>?", (*key, time.time() - idle)
+                ).fetchone():
+                    continue
+                for candidate in candidates:
+                    auto_suggest(db, cfg, evidence, rows, candidate)
+                db.executemany("UPDATE turns SET prompt=NULL,answer=NULL WHERE project=? AND session=? AND turn=?",
+                               [(*key, row["turn"]) for row in rows])
+            persisted()
 
 
 def auto_review(ctx: Context, args: argparse.Namespace) -> None:
@@ -4177,29 +4203,31 @@ def auto_consolidate(ctx: Context, project: str | None, model_home: Path | None,
             if daemon and calls >= 4:
                 return
             calls += 1
-            try:
-                data = auto_infer(ctx, auto_source_payload(rows), AUTO_CONSOLIDATION_SCHEMA,
-                                  AUTO_CONSOLIDATION_PROMPT, stage="consolidate",
-                                  model_home=model_home, generation=generation)
-                if data is None:
-                    break
-                groups = auto_parse_groups(data, rows)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                attempts = cache[key]["attempts"] if key in cache else 0
-                minutes = AUTO_RETRY_MINUTES[min(attempts, len(AUTO_RETRY_MINUTES) - 1)]
+            with auto_quest_result(ctx, "consolidate") as persisted:
+                try:
+                    data = auto_infer(ctx, auto_source_payload(rows), AUTO_CONSOLIDATION_SCHEMA,
+                                      AUTO_CONSOLIDATION_PROMPT, stage="consolidate",
+                                      model_home=model_home, generation=generation)
+                    if data is None:
+                        break
+                    groups = auto_parse_groups(data, rows)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    attempts = cache[key]["attempts"] if key in cache else 0
+                    minutes = AUTO_RETRY_MINUTES[min(attempts, len(AUTO_RETRY_MINUTES) - 1)]
+                    with auto_database(ctx, write=True) as db:
+                        if auto_consolidation_projects(db).get(name) != generation:
+                            break
+                        db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,NULL,?,?)",
+                                   (name, key, attempts + 1, time.time() + minutes * 60))
+                    ctx.error(f"Consolidation failed for {name}; sources remain searchable. Retry in {minutes} minutes: {exc}")
+                    continue
                 with auto_database(ctx, write=True) as db:
                     if auto_consolidation_projects(db).get(name) != generation:
+                        ctx.info(f"Discarded stale consolidation for {name}; sources or permissions changed")
                         break
-                    db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,NULL,?,?)",
-                               (name, key, attempts + 1, time.time() + minutes * 60))
-                ctx.error(f"Consolidation failed for {name}; sources remain searchable. Retry in {minutes} minutes: {exc}")
-                continue
-            with auto_database(ctx, write=True) as db:
-                if auto_consolidation_projects(db).get(name) != generation:
-                    ctx.info(f"Discarded stale consolidation for {name}; sources or permissions changed")
-                    break
-                db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,?,0,0)",
-                           (name, key, json.dumps(groups, ensure_ascii=False)))
+                    db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,?,0,0)",
+                               (name, key, json.dumps(groups, ensure_ascii=False)))
+                persisted()
             conflicts = sum(g["relation"] == "conflict" for g in groups)
             ctx.info(f"consolidated {name} sources={len(rows)} groups={len(groups)} conflicts={conflicts}")
 
@@ -7853,6 +7881,7 @@ class QuestActivity:
     def __init__(self, registration: QuestRegistration):
         self.registration = registration
         self.source = quest_initial("running")["sources"]["shared"]
+        self.pending: tuple[str, int] | None = None
         self.memory: dict | None = None
         self.lock = threading.Lock()
         self.changed = threading.Event()
@@ -7886,13 +7915,15 @@ class QuestActivity:
     def turn(self, stage: str, event: str) -> None:
         if stage not in ("extract", "consolidate"):
             return
-        now = time.time_ns() // 1_000_000
         with self.lock:
+            now = time.time_ns() // 1_000_000
             source = self.source
             last = source["last"]
             if now < source["observed_at_ms"]:
+                self.pending = None
                 state, last = "unknown", None
             elif event == "started":
+                self.pending = None
                 state = stage
             elif event == "heartbeat":
                 if source["state"] != stage:
@@ -7900,10 +7931,25 @@ class QuestActivity:
                 source["observed_at_ms"] = now
                 self.changed.set()
                 return
-            elif source["state"] == stage and event in ("ended", "failed", "interrupted"):
+            elif event == "completed" and source["state"] == stage:
+                # The CLI turn is over. Keep the interval private until the worker
+                # validates its response and exits the persistence transaction.
+                self.pending = (stage, source["since_ms"])
+                state = "idle"
+            elif event in ("ended", "failed", "interrupted"):
+                if self.pending is not None and self.pending[0] == stage:
+                    source["last"] = dict(activity=stage, result=event,
+                                          started_ms=self.pending[1], ended_ms=source["since_ms"])
+                    source["observed_at_ms"] = now
+                    self.pending = None
+                    self.changed.set()
+                    return
+                if event == "ended" or source["state"] != stage:
+                    return
                 state = "idle"
                 last = dict(activity=stage, result=event, started_ms=source["since_ms"], ended_ms=now)
             else:
+                self.pending = None
                 state = "unknown"
             self.source = dict(state=state, since_ms=now, observed_at_ms=now, last=last)
             self.changed.set()
@@ -7918,7 +7964,8 @@ class QuestActivity:
                 now = time.time_ns() // 1_000_000
                 # Only an open, continuously observed CLI stream can renew a turn.
                 if self.source["state"] in ("idle", "unknown"):
-                    if self.source["since_ms"] > now:
+                    if self.source["observed_at_ms"] > now:
+                        self.pending = None
                         self.source = quest_initial("unknown")["sources"]["shared"]
                     self.source["observed_at_ms"] = now
                 memory = self.memory if self.memory and self.memory["observed_at_ms"] <= now else None

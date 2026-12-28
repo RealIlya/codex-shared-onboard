@@ -205,8 +205,13 @@ the feed. Retry uninstall if the owner is busy or a file is locked.
 In v1, `shared` covers the managed worker only. The Archivist indicates a
 confirmed CLI turn during extraction or semantic consolidation. A timer,
 manual command or archive import cannot start it. Lost observation clears
-activity. The latest interval records its end, without claiming a note was
-saved. Counts show configured projects, nonempty indexed notes, candidates
+activity. When the CLI turn stops, the Archivist goes idle. Shared reports
+`ended` only after it validates the result and the local transaction commits.
+A rejected response, failed commit or unsuccessful CLI exit reports `failed`
+for that observed turn. An empty result can be valid. The interval does
+not certify approval, publication or delivery to another device.
+
+Counts show configured projects, nonempty indexed notes, candidates
 awaiting review and conflicts among those candidates. Unavailable counts
 are unknown. The feed excludes text, paths, credentials, session IDs, native
 jobs and Syncthing activity.

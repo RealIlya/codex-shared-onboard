@@ -40,13 +40,14 @@ def capture(folder, samples, name, condition):
             continue
         status = json.loads(pair["status"])
         if condition(status, status["sources"]["shared"]):
-            target = samples / name
-            target.mkdir()
-            for key, data in pair.items():
-                (target / (key + ".json")).write_bytes(data)
+            if name:
+                target = samples / name
+                target.mkdir()
+                for key, data in pair.items():
+                    (target / (key + ".json")).write_bytes(data)
             return status
         time.sleep(0.03)
-    raise RuntimeError("Missing writer transition: " + name)
+    raise RuntimeError("Missing writer transition: " + (name or "pre-validation idle"))
 
 
 def child(folder, baseline, hold, args):
@@ -73,8 +74,8 @@ def child(folder, baseline, hold, args):
                 lambda s, a: a["state"] == stage and a["observed_at_ms"] > observed)
     time.sleep(hold)
     print(json.dumps({"type": "turn.completed", "usage": PRIVATE}), flush=True)
-    capture(folder, samples, "04-ended" if extract else "06-ended",
-            lambda s, a: a["state"] == "idle" and a["last"] and a["last"]["activity"] == stage)
+    previous = active["sources"]["shared"]["last"]
+    capture(folder, samples, None, lambda s, a: a["state"] == "idle" and a["last"] == previous)
     result = {"candidates": []} if extract else {"groups": [
         dict(relation="single", source_ids=[row["id"]], summary="") for row in request["sources"]]}
     output.write_bytes(json.dumps(result).encode("utf-8"))
@@ -147,6 +148,18 @@ def exercise(root: Path, baseline: float, hold: float) -> None:
             stack.enter_context(patch.object(app, name, return_value=value))
         stack.enter_context(patch.object(app, "auto_sync", return_value=False))
         stack.enter_context(patch.object(asyncio.BaseEventLoop, "subprocess_exec", synthetic))
+        def capture_finished(stage, sample):
+            original_stage = getattr(app, "auto_" + stage)
+
+            def run(*args, **kwargs):
+                original_stage(*args, **kwargs)
+                capture(folder, samples, sample, lambda s, a: a["state"] == "idle" and a["last"]
+                        and (a["last"]["activity"], a["last"]["result"]) == (stage, "ended"))
+
+            stack.enter_context(patch.object(app, "auto_" + stage, run))
+
+        capture_finished("extract", "04-ended")
+        capture_finished("consolidate", "06-ended")
         original_cycle = app.auto_cycle
 
         def one_cycle(cycle, options):

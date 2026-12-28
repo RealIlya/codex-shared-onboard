@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import argparse
 import asyncio
 import contextlib
 import io
@@ -39,12 +40,33 @@ def fake_child(mode: str, argv: list[str]) -> None:
     schema = Path(argv[argv.index("--output-schema") + 1])
     response = Path(argv[argv.index("--output-last-message") + 1])
     assert schema.parent == response.parent == scratch
-    assert json.loads(schema.read_bytes()) == SCHEMA
 
     def emit(kind: str, **fields: object) -> None:
         sys.stdout.buffer.write(json.dumps({"type": kind, **fields}).encode("utf-8") + b"\n")
         sys.stdout.buffer.flush()
 
+    if mode.startswith("pipeline-"):
+        request = json.load(sys.stdin.buffer)
+        extract = "evidence" in request
+        emit("turn.started", item=PRIVATE_SENTINEL)
+        emit("turn.completed", usage=PRIVATE_SENTINEL)
+        if mode == "pipeline-nonzero":
+            sys.exit(73)
+        if extract:
+            result = {"candidates": [
+                dict(kind="project_decision", change="propose", uncertainty="none", topic="timing",
+                     fact="The fixture interval is 137 seconds.", evidence_ids=["u1"])]}
+            if mode == "pipeline-invalid":
+                del result["candidates"][0]["fact"]
+        else:
+            result = {"groups": [dict(relation="single", source_ids=[row["id"]], summary="")
+                                 for row in request["sources"]]}
+            if mode == "pipeline-invalid":
+                result["groups"][1]["source_ids"] = result["groups"][0]["source_ids"]
+        response.write_bytes(json.dumps(result).encode("utf-8"))
+        return
+
+    assert json.loads(schema.read_bytes()) == SCHEMA
     if mode in {"inherited", "timeout-inherited"}:
         gate = str(scratch.parent / "release")
         child = ("import pathlib,sys,time\n"
@@ -145,7 +167,8 @@ class RunObservedTests(unittest.TestCase):
         self.events.append((stage, event, time.monotonic()))
         self.hook(event)
 
-    def invoke(self, mode: str, *, stage: str = "extract", generation: str | None = None) -> bytes | None:
+    @contextlib.contextmanager
+    def synthetic(self, mode: str):
         original = asyncio.BaseEventLoop.subprocess_exec
         popen = subprocess.Popen
 
@@ -166,14 +189,103 @@ class RunObservedTests(unittest.TestCase):
         seam = (patch.object(shared.subprocess, "Popen", side_effect=manual) if mode == "manual"
                 else patch.object(asyncio.BaseEventLoop, "subprocess_exec", synthetic))
         with seam:
+            yield
+
+    def invoke(self, mode: str, *, stage: str = "extract", generation: str | None = None) -> bytes | None:
+        with self.synthetic(mode):
             return shared.auto_infer(self.ctx, PAYLOAD, SCHEMA, "synthetic", stage=stage, generation=generation)
 
     def assert_events(self, *expected: str, stage: str = "extract") -> None:
         self.assertEqual([(name, event) for name, event, _ in self.events], [(stage, event) for event in expected])
 
+    def check_pipeline_result(self, stage: str, failure: str | None) -> None:
+        activity = shared.QuestActivity(None)
+        table = {"extract": "candidates", "consolidate": "consolidation_batches"}[stage]
+        with shared.auto_database(self.ctx, write=True, create=True) as db:
+            db.execute("INSERT INTO projects VALUES('shop',?,'[]',?,'[]','active')",
+                       (str(self.root), json.dumps(["timing"])))
+            db.execute("INSERT INTO consolidation_projects VALUES('shop','active-group')")
+            db.execute("INSERT INTO turns VALUES('shop','session','turn',?,?,?,0,0)",
+                       (time.time() - 1000, "Decision timing: The fixture interval is 137 seconds.", "Recorded."))
+            for topic in ("one", "two"):
+                db.execute("INSERT INTO knowledge VALUES('shop',?,'fixture',1,?,?)",
+                           (topic, shared.notes_hash(topic.encode()), topic))
+            if failure == "commit":
+                db.execute("CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY)")
+                db.execute("CREATE TABLE fixture_child (parent INTEGER REFERENCES fixture_parent(id) "
+                           "DEFERRABLE INITIALLY DEFERRED)")
+                db.execute(f"CREATE TRIGGER fixture_abort AFTER INSERT ON {table} "
+                           "BEGIN INSERT INTO fixture_child VALUES (7); END")
+
+        states = []
+        committed = []
+
+        def observe(event):
+            activity.turn(stage, event)
+            states.append(activity.source.copy())
+            if event == "ended":
+                with shared.auto_database(self.ctx) as db:
+                    committed.append(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+        self.hook = observe
+        mode = failure if failure in ("invalid", "nonzero") else "valid"
+        args = argparse.Namespace(memories_command=stage, model_home=None, idle_seconds=0, project=None)
+        with self.synthetic("pipeline-" + mode), contextlib.redirect_stdout(io.StringIO()):
+            shared.auto_cycle(self.ctx, args)
+
+        outcome = "failed" if failure else "ended"
+        self.assert_events("started", "completed", outcome, stage=stage)
+        self.assertEqual(self.launches, 1)
+        self.assertEqual(states[0]["state"], stage)
+        self.assertEqual(states[1]["state"], "idle")
+        self.assertIsNone(states[1]["last"])
+        self.assertEqual(states[2]["state"], "idle")
+        self.assertEqual(states[2]["last"], dict(activity=stage, result=outcome, started_ms=states[0]["since_ms"],
+                                                 ended_ms=states[1]["since_ms"]))
+        self.assertEqual(committed, [1] if failure is None else [])
+        if failure == "commit":
+            self.assertRegex(self.ctx.errors[0], "FOREIGN KEY constraint failed")
+        elif failure == "invalid":
+            error = ("invalid candidate fields" if stage == "extract" else "repeated or invented a source")
+            self.assertIn(error, self.ctx.errors[0])
+        elif failure == "nonzero":
+            self.assertIn("Memory inference failed", self.ctx.errors[0])
+        else:
+            self.assertEqual(self.ctx.errors, [])
+
+        with shared.auto_database(self.ctx) as db:
+            if stage == "extract":
+                self.assertEqual(db.execute("SELECT count(*) FROM candidates").fetchone()[0], int(failure is None))
+                self.assertEqual(db.execute("SELECT prompt IS NOT NULL FROM turns").fetchone()[0], int(bool(failure)))
+            else:
+                self.assertEqual(db.execute("SELECT count(result) FROM consolidation_batches").fetchone()[0],
+                                 int(failure is None))
+                self.assertEqual(db.execute("SELECT count(*) FROM knowledge").fetchone()[0], 2)
+
+    def test_extract_outcome_after_commit(self):
+        self.check_pipeline_result("extract", None)
+
+    def test_extract_invalid_response(self):
+        self.check_pipeline_result("extract", "invalid")
+
+    def test_extract_commit_failure(self):
+        self.check_pipeline_result("extract", "commit")
+
+    def test_consolidation_outcome_after_commit(self):
+        self.check_pipeline_result("consolidate", None)
+
+    def test_consolidation_invalid_response(self):
+        self.check_pipeline_result("consolidate", "invalid")
+
+    def test_consolidation_commit_failure(self):
+        self.check_pipeline_result("consolidate", "commit")
+
+    def test_late_nonzero_exit(self):
+        self.check_pipeline_result("extract", "nonzero")
+
     def test_fast_consolidation_tracks_both_transitions(self):
         self.assertEqual(self.invoke("fast", stage="consolidate"), RESPONSE)
-        self.assert_events("started", "ended", stage="consolidate")
+        self.assert_events("started", "completed", stage="consolidate")
         self.assertEqual(self.launches, 1)
 
     def test_silent_child_and_manual_path_do_not_animate(self):
@@ -189,13 +301,13 @@ class RunObservedTests(unittest.TestCase):
 
         self.hook = release
         self.assertEqual(self.invoke("active"), RESPONSE)
-        self.assert_events("started", "heartbeat", "ended")
+        self.assert_events("started", "heartbeat", "completed")
         self.assertLess(self.events[1][2] - self.events[0][2], 4)
 
     def test_backpressure_drains_stdout_stderr_and_large_request_concurrently(self):
         with patch.object(shared, "AUTO_MODEL_TIMEOUT", 6):
             self.assertEqual(self.invoke("backpressure"), RESPONSE)
-        self.assert_events("started", "ended")
+        self.assert_events("started", "completed")
 
     def test_invalid_oversized_and_missing_terminal_evidence_clears(self):
         cases = ("malformed", "oversize", "partial", "clean", "invalid", "early-eof", "early-eof-silent")
@@ -216,7 +328,7 @@ class RunObservedTests(unittest.TestCase):
 
         self.hook = broken
         self.assertEqual(self.invoke("callback"), RESPONSE)
-        self.assert_events("started", "ended")
+        self.assert_events("started", "completed")
         self.events.clear()
         with patch.object(shared, "_auto_turn_event", side_effect=RuntimeError(PRIVATE_SENTINEL)):
             self.assertEqual(self.invoke("fast"), RESPONSE)
@@ -292,7 +404,7 @@ class RunObservedTests(unittest.TestCase):
         self.assertEqual(revoked, [True])
         self.assertIsNone(self.invoke("revoke", stage="consolidate", generation="active"))
         self.assertEqual(self.launches, 1)
-        self.assert_events("started", "ended", stage="consolidate")
+        self.assert_events("started", "completed", stage="consolidate")
 
 
 if __name__ == "__main__":
