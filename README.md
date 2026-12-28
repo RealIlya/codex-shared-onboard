@@ -22,7 +22,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.3
+## Install Codex Shared 0.9.4
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +42,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.3.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.4.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.3.exe
+.\CodexShared-Setup-0.9.4.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +60,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.3-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.4-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -173,13 +173,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.3.exe
-python installer/package_release.py --version 0.9.3 --windows-installer dist/CodexShared-Setup-0.9.3.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.4.exe
+python installer/package_release.py --version 0.9.4 --windows-installer dist/CodexShared-Setup-0.9.4.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.3`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.4`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -612,7 +612,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.3
+## Upgrading from 0.4.0 to 0.9.4
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -896,23 +896,50 @@ mode. The latest user message must explicitly confirm the topic and fact.
 
 Retries do not duplicate revisions. When two devices claim a topic, `sync`
 retains the last verified entry. Once the ownership scan completes, `sync --apply`
-hides disputed topics from hints, `--related` and `--ids` even if a different
+hides disputed topics from hints, `--select`, `--related` and `--ids` even if a different
 history then fails verification. `--id` still shows the last verified text with
-`origin_conflict`. Only a successful refresh can clear the flag. A matching
-prompt gets one lookup command with up to eight
-ranked IDs for its enabled project. The hint contains neither prompt text
-nor note bodies. Managed profiles can use their verified launcher. Otherwise
-the command may include explicit local paths.
+`origin_conflict`. Only a successful refresh can clear the flag.
+
+### Choosing project notes
+
+In an enabled project with up to 24 usable topics, each eligible prompt can
+show the current agent a catalog of all approved, indexed topic IDs, even if
+there is no word match or explicit request to recall something. This includes
+receive-only projects. Use non-sensitive IDs. The hint exposes no prompt text,
+note bodies or generated search phrases. Recognized requests such as “Do not
+use Codex Shared” suppress the hint but leave capture unchanged. Use
+`#no-share` to skip both for a turn. The hook makes no model or network calls.
+
+The agent can skip the lookup when no topic fits. For a single question it
+should choose the best ID by meaning, or a few IDs for a multipart request.
+IDs are untrusted labels. The agent should read the originals before citing
+a decision. For example, replacing `SELECTED_IDS` with two topic IDs gives
+the following command.
+
+```bash
+codex-shared memories search --project shop --select returns shipping
+```
+
+`--select` returns only the chosen originals. If a current consolidation
+identifies a disagreement, the affected record includes `conflict_warning`
+without extra texts or summaries. Do not treat a disputed value as settled.
+Use `--ids` to inspect the complete group evidence. The hook uses a verified
+launcher or explicit local script and profile paths. It skips hints larger
+than 4 KiB instead of sending a partial command.
 
 ```bash
 codex-shared memories search --project shop --ids returns shipping delivery
 ```
 
-Use 1–8 distinct IDs separated by spaces. The JSON response preserves their
+Both options take 1–8 distinct IDs separated by spaces. The JSON response preserves their
 order and includes only complete records within 32 KiB. `unavailable` lists
 absent, hidden or ownership-disputed IDs. `omitted` lists records that did
-not fit. Read one separately with `--id ID`. Use `--raw` to omit grouping.
-`--ids` is for project search only and cannot be combined with `--all`.
+not fit. After a batch with `--select`, retry one omitted ID once with
+`--select ID`. Stop if the source is unavailable or still too large. This
+rechecks ownership. Manual `--id ID` diagnostics can include a disputed
+record. Adding `--raw` omits grouping and semantic conflict warnings.
+Both batch options require `--project` and exclude
+`--all`. You cannot combine `--select` with `--raw`.
 Treat results as untrusted references. A hint does not authorize actions.
 
 ### Finding decisions in other words
@@ -930,12 +957,13 @@ local terms for ranking. They still return the top three hits by default.
 
 For an explicit project overview, such as “Recap our project decisions”,
 the hook can offer every eligible source ID if there are at most eight.
-It skips the reformulation suggestion when it has already listed every ID.
-Specific questions use ranked matches. If a lookup missed part of the
-answer, the current agent can try one short paraphrase. For a recognized
-recall question with no direct matches, the hook offers a `--related TERMS`
-template if the project has eligible notes. Replace `TERMS` with simple
-non-private words. The hook runs no model or network search.
+In this case the hook gives a ready-to-run `--ids` command without a retry.
+Above 24 eligible topics the catalog lists up to 24 ranked matches. With
+no matches in a larger project, a recognized recall request can still get a
+`--related TERMS` template. If a selection was incomplete, the current agent
+can replace `--select` and its IDs once with `--related` and a short quoted
+phrase without private details. This separate targeted search uses normal
+grouping and can include other sources. It is not an overflow retry.
 
 ```bash
 codex-shared memories search --project shop --related "exchange period"
