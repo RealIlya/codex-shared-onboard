@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.3
+
+- The existing extraction call can suggest short alternative search phrases.
+  Only local term hashes affect ranking, tied to the approved revision. They
+  are never published or displayed as evidence.
+- A project recall hint can suggest one reformulated search with `--related`,
+  including when no direct matches were found. Explicit overview requests
+  can include all eligible source IDs for projects with up to eight notes.
+- Bounded lookups keep the eight-ID and 32 KiB limits. Earlier records,
+  positional search and exact IDs remain available.
+- A verified ownership dispute stays visible as a warning on exact lookup
+  and blocks automatic recall even if another project's missing history
+  interrupts the index refresh.
+
+The optional local search tables work with the existing v2 database.
+Upgrading does not reprocess past conversations or change consent.
+
 ## 0.9.2
 
 - The extractor now asks for each independently confirmed decision in a

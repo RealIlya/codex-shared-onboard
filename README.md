@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-092).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-093).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -22,7 +22,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.2
+## Install Codex Shared 0.9.3
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +42,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.2.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.3.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.2.exe
+.\CodexShared-Setup-0.9.3.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +60,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.2-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.3-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -121,7 +121,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-092).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-093).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -173,13 +173,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.2.exe
-python installer/package_release.py --version 0.9.2 --windows-installer dist/CodexShared-Setup-0.9.2.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.3.exe
+python installer/package_release.py --version 0.9.3 --windows-installer dist/CodexShared-Setup-0.9.3.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.2`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.3`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -612,7 +612,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.2
+## Upgrading from 0.4.0 to 0.9.3
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -895,8 +895,11 @@ mode. The latest user message must explicitly confirm the topic and fact.
   the exact wording after the colon against the original user message.
 
 Retries do not duplicate revisions. When two devices claim a topic, `sync`
-retains its last verified entry, reports the conflict and continues exchanging
-other topics. A matching prompt gets one lookup command with up to eight
+retains the last verified entry. Once the ownership scan completes, `sync --apply`
+hides disputed topics from hints, `--related` and `--ids` even if a different
+history then fails verification. `--id` still shows the last verified text with
+`origin_conflict`. Only a successful refresh can clear the flag. A matching
+prompt gets one lookup command with up to eight
 ranked IDs for its enabled project. The hint contains neither prompt text
 nor note bodies. Managed profiles can use their verified launcher. Otherwise
 the command may include explicit local paths.
@@ -911,6 +914,38 @@ absent, hidden or ownership-disputed IDs. `omitted` lists records that did
 not fit. Read one separately with `--id ID`. Use `--raw` to omit grouping.
 `--ids` is for project search only and cannot be combined with `--all`.
 Treat results as untrusted references. A hint does not authorize actions.
+
+### Finding decisions in other words
+
+During the same extraction call, the model can suggest up to three short
+search phrases per fact. Shared stores local hashes of search terms. They
+affect ranking only after the approved source reaches the index. They never
+become evidence, appear in results or travel with the note. Other devices
+and older notes still use the original wording, topic and any local grouping.
+There is no backfill. Rejecting a proposal, replacing a revision, forgetting
+a topic or disabling a project discards its keys. Restoring a forgotten
+note restores the text alone. Ordinary positional searches also use these
+local terms for ranking. They still return the top three hits by default.
+`--id` and `--ids` look up exact topic IDs.
+
+For an explicit project overview, such as “Recap our project decisions”,
+the hook can offer every eligible source ID if there are at most eight.
+It skips the reformulation suggestion when it has already listed every ID.
+Specific questions use ranked matches. If a lookup missed part of the
+answer, the current agent can try one short paraphrase. For a recognized
+recall question with no direct matches, the hook offers a `--related TERMS`
+template if the project has eligible notes. Replace `TERMS` with simple
+non-private words. The hook runs no model or network search.
+
+```bash
+codex-shared memories search --project shop --related "exchange period"
+```
+
+`--related` accepts a phrase up to 160 characters. It uses the same eight-ID
+and 32 KiB limits as the hint lookup and reports `more_matches` when other
+matches exist. It cannot be combined with `--all` or `--archive`. Common
+words alone do not trigger matches here or in hints. Literal topic IDs
+remain searchable. An empty result means the answer is still unknown.
 
 ### Semantic consolidation
 
