@@ -4077,6 +4077,24 @@ def auto_verify_index(db: sqlite3.Connection, published: dict[str, list[dict]], 
     return disputed
 
 
+def auto_record_disputes(ctx: Context, conflicts: set[str]) -> None:
+    """Commit only newly verified disputes while the caller holds the notes lock."""
+    if not ctx.apply or not conflicts:
+        return
+    with auto_database(ctx, write=True) as db:
+        if db is None:
+            return
+        changed = set()
+        for project, topic in db.execute("SELECT project,topic FROM knowledge"):
+            if notes_key({"project": project, "record_id": topic}) in conflicts:
+                added = db.execute("INSERT INTO disputed_sources VALUES(?,?) ON CONFLICT DO NOTHING",
+                                   (project, topic))
+                if added.rowcount:
+                    changed.add(project)
+        for project in changed:
+            auto_invalidate(db, project)
+
+
 def auto_recover_publication(ctx: Context, store: Path, shared: Path) -> None:
     """Repair a local mirror only when our pre-publication receipt matches the shared bytes."""
     journal = notes_safe_path(auto_root(ctx) / "publishing.json")
@@ -4190,6 +4208,9 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
                 del published[key]
         for key in sorted(conflicts):
             ctx.error(f"Two origins claim record {key}. Keeping its previous index; reconcile the owners.")
+        # The ownership scan completed. An unrelated missing history can still
+        # abort the refresh below. Only a verified refresh may clear disputes.
+        auto_record_disputes(ctx, conflicts)
         combined = notes_merge(own, published)
         for key, entry in notes_all_receipts(notes_history(store)).items():
             if key in conflicts:
@@ -12070,6 +12091,73 @@ def self_test_multi_recall(root: Path) -> None:
     print("self-test: bounded project recall PASS")
 
 
+def self_test_dispute_recovery(root: Path) -> None:
+    """An unrelated missing chain must not hide a verified ownership dispute."""
+    ctx = Context(root / "local", root / "exchange", True)
+    _, shared = notes_roots(ctx)
+
+    def publish(project: str, body: str) -> Path:
+        origin = str(uuid.uuid4())
+        record = notes_revision(origin, project, "sample", body, [])
+        folder = shared / origin
+        notes_atomic(folder / notes_key(record) / "1.json", notes_bytes(record))
+        return folder
+
+    with auto_database(ctx, write=True, create=True) as db:
+        for project in ("alpha", "beta"):
+            db.execute("INSERT INTO projects VALUES(?,?,?, '[]','[]',?)",
+                       (project, str(root / project), '"receive"', project))
+        db.execute("INSERT INTO consolidation_projects VALUES('alpha','initial')")
+    publish("alpha", "Original source.")
+    other = publish("beta", "Unrelated source.")
+
+    def sync(*, apply: bool = True, error: str = "") -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                auto_sync(Context(ctx.codex_dir, ctx.shared_dir, apply), False)
+            except ValueError as exc:
+                if not error or error not in str(exc):
+                    raise
+            else:
+                assert_true(not error, "expected a failed sync")
+
+    sync()
+    with auto_database(ctx) as db:
+        baseline = db.execute("SELECT * FROM knowledge ORDER BY project").fetchall()
+
+    def check(disputed: bool) -> str:
+        with auto_database(ctx) as db:
+            assert_true(db.execute("SELECT * FROM knowledge ORDER BY project").fetchall() == baseline,
+                        "quarantine must preserve both indexed revisions")
+            manual = auto_hits(db, "alpha", "", "sample")[0]
+            assert_true(manual.get("origin_conflict", False) == disputed, "preserve flagged exact lookup")
+            assert_true(bool(auto_lookup_topics(db, "alpha", "original")) != disputed
+                        and bool(auto_lookup_topics(db, "beta", "unrelated")), "only hide the disputed source")
+            assert_true(bool(json.loads(auto_ids_json(db, "alpha", ["sample"], False))["results"]) != disputed,
+                        "a dispute survives reopening the index")
+            return auto_consolidation_projects(db)["alpha"]
+
+    initial = check(False)
+    conflict = publish("alpha", "Competing source.")
+    incomplete = shared / "not-a-valid-origin"
+    incomplete.mkdir()
+    sync(error="Invalid/conflicting publication origin")
+    assert_true(check(False) == initial, "an incomplete ownership scan cannot change the index")
+    incomplete.rmdir()
+    other.rename(root / "missing")
+    sync(apply=False, error="beta/sample")
+    assert_true(check(False) == initial, "preview never commits ownership changes")
+    sync(error="beta/sample")
+    changed = check(True)
+    assert_true(changed != initial, "invalidate affected consolidation after detecting a dispute")
+    conflict.rename(root / "removed")
+    sync(error="beta/sample")
+    assert_true(check(True) == changed, "a failed refresh cannot clear a previous dispute")
+    (root / "missing").rename(other)
+    sync()
+    assert_true(check(False) != changed, "successful verification restores the original digest")
+
+
 def self_test_automatic_memory(root: Path) -> None:
     """Use local fixtures and a mocked reviewer. No model calls or production data."""
     from unittest.mock import patch
@@ -14532,6 +14620,7 @@ def command_self_test() -> int:
               patch(f"{__name__}.auto_infer", side_effect=AssertionError("Unexpected inference in self-test"))):
             self_test_readback(case_dir / "readback")
             self_test_multi_recall(case_dir / "multi-recall")
+            self_test_dispute_recovery(case_dir / "dispute-recovery")
             self_test_automatic_memory(case_dir / "exchange-tests")
             self_test_consolidation(case_dir / "consolidation-tests")
             self_test_migrate_audit(case_dir / "migration-audit-tests")

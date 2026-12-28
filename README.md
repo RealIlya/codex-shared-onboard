@@ -895,8 +895,11 @@ mode. The latest user message must explicitly confirm the topic and fact.
   the exact wording after the colon against the original user message.
 
 Retries do not duplicate revisions. When two devices claim a topic, `sync`
-retains its last verified entry, reports the conflict and continues exchanging
-other topics. A matching prompt gets one lookup command with up to eight
+retains the last verified entry. Once the ownership scan completes, `sync --apply`
+hides disputed topics from hints, `--related` and `--ids` even if a different
+history then fails verification. `--id` still shows the last verified text with
+`origin_conflict`. Only a successful refresh can clear the flag. A matching
+prompt gets one lookup command with up to eight
 ranked IDs for its enabled project. The hint contains neither prompt text
 nor note bodies. Managed profiles can use their verified launcher. Otherwise
 the command may include explicit local paths.
