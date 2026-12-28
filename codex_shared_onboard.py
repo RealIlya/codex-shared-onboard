@@ -3610,6 +3610,72 @@ def auto_quest_result(ctx: Context, stage: str) -> Iterable[Callable[[], None]]:
                 ctx.quest_turn(stage, result)
 
 
+# Positive, whole-request matches only. An assistant reply on its own is not
+# evidence of a user decision. No general question/keyword suppression.
+AUTO_RECALL_QUESTION = re.compile(
+    r"(?:(?:напомни|перечисли|скажи|можешь напомнить|можешь сказать),? )?"
+    r"(?:что|какие решения) мы (?:раньше |ранее |уже |в итоге |в прошлый раз )?"
+    r"(?:решили|приняли|утвердили|согласовали|выбрали)(?: раньше| ранее| в итоге| в прошлый раз)?"
+    r"(?: по (?:этому )?проекту)?"
+    r"|какие решения (?:были )?(?:ранее )?(?:приняты|утверждены|согласованы)(?: ранее| раньше)?"
+    r"|(?:please )?(?:what (?:decisions )?did we (?:previously )?(?:decide|agree on|approve)"
+    r"|(?:(?:could|can) you )?remind me what we (?:previously )?(?:decided|agreed on|approved))"
+    r"(?: earlier| last time| for this project)?"
+)
+# Only neutral field names and complements. Endings alone cannot distinguish
+# labels from corrections, e.g. "цвет рамки" vs. "цвет рамки изменили".
+AUTO_RECALL_FIELD = re.compile(
+    r"(?:название|имя|код|позывной|дата|время|срок|интервал|длительность|цвет|размер|штамп|статус|номер|тип|версия)"
+    r"(?: (?:его |её |ее |их )?(?:проекта|задачи|режима|сервиса|модуля|файла|сцены|маяка|импульсов|"
+    r"обновления|запуска|хранения|доставки|возврата|отчёта|отчета|обложки|рамки|(?:итоговой )?карточки))?"
+    r"(?: в (?:секундах|минутах|часах|днях|неделях|месяцах))?"
+)
+AUTO_RECALL_FORMAT = re.compile(
+    r"кратко|(?:ответь|покажи|перечисли) (?:кратко|списком|по порядку)|не (?:угадывай|выдумывай)"
+    r"|(?:дай|перечисли|укажи) (?:(?:два|три|четыре|пять|шесть|семь|восемь) )?"
+    r"(?:значения|значений|ответа|ответов)(?: по порядку)?"
+    r"|неизвестное обозначь (?:«\?»|\?)|briefly|as a list|do not guess"
+)
+
+
+def auto_readback(prompt: str) -> bool:
+    if not prompt or len(prompt) > 640:
+        return False
+    text = " ".join(prompt.casefold().split())
+    text = re.sub(r"^продолжим (?:работу|проверку|испытания|тестирование|обсуждение)"
+                  r"(?: (?:проекта|режима|модуля|сервиса) «[а-яёa-z]{1,32}»)?"
+                  r"(?: в текущем проекте)?\. ", "", text)
+    question, _, rest = text.partition("?")
+    if not AUTO_RECALL_QUESTION.fullmatch(question.removesuffix(".")):
+        return False
+    if rest.startswith(" мне нужны "):
+        fields, _, rest = rest[len(" мне нужны "):].partition(".")
+        labels = re.split(r", | и ", fields)
+        if not 2 <= len(labels) <= 8 or not all(AUTO_RECALL_FIELD.fullmatch(label) for label in labels):
+            return False
+    rest = rest.strip().removesuffix(".")
+    return not rest or all(AUTO_RECALL_FORMAT.fullmatch(part) for part in re.split(r"[.,] ", rest))
+
+
+def auto_retire_readbacks(ctx: Context, key: tuple[str, str], generation: str,
+                          rows: list[sqlite3.Row], idle: int) -> bool:
+    if not all(not row["attempts"] and auto_readback(row["prompt"]) for row in rows):
+        return False
+    # Retain context for any mixed, partially answered or split session. Recheck
+    # the entire pending set under the same writer lock as the content wipe.
+    with auto_database(ctx, write=True) as db:
+        if db is None or not db.execute("SELECT 1 FROM projects WHERE project=? AND generation=?",
+                                        (key[0], generation)).fetchone():
+            return False
+        pending = db.execute("SELECT rowid,* FROM turns WHERE project=? AND session=? AND prompt IS NOT NULL "
+                             "ORDER BY rowid LIMIT ?", (*key, len(rows) + 1)).fetchall()
+        if pending != rows or any(row["touched"] > time.time() - idle for row in pending):
+            return False
+        db.execute("UPDATE turns SET prompt=NULL,answer=NULL WHERE project=? AND session=? AND prompt IS NOT NULL",
+                   key)
+    return True
+
+
 def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> None:
     with auto_database(ctx, write=ctx.apply) as db:
         if db is None:
@@ -3632,7 +3698,10 @@ def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> Non
                 continue
             topics = [label for label in json.loads(cfg["topics"]) if auto_clean(label, 64)]
             rows, evidence = auto_batch(db, project, session, topics)
-        if not rows:
+        if not rows or any(row["touched"] > time.time() - idle for row in rows):
+            continue
+        if auto_retire_readbacks(ctx, key, cfg["generation"], rows, idle):
+            ctx.info(f"Skipped extraction for a read-only batch ({len(rows)} turns)")
             continue
         with auto_quest_result(ctx, "extract") as persisted:
             try:
@@ -11475,6 +11544,90 @@ def self_test_auto_model(root: Path) -> None:
             assert_true(_auto_codex_executable([npm], protected) == native.resolve(), "bypass npm batch wrapper safely")
 
 
+def self_test_readback(root: Path) -> None:
+    """Retire only closed, read-only batches. Never discard evidence from mixed sessions."""
+    from unittest.mock import patch
+
+    ctx = Context(root / "local", root / "exchange", True)
+    repo = root / "demo"
+    repo.mkdir(parents=True)
+    question = "Какие решения мы утвердили раньше?"
+    listed = ("Продолжим проверку проекта «Озеро» в текущем проекте. Что мы ранее согласовали? "
+              "Мне нужны название сервиса, срок его хранения в днях и цвет обложки. "
+              "Дай три значения по порядку, неизвестное обозначь «?». Не угадывай.")
+    english = "What did we previously decide?"
+    for request in ("Можешь напомнить, что мы решили?", "Что мы решили в прошлый раз?",
+                    "Напомни, какие решения мы приняли по проекту?", "What did we decide last time?",
+                    "Can you remind me what we agreed on?", listed.split(" Дай")[0],
+                    listed.split(" Дай")[0] + " Ответь списком.", listed.split(" Дай")[0] + " Кратко."):
+        assert_true(auto_readback(request), "plain recall does not require a specific output format")
+    for change in ("срок продлили", "штамп отменили", "название поменяли", "цвет рамки изменили",
+                   "название удалённого сервиса", "срок годового хранения", "срок продлённого хранения"):
+        assert_true(not auto_readback(listed.replace("цвет обложки", change)), "retain changes within a list")
+    with auto_database(ctx, write=True, create=True) as db:
+        db.execute("INSERT INTO projects VALUES(?,?,?, '[]','[]','test')",
+                   ("demo", str(repo.resolve()), '"all"'))
+        db.execute("INSERT INTO knowledge VALUES('demo','prior','owner',1,'digest','Решения проекта')")
+
+    def submit(session: str, prompt: str, answer: str = "Unknown.", turn: str = "t") -> dict:
+        info = dict(session_id=session, turn_id=turn, cwd=str(repo))
+        hint = auto_event(ctx, dict(info, hook_event_name="UserPromptSubmit", prompt=prompt))
+        if answer:
+            auto_event(ctx, dict(info, hook_event_name="Stop", last_assistant_message=answer))
+        return hint
+
+    hint = submit("read", question)
+    assert_true("--ids" in hint["hookSpecificOutput"]["additionalContext"], "retain recall before skipping")
+    submit("list", listed, "?, 24, ?")
+    submit("other", english, "I could not confirm a value.")
+    submit("multiple", "Напомни, что мы решили?", turn="one")
+    submit("multiple", "What did we agree on?", turn="two")
+    key = "demo", auto_id("read")
+    with auto_database(ctx) as db:
+        rows, _ = auto_batch(db, *key, [])
+    assert_true(not auto_retire_readbacks(ctx, key, "test", rows, 600), "recheck idle inside the write transaction")
+    assert_true(not auto_retire_readbacks(ctx, key, "old", rows, 0), "reject stale generation")
+    with patch(f"{__name__}.auto_model", side_effect=AssertionError("pure readback triggered inference")):
+        with contextlib.redirect_stdout(io.StringIO()):
+            auto_extract(Context(ctx.codex_dir, ctx.shared_dir, False), 0)
+            auto_extract(ctx, 600)
+            with auto_database(ctx) as db:
+                assert_true(db.execute("SELECT count(prompt) FROM turns").fetchone()[0] == 5,
+                            "preview and inactivity window preserve pending turns")
+            auto_extract(ctx, 0)
+            submit("read", question)
+            auto_extract(ctx, 0)
+    with auto_database(ctx) as db:
+        stats = db.execute("SELECT count(*),count(prompt),count(answer) FROM turns").fetchone()
+        assert_true(tuple(stats) == (5, 0, 0), "retain only deduplication markers")
+
+    mixed = (question + " Новый срок 45 дней.", "Что мы решили, если теперь лимит 7 дней?",
+             "Какой вариант согласовали? Выбрали зелёный.", "Correction window: the period is 12 days.",
+             "What did we decide? Use the new default.", "Что мы решили? Мне нужны название и срок 30 дней.",
+             "Какие решения мы утвердили раньше? Не забудь, режим отменили.", "Решение app: оставляем старую версию.",
+             "Мы решили использовать SQLite, верно?", "What did we decide about the now deprecated API?",
+             "Неизвестный формат", listed.replace("цвет обложки", "цвет обложки синий"))
+    for prompt in mixed:
+        assert_true(not auto_readback(prompt), "uncertain, corrective or mixed input must go to normal extraction")
+    submit("mixed", question, turn="one")
+    submit("mixed", mixed[0], turn="two")
+    submit("question", mixed[1])
+    submit("correction", mixed[3])
+    submit("unknown", mixed[-2])
+    submit("partial", question, turn="one")
+    submit("partial", "Update in progress", answer="", turn="two")
+    submit("retry", question)
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE turns SET attempts=1 WHERE session=?", (auto_id("retry"),))
+    with patch(f"{__name__}.auto_model", return_value=[]) as model, contextlib.redirect_stdout(io.StringIO()):
+        auto_extract(ctx, 0)
+    seen = [call.args[1] for call in model.call_args_list]
+    assert_true(len(seen) == 6 and any(e["u1"] == question and e.get("u2") == mixed[0] for e in seen)
+                and {mixed[1], mixed[3], mixed[-2]}.issubset({e["u1"] for e in seen}),
+                "retain all evidence in mixed batches, incomplete sessions and retries")
+    print("self-test: pure readback filtering PASS")
+
+
 def self_test_multi_recall(root: Path) -> None:
     """Exercise the command the hook actually emits, including custom profiles."""
     from unittest.mock import patch
@@ -13985,6 +14138,7 @@ def command_self_test() -> int:
         with (patch(f"{__name__}.native_app_server", side_effect=AssertionError("Unexpected service in self-test")),
               patch(f"{__name__}.auto_model", side_effect=AssertionError("Unexpected extraction in self-test")),
               patch(f"{__name__}.auto_infer", side_effect=AssertionError("Unexpected inference in self-test"))):
+            self_test_readback(case_dir / "readback")
             self_test_multi_recall(case_dir / "multi-recall")
             self_test_automatic_memory(case_dir / "exchange-tests")
             self_test_consolidation(case_dir / "consolidation-tests")

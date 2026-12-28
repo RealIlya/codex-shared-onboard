@@ -852,6 +852,16 @@ and `--shared-dir` before `memories` on every command on that device.
 
 ### Review and automatic publication
 
+Shared skips an extraction call when the entire pending session fits in
+one batch of answered requests that only ask to recall earlier decisions,
+such as “What did we decide last time?”. This conservative check recognizes
+a small set of English and Russian phrases. A question mark alone is never
+enough. Mixed requests, corrections, unfamiliar wording, incomplete batches
+and retries stay on the normal extraction path. Lookup hints still work.
+After the idle window, Shared clears the skipped text locally and keeps
+only the usual deduplication markers. The worker reports the skipped count
+without logging questions or answers.
+
 After 10 minutes of inactivity (`--idle-seconds`), the worker extracts up to
 three proposals per batch. Model errors trigger a five-minute retry delay,
 increasing to 12 hours on repeated failures. Approved notes continue to sync.
