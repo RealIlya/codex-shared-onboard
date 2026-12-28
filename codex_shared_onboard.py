@@ -115,6 +115,8 @@ MEMORIES_HELP_EPILOG = """Memory sharing commands:
 
   Opt-in automatic exchange (separate from whole-directory copies)
     1. project enable NAME --root PATH (--session ID | --all-sessions | --receive-only) [--apply]
+       project list --json
+       project create NAME --root ABSOLUTE_PATH [--capture] --json [--apply]
     2. hooks install [--apply]  (review and trust in Codex)
     3. daemon [--native [--no-native-wake]] [--once] [--apply]
        Run extraction, exchange and consolidation. With --native, also start a
@@ -2556,7 +2558,7 @@ def auto_root(ctx: Context) -> Path:
 
 @contextlib.contextmanager
 def auto_database(ctx: Context, *, write: bool = False, create: bool = False,
-                  migrating: bool = False) -> Iterable[sqlite3.Connection | None]:
+                  migrating: bool = False, timeout: float = 1) -> Iterable[sqlite3.Connection | None]:
     """Never create a database for an unconfigured hook or a read-only preview."""
     root = auto_root(ctx)
     if not migrating:
@@ -2577,7 +2579,7 @@ def auto_database(ctx: Context, *, write: bool = False, create: bool = False,
         raise ValueError("Refusing to write during preview")
     mode = "rwc" if create else ("rw" if write else "ro")
     uri = path.as_uri() + "?mode=" + mode
-    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA foreign_keys=ON")
@@ -2663,8 +2665,8 @@ def auto_project(ctx: Context, args: argparse.Namespace) -> None:
         auto_project_insert(ctx, db, values, args.no_consolidation)
 
 
-def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
-    path = notes_safe_path(args.root.expanduser())
+def auto_project_path(ctx: Context, directory: Path) -> Path:
+    path = notes_safe_path(directory)
     root = local_path_identity(path)
     if not path.is_dir() or root == Path(root.anchor) or root == local_path_identity(Path.home()):
         raise ValueError("Specify an existing project directory, not a drive or home directory")
@@ -2672,6 +2674,11 @@ def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) ->
         safe = local_path_identity(notes_safe_path(protected))
         if root.is_relative_to(safe) or safe.is_relative_to(root):
             raise ValueError("Project and Codex/shared directories must not overlap")
+    return path
+
+
+def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
+    path = auto_project_path(ctx, args.root.expanduser())
     sessions = "receive" if args.receive_only else ("all" if args.all_sessions else sorted({auto_id(s) for s in args.session}))
     automatic = sorted({auto_slug(t) for t in args.auto_topic})
     topics = sorted({auto_slug(t) for t in args.topic} | set(automatic))
@@ -2686,6 +2693,10 @@ def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) ->
             ctx.warn("Codex can include global AGENTS instructions. Use --model-home on daemon or extract "
                      "with a separate signed-in profile to omit them.")
     return values
+
+
+class ProjectRequestError(ValueError):
+    """Only fixed, non-sensitive protocol codes may be returned to the caller."""
 
 
 def auto_project_alias(path: Path) -> Path:
@@ -2727,13 +2738,17 @@ def auto_project_overlap(long: Path, short: Path, stored: Path) -> bool:
                for a, b, c in zip(long.parts, short.parts, stored.parts))
 
 
-def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...]) -> bool:
+def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...], *, create_only: bool = False) -> bool:
     project = values[0]
+    if create_only and db is not None and db.execute("SELECT 1 FROM projects WHERE project=?", (project,)).fetchone():
+        raise ProjectRequestError("duplicate_project")
     long, short = auto_project_spellings(Path(values[1]))
     for row in db.execute("SELECT * FROM projects") if db is not None else ():
-        if tuple(row)[:5] == values:
+        if not create_only and tuple(row)[:5] == values:
             return True
         if project == row["project"] or auto_project_overlap(long, short, Path(row["root"])):
+            if create_only:
+                raise ProjectRequestError("root_overlap")
             raise ValueError("Project or root already enabled. Disable before changing capture scope.")
     return False
 
@@ -2744,6 +2759,84 @@ def auto_project_insert(ctx: Context, db: sqlite3.Connection | None, values: tup
         db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)", (*values, uuid.uuid4().hex))
     if json.loads(values[2]) != "receive" and not no_consolidation:
         auto_set_consolidation(ctx, db, values[0], True)
+
+
+def auto_project_summary(row: sqlite3.Row, policies: dict[str, str]) -> dict:
+    sessions = json.loads(row["sessions"])
+    automatic = json.loads(row["automatic"])
+    if isinstance(sessions, list) and sessions and all(notes_digest(s) for s in sessions):
+        sessions = "selected"
+    elif sessions not in ("receive", "all"):
+        raise ValueError("Invalid capture policy")
+    if (not notes_slug(row["project"]) or not Path(row["root"]).is_absolute()
+            or not isinstance(automatic, list) or not all(notes_slug(t) for t in automatic)):
+        raise ValueError("Invalid project registration")
+    return {"project": row["project"], "root": row["root"], "capture": sessions,
+            "review_only": not automatic, "consolidation": row["project"] in policies}
+
+
+def auto_registration_root(ctx: Context, path: Path) -> Path:
+    if (not path.is_absolute() or ".." in path.parts or path.anchor == "//"
+            or any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in str(path))
+            or (is_windows() and any(part.endswith((" ", ".")) or ":" in part for part in path.parts[1:]))):
+        raise ProjectRequestError("invalid_root")
+    try:
+        quest_require_local(path)
+        root = local_path_identity(auto_project_path(ctx, path))
+        if os.path.normcase(root.drive) != os.path.normcase(path.drive):
+            raise ValueError("Ambiguous drive mapping")
+        return root
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ProjectRequestError("invalid_root") from exc
+
+
+def auto_project_request(ctx: Context, args: argparse.Namespace) -> dict:
+    # Count matching registrations only. Codex owns hook trust and execution.
+    hooks = None
+    with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+        hooks = auto_hook_count(ctx)
+    if args.project_action == "list":
+        with auto_database(ctx) as db:
+            policies = auto_consolidation_projects(db)
+            rows = db.execute("SELECT project,root,sessions,automatic FROM projects ORDER BY project") if db else ()
+            return {"hooks": hooks, "projects": [auto_project_summary(row, policies) for row in rows]}
+
+    if not notes_slug(args.project):
+        raise ProjectRequestError("invalid_project")
+    if len(args.root) != 1:
+        raise ProjectRequestError("invalid_root")
+    root = auto_registration_root(ctx, args.root[0])
+    capture = "all" if args.capture else "receive"
+    values = (args.project, str(root), json.dumps(capture), "[]", "[]")
+    # Both checks and INSERT share the same BEGIN IMMEDIATE, even on a fresh profile.
+    # Never call the idempotent enable path: it can change an existing policy.
+    # Allow another first writer to finish its durable commit on slow disks.
+    # Keep the shorter wait for interactive hooks and previews.
+    with auto_database(ctx, write=ctx.apply, create=ctx.apply, timeout=5 if ctx.apply else 1) as db:
+        if ctx.apply and auto_registration_root(ctx, args.root[0]) != root:
+            raise ProjectRequestError("invalid_root")
+        auto_project_exists(db, values, create_only=True)
+        auto_project_insert(ctx, db, values, no_consolidation=True)
+        result = {"project": args.project, "root": str(root), "capture": capture,
+                  "review_only": True, "consolidation": False}
+        if ctx.apply:
+            row = db.execute("SELECT * FROM projects WHERE project=?", (args.project,)).fetchone()
+            if (not row or tuple(row)[:5] != values
+                    or auto_project_summary(row, auto_consolidation_projects(db)) != result):
+                raise ValueError("Project creation did not preserve the requested policy")
+    return {"hooks": hooks, "project": result, "created": ctx.apply}
+
+
+def command_project_json(args: argparse.Namespace) -> int:
+    # Include receipt/profile errors in the protocol. Do not echo paths on failure.
+    try:
+        response = {"schema": 1, "ok": True, **auto_project_request(setup_context(args), args)}
+    except ProjectRequestError as exc:
+        response = {"schema": 1, "ok": False, "error": str(exc)}
+    except (*AUTO_ERRORS, RuntimeError, TypeError):
+        response = {"schema": 1, "ok": False, "error": "unavailable"}
+    print(json.dumps(response, ensure_ascii=True, separators=(",", ":")))
+    return 0 if response["ok"] else 1
 
 
 def auto_target(db: sqlite3.Connection, cwd: Path, session: str) -> sqlite3.Row | None:
@@ -4746,7 +4839,19 @@ def add_auto_parsers(commands: argparse._SubParsersAction) -> None:
     mutating(hook)
     project = commands.add_parser("project", help="Choose local project roots, allowed sessions and topic policy.")
     actions = project.add_subparsers(dest="project_action", required=True)
-    actions.add_parser("list", help="List enabled project roots and capture scopes.")
+    listing = actions.add_parser("list", allow_abbrev=False, help="List enabled project roots and capture scopes.")
+    listing.add_argument("--json", action="store_true", dest="project_json",
+                         help="Report local policy and matching hook registrations as JSON.")
+    create = actions.add_parser("create", allow_abbrev=False, help="Register a new local project only (JSON).",
+                                description="Receive only by default. With --capture, new eligible messages in all "
+                                            "chats under this root may go to the default Codex provider. "
+                                            "Proposals require manual review. No automatic topics or consolidation.")
+    create.add_argument("project", help="Stable lowercase slug shared by all devices.")
+    create.add_argument("--root", required=True, action="append", type=Path,
+                        help="One existing absolute local project directory.")
+    create.add_argument("--capture", action="store_true", help="Allow new eligible turns in all project chats.")
+    create.add_argument("--json", action="store_true", required=True, dest="project_json", help="Use JSON v1.")
+    mutating(create)
     policy = actions.add_parser("consolidation", help="Allow or stop local semantic grouping of published notes.")
     policy.add_argument("project")
     policy.add_argument("mode", choices=["on", "off"], help="Turning off also removes the local summaries.")
@@ -11628,6 +11733,117 @@ def self_test_project_roots(root: Path) -> None:
     print("self-test: project root identity PASS")
 
 
+def self_test_project_json(root: Path) -> None:
+    """Check the public CLI against a private profile, without enabling real hooks or workers."""
+    from unittest.mock import patch
+
+    ctx = Context(root / "profile", root / "exchange", True)
+    source = root / "Первый проект & test"
+    target = root / "capture"
+    third = root / "legacy"
+    for folder in (source, target, third):
+        folder.mkdir(parents=True)
+    cli = ["--codex-dir", str(ctx.codex_dir), "--shared-dir", str(ctx.shared_dir), "memories", "project"]
+
+    def request(*args: str, error: str = "") -> dict:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = main([*cli, *args, "--json"])
+        assert_true(rc == int(bool(error)) and not err.getvalue() and len(out.getvalue().splitlines()) == 1,
+                    "one JSON response and the agreed exit status")
+        result = json.loads(out.getvalue())
+        if error:
+            assert_true(result == {"schema": 1, "ok": False, "error": error}, "no paths or diagnostics on error")
+        else:
+            assert_true(result["schema"] == 1 and result["ok"] is True, "successful project request")
+        return result
+
+    create = ("create", "example", "--root", str(source))
+    expected = dict(project="example", root=str(source.resolve()), capture="receive",
+                    review_only=True, consolidation=False)
+    assert_true(request("list") == dict(schema=1, ok=True, hooks=0, projects=[]), "empty profile")
+    assert_true(request(*create) == dict(schema=1, ok=True, hooks=0, created=False, project=expected),
+                "receive-only preview")
+    request("create", "Wrong!", "--root", str(source), "--apply", error="invalid_project")
+    request(*create, "--root", str(target), "--apply", error="invalid_root")
+    for path in ("relative", "~", str(source / ".."), str(source / "missing"), str(Path.home()),
+                 source.anchor, str(root), str(Path(__file__).resolve()), str(source) + "\n"):
+        request("create", "example", "--root", path, "--apply", error="invalid_root")
+    if is_windows():
+        request("create", "example", "--root", r"\\invalid\share\project", "--apply", error="invalid_root")
+    assert_true(not ctx.codex_dir.exists() and not ctx.shared_dir.exists(), "preview and invalid requests write nothing")
+    with patch(f"{__name__}.setup_context", side_effect=ValueError("private installation detail")):
+        request("list", error="unavailable")
+    with patch(f"{__name__}.auto_hook_count", side_effect=ValueError("private hook detail")):
+        created = request(*create, "--apply")
+        assert_true(created == dict(schema=1, ok=True, hooks=None, created=True, project=expected),
+                    "unknown hook status cannot invalidate a committed registration")
+    request(*create, "--apply", error="duplicate_project")
+    request(*create, "--capture", "--apply", error="duplicate_project")
+    request("create", "example", "--root", str(target), error="duplicate_project")
+    if is_windows():
+        _, alias = auto_project_spellings(source)
+        request("create", "alias", "--root", str(alias), "--apply", error="root_overlap")
+    child = source / "subdir"
+    child.mkdir()
+    for path in (source, child):
+        request("create", "other", "--root", str(path), "--apply", error="root_overlap")
+    capture = ("create", "writer", "--root", str(target), "--capture")
+    document = {"hooks": {}}
+    edit_auto_hooks(document, *_auto_memory_commands(ctx), install=True)
+    with patch(f"{__name__}.auto_hook_document", return_value=document):
+        registered = request(*capture, "--apply")
+        assert_true(registered["hooks"] == 3 and registered["project"] ==
+                    dict(project="writer", root=str(target.resolve()), capture="all", review_only=True,
+                         consolidation=False), "explicit all-session capture with manual approval")
+        del document["hooks"]["Interrupt"]
+        assert_true(request("list")["hooks"] == 2, "report partial registrations without claiming trust")
+    for folder in (source, target):
+        for session in ("existing-chat", "another-chat"):
+            auto_event(ctx, dict(hook_event_name="UserPromptSubmit", cwd=str(folder), session_id=session,
+                                 turn_id="eligible", prompt="Decision badge: Use blue."))
+            auto_event(ctx, dict(hook_event_name="UserPromptSubmit", cwd=str(folder), session_id=session,
+                                 turn_id="private", prompt="#no-share Skip this."))
+    with auto_database(ctx, write=True) as db:
+        rows = db.execute("SELECT rowid,* FROM turns ORDER BY rowid").fetchall()
+        assert_true(len(rows) == 2 and all(r["project"] == "writer" for r in rows),
+                    "only new eligible turns in all capture chats")
+        cfg = db.execute("SELECT * FROM projects WHERE project='writer'").fetchone()
+        assert_true(cfg["topics"] == cfg["automatic"] == "[]" and not auto_consolidation_projects(db),
+                    "no automatic topics or consolidation")
+        candidate = dict(topic="badge", kind="project_decision", fact="Use blue.", evidence_ids=["u1"],
+                         change="propose", uncertainty="none")
+        auto_suggest(db, cfg, {"u1": rows[-1]["prompt"]}, rows[-1:], candidate)
+        assert_true(db.execute("SELECT state FROM candidates").fetchone()[0] == "review",
+                    "even verbatim decisions need approval")
+        db.execute("CREATE TRIGGER reject_create AFTER INSERT ON projects BEGIN SELECT RAISE(ABORT,'reject'); END")
+    request("create", "legacy", "--root", str(third), "--apply", error="unavailable")
+    assert_true(request("list")["projects"] == [expected, registered["project"]], "failed insert is atomic")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER reject_create")
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = main([*cli, "enable", "legacy", "--root", str(third), "--session", "priv-session",
+                   "--auto-topic", "priv-topic", "--apply"])
+    assert_true(rc == 0, "legacy registration")
+    before = request("list")
+    assert_true(before["projects"][1] == dict(project="legacy", root=str(third), capture="selected",
+                                             review_only=False, consolidation=True),
+                "disclose policy, never session IDs or topic lists")
+    request("create", "legacy", "--root", str(third), "--capture", "--apply", error="duplicate_project")
+    assert_true(request("list") == before and "priv-" not in str(before), "duplicates preserve existing policies")
+    with auto_database(ctx, write=True) as db:
+        db.execute("INSERT INTO consolidation_projects VALUES('writer','already-enabled')")
+    request(*capture, "--apply", error="duplicate_project")
+    with auto_database(ctx) as db:
+        assert_true(auto_consolidation_projects(db)["writer"] == "already-enabled",
+                    "an exact duplicate must not disable or reset existing consolidation")
+    with contextlib.redirect_stdout(io.StringIO()) as text:
+        assert_true(main([*cli, "list"]) == 0 and "scope=1 session(s)" in text.getvalue(), "legacy text list")
+    assert_true(not ctx.shared_dir.exists() and not ctx.memories_dir.exists()
+                and not (ctx.codex_dir / "hooks.json").exists(), "local project registration only")
+    print("self-test: local project JSON PASS")
+
+
 def self_test_auto_hooks(root: Path) -> None:
     from types import SimpleNamespace
 
@@ -14931,6 +15147,7 @@ def command_self_test() -> int:
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
         self_test_project_roots(case_dir / "project-roots")
+        self_test_project_json(case_dir / "project-json")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
         self_test_multi_decision(case_dir / "multi-decision")
@@ -14957,6 +15174,8 @@ def command_self_test() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "project_json", False):
+        return command_project_json(args)
     try:
         ctx = setup_context(args)
     except AUTO_ERRORS as exc:
