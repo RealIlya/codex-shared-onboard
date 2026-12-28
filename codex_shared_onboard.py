@@ -2667,18 +2667,22 @@ def auto_project(ctx: Context, args: argparse.Namespace) -> None:
 
 def auto_project_path(ctx: Context, directory: Path) -> Path:
     path = notes_safe_path(directory)
+    if auto_project_drvfs_short(path):
+        raise ValueError("Use a long Windows folder name on WSL")
     root = local_path_identity(path)
-    if not path.is_dir() or root == Path(root.anchor) or root == local_path_identity(Path.home()):
+    home = local_path_identity(Path.home())
+    if (not path.is_dir() or root == Path(root.anchor)
+            or (len(root.parts) == len(home.parts) and auto_project_overlap(root, root, home))):
         raise ValueError("Specify an existing project directory, not a drive or home directory")
     for protected in (ctx.codex_dir, ctx.shared_dir):
         safe = local_path_identity(notes_safe_path(protected))
-        if root.is_relative_to(safe) or safe.is_relative_to(root):
+        if auto_project_overlap(root, root, safe):
             raise ValueError("Project and Codex/shared directories must not overlap")
     return path
 
 
 def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
-    path = auto_project_path(ctx, args.root.expanduser())
+    path, _ = auto_project_spellings(auto_project_path(ctx, args.root.expanduser()))
     sessions = "receive" if args.receive_only else ("all" if args.all_sessions else sorted({auto_id(s) for s in args.session}))
     automatic = sorted({auto_slug(t) for t in args.auto_topic})
     topics = sorted({auto_slug(t) for t in args.topic} | set(automatic))
@@ -2709,15 +2713,20 @@ def auto_project_alias(path: Path) -> Path:
 
 
 def auto_project_spellings(path: Path) -> tuple[Path, Path]:
-    """Resolve just the supplied local directory, never unrelated or offline registrations."""
+    """Resolve the supplied local directory, never unrelated registrations."""
     if not is_windows():
         return path, path
+    plain = auto_project_alias(path)
     try:
-        quest_require_local(path)
+        quest_require_local(plain)
     except ValueError:
         return path, path  # Keep lexical matching for legacy nonlocal paths.
     import ctypes
-    long = local_path_identity(path)
+    long = path.resolve(strict=True)
+    if plain != path:
+        # Keep the original legacy drive namespace even if resolve dropped
+        # its prefix. It must not gain access via an ordinary drive path.
+        long = Path(str(path)[:4] + str(auto_project_alias(long)))
     if os.path.normcase(long.drive) != os.path.normcase(path.drive):
         raise ValueError("Ambiguous project drive mapping")
     buffer = ctypes.create_unicode_buffer(32768)
@@ -2728,14 +2737,87 @@ def auto_project_spellings(path: Path) -> tuple[Path, Path]:
     return long, short
 
 
+def auto_project_directory(path: Path) -> os.stat_result:
+    """Read a plausible local match from the top down, without traversing redirects."""
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if migrate_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Cannot verify project directory")
+    if not info.st_ino:
+        raise ValueError("Missing directory identity")
+    return info
+
+
+def auto_project_dos_name(name: str) -> bool:
+    return ("~" in name and len(name.partition(".")[0]) <= 8
+            and re.fullmatch(r"[^. ~]{1,6}~[1-9][0-9]{0,5}(?:\.[^. ]{1,3})?", name) is not None)
+
+
+def auto_project_drvfs_short(path: Path) -> bool:
+    """DrvFS can resolve a reused DOS alias but cannot expand it via realpath."""
+    if not sys.platform.startswith("linux") or not any(map(auto_project_dos_name, path.parts)):
+        return False
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        mount, _, details = line.partition(b" - ")
+        if details.startswith(b"drvfs ") or (details.startswith(b"9p ") and b"aname=drvfs" in details):
+            escaped = mount.split()[4]
+            folder = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), escaped))
+            if path.is_relative_to(folder) and any(map(auto_project_dos_name, path.relative_to(folder).parts)):
+                return True
+    return False
+
+
 def auto_project_overlap(long: Path, short: Path, stored: Path) -> bool:
     long, short, stored = auto_project_alias(long), auto_project_alias(short), auto_project_alias(stored)
     if not is_windows():
-        return stored.is_relative_to(long) or long.is_relative_to(stored)
+        if stored.is_relative_to(long) or long.is_relative_to(stored):
+            return True
+        # Linux may be accessing a case-insensitive volume (e.g. /mnt/c).
+        # Only compare plausible aliases, up to the shorter directory.
+        depth = min(len(long.parts), len(stored.parts))
+        possible_short = False
+        for a, b in zip(long.parts, stored.parts):
+            if a.casefold() != b.casefold():
+                if not (auto_project_dos_name(a) or auto_project_dos_name(b)):
+                    return False
+                # A generated alias keeps the leading simple letter/digit.
+                x, y = a.lstrip(" .")[:1], b.lstrip(" .")[:1]
+                if x.isascii() and x.isalnum() and y.isascii() and y.isalnum() and x.lower() != y.lower():
+                    return False
+                possible_short = True
+        left, right = Path(*long.parts[:depth]), Path(*stored.parts[:depth])
+        try:
+            if possible_short and not (auto_project_drvfs_short(left) or auto_project_drvfs_short(right)):
+                return False
+            quest_require_local(left)
+            quest_require_local(right)
+            return os.path.samestat(auto_project_directory(left), auto_project_directory(right))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True  # Unverifiable overlap may block registration but never grants access.
     # Compare the common prefix, including the drive. A legacy path may use
     # 8.3 names for just some components. Use Windows case mapping on each.
     return all(os.path.normcase(c) in (os.path.normcase(a), os.path.normcase(b))
                for a, b, c in zip(long.parts, short.parts, stored.parts))
+
+
+def auto_project_authorized(root: Path, ancestor: Path) -> bool:
+    if not is_windows():
+        return root == ancestor and not auto_project_drvfs_short(root)  # Aliases can only veto a match.
+    # A stored 8.3 name can be reassigned to a different directory. Older
+    # registrations have no historical file ID. Do not silently rebind them.
+    if os.path.normcase(root) != os.path.normcase(ancestor):
+        return False
+    try:
+        quest_require_local(auto_project_alias(ancestor))
+    except ValueError:
+        return root == ancestor  # Preserve legacy nonlocal spelling without new I/O.
+    try:
+        # Case-sensitive NTFS siblings can have identical normcase strings.
+        return os.path.samestat(auto_project_directory(root), auto_project_directory(ancestor))
+    except (OSError, ValueError):
+        return False
 
 
 def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...], *, create_only: bool = False) -> bool:
@@ -2813,7 +2895,7 @@ def auto_project_request(ctx: Context, args: argparse.Namespace) -> dict:
     # Allow another first writer to finish its durable commit on slow disks.
     # Keep the shorter wait for interactive hooks and previews.
     with auto_database(ctx, write=ctx.apply, create=ctx.apply, timeout=5 if ctx.apply else 1) as db:
-        if ctx.apply and auto_registration_root(ctx, args.root[0]) != root:
+        if ctx.apply and str(auto_registration_root(ctx, args.root[0])) != str(root):
             raise ProjectRequestError("invalid_root")
         auto_project_exists(db, values, create_only=True)
         auto_project_insert(ctx, db, values, no_consolidation=True)
@@ -2866,7 +2948,7 @@ def auto_target(db: sqlite3.Connection, cwd: Path, session: str) -> sqlite3.Row 
         if (long / ".git").exists():
             return None
         long = long.parent
-    return match
+    return match if auto_project_authorized(Path(match["root"]), long) else None
 
 
 def auto_clean(value: object, limit: int = 4096) -> bool:
@@ -11672,7 +11754,10 @@ def self_test_native_session(root: Path) -> None:
 
 
 def self_test_project_roots(root: Path) -> None:
-    """Compare both spellings of the active directory without probing stored paths."""
+    """An alias can veto a match without being sufficient to authorize it."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
     repo = root / "Long project parent" / "Project with a long name"
     child = repo / "source files"
     nested = child / "vendor"
@@ -11692,13 +11777,13 @@ def self_test_project_roots(root: Path) -> None:
         assert_true(not auto_project_overlap(repo / "Straße", short / "Straße", repo / "Strasse"),
                     "do not expand Unicode case folds when matching Windows names")
     with auto_database(ctx, write=True, create=True) as db:
-        db.execute("INSERT INTO projects VALUES('first',?,?, '[]','[]','one')", (str(short), sessions))
+        db.execute("INSERT INTO projects VALUES('first',?,?, '[]','[]','one')", (str(repo), sessions))
         for path in (repo, child, short, short / child.name, short.parent / repo.name):
             row = auto_target(db, path, allowed)
             assert_true(row is not None and row["project"] == "first", "honor a selected session via either spelling")
             assert_true(auto_target(db, path, auto_id("other")) is None, "an alias cannot bypass a session restriction")
         assert_true(auto_target(db, nested, allowed) is None, "preserve nested repository boundaries")
-        for path in (repo, repo.parent, child):
+        for path in (repo, repo.parent, child, short, short / child.name):
             try:
                 auto_project_exists(db, ("other", str(path), '"all"', "[]", "[]"))
             except ValueError:
@@ -11710,16 +11795,53 @@ def self_test_project_roots(root: Path) -> None:
             assert_true(auto_target(db, child, key) is None, "no first-match wins on overlapping legacy roots")
         db.execute("DELETE FROM projects WHERE project='second'")
         if short != repo:
-            db.execute("INSERT INTO projects VALUES('alias',?,?,'[]','[]','alias')", (str(repo), '"all"'))
+            db.execute("INSERT INTO projects VALUES('alias',?,?,'[]','[]','alias')", (str(short), '"all"'))
             assert_true(auto_target(db, child, allowed) is None, "ambiguous long/short alias grants no access")
             db.execute("DELETE FROM projects WHERE project='alias'")
+            for spelling in {short, short.parent / repo.name, repo.parent / short.name} - {repo}:
+                db.execute("UPDATE projects SET root=? WHERE project='first'", (str(spelling),))
+                assert_true(auto_project_overlap(*auto_project_spellings(child), spelling)
+                            and auto_target(db, child, allowed) is None and auto_target(db, short, allowed) is None,
+                            "a stored short component may have been reassigned to this directory")
+                assert_true(tuple(db.execute("SELECT root,sessions FROM projects").fetchone()) ==
+                            (str(spelling), sessions), "leave the original path and policy intact")
         if is_windows():
+            # Simulate an NTFS case-sensitive sibling even on ordinary Windows
+            # volumes. Keep the case-only collision but supply two real file IDs.
+            sibling = repo.with_name(repo.name.upper())
+            different = root / "unrelated"
+            different.mkdir()
+            db.execute("UPDATE projects SET root=? WHERE project='first'", (str(sibling),))
+            lstat = Path.lstat
+
+            def lookup(path: Path) -> os.stat_result:
+                return lstat(different if str(path) == str(sibling) else path)
+
+            with patch.object(Path, "lstat", lookup):
+                assert_true(auto_project_overlap(*auto_project_spellings(child), sibling)
+                            and auto_target(db, child, allowed) is None,
+                            "case-insensitive overlap cannot grant access to another file ID")
+            with patch.object(Path, "lstat", lambda path: SimpleNamespace(st_mode=stat.S_IFLNK)
+                              if str(path) == str(sibling) else lstat(path)):
+                assert_true(auto_target(db, child, allowed) is None, "a redirected registration grants no access")
+            for failure in (FileNotFoundError, PermissionError):
+                with patch(f"{__name__}.auto_project_directory", side_effect=failure):
+                    assert_true(auto_target(db, child, allowed) is None, "inaccessible root grants no access")
+            db.execute("UPDATE projects SET root=? WHERE project='first'", (str(different),))
+            with patch(f"{__name__}.auto_project_directory", side_effect=AssertionError("unrelated root probe")):
+                assert_true(auto_target(db, child, allowed) is None, "no lookup outside a potential match")
             for prefix in ("\\\\?\\", "\\\\.\\"):
                 special = Path(prefix + str(repo))
                 db.execute("UPDATE projects SET root=? WHERE project='first'", (str(special),))
                 assert_true(auto_project_overlap(*auto_project_spellings(child), special)
                             and auto_target(db, child, allowed) is None,
                             "legacy namespace blocks duplicates without granting access to other spellings")
+                assert_true(auto_target(db, special, allowed) is not None, "preserve verified namespace access")
+                if short != repo:
+                    special_short = Path(prefix + str(short))
+                    db.execute("UPDATE projects SET root=? WHERE project='first'", (str(special_short),))
+                    assert_true(auto_target(db, special_short, allowed) is None,
+                                "a legacy namespace cannot bypass stored short-name checks")
             assert_true(auto_project_alias(Path(r"\\?\UNC\host\share")) == Path(r"\\?\UNC\host\share"),
                         "never translate UNC names into local project paths")
         db.execute("UPDATE projects SET root=? WHERE project='first'", (str(repo),))
@@ -11731,6 +11853,64 @@ def self_test_project_roots(root: Path) -> None:
         assert_true(not auto_project_exists(db, ("other", str(other), '"all"', "[]", "[]")),
                     "unrelated missing project directories must not block registration")
     print("self-test: project root identity PASS")
+
+
+def self_test_project_case(root: Path) -> None:
+    """Exercise both ext4-style distinct siblings and case-insensitive mounts."""
+    from unittest.mock import patch
+
+    if sys.platform.startswith("linux"):
+        mount = b"12 11 0:5 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\\n"
+        with patch.object(Path, "read_bytes", return_value=mount):
+            assert_true(auto_project_drvfs_short(Path("/mnt/c/ABCDEF~1/src"))
+                        and not auto_project_drvfs_short(Path("/mnt/c/long~name"))
+                        and not auto_project_drvfs_short(Path("/home/me/ABCDEF~1")),
+                        "bound generated DOS names to Windows mounts")
+    ctx = Context(root / "Profile", root / "Shared", True)
+    first, second = root / "Repo", root / "repo"
+    (first / "app").mkdir(parents=True)
+    if not second.exists():
+        second.mkdir()
+    alias = first.samefile(second)
+    if not alias:
+        (second / "app").mkdir()
+        literal = root / "LITERAL~1"
+        literal.mkdir()
+        assert_true(auto_registration_root(ctx, literal) == literal, "allow a literal tilde on case-sensitive Linux")
+    with auto_database(ctx, write=True, create=True) as db:
+        db.execute("INSERT INTO projects VALUES('first',?,?,'[]','[]','one')", (str(first), '"receive"'))
+        for path in (second, second / "app"):
+            expected = alias or is_windows()
+            assert_true(auto_project_overlap(*auto_project_spellings(path), first) == expected
+                        and auto_project_overlap(*auto_project_spellings(first), path) == expected,
+                        "check both directions of a case-variant prefix")
+            if expected:
+                for create in (False, True):
+                    try:
+                        auto_project_exists(db, ("second", str(path), '"all"', "[]", "[]"), create_only=create)
+                    except ValueError as exc:
+                        assert_true(not create or str(exc) == "root_overlap", "JSON collision error")
+                    else:
+                        raise AssertionError("both enable and create must reject an overlapping root")
+            if not alias or not is_windows():
+                assert_true(auto_target(db, path, "s") is None, "never widen hook access by folding case")
+        db.execute("INSERT INTO projects VALUES('second',?,?,'[]','[]','two')", (str(second), '"all"'))
+        for path in (first, second):
+            row = auto_target(db, path / "app", "s")
+            if alias or is_windows():
+                assert_true(row is None, "ambiguous legacy alias must block both policies")
+            else:
+                assert_true(row is not None and row["root"] == str(path), "independent case-sensitive projects")
+    if alias:
+        ctx.shared_dir.mkdir(exist_ok=True)
+        for protected in (ctx.codex_dir, ctx.shared_dir):
+            try:
+                auto_registration_root(ctx, protected.with_name(protected.name.lower()))
+            except ProjectRequestError as exc:
+                assert_true(str(exc) == "invalid_root", "protected alias error")
+            else:
+                raise AssertionError("reject aliases of the profile and shared folder")
+    print(f"self-test: project case aliases={alias} PASS")
 
 
 def self_test_project_json(root: Path) -> None:
@@ -11822,11 +12002,12 @@ def self_test_project_json(root: Path) -> None:
     with auto_database(ctx, write=True) as db:
         db.execute("DROP TRIGGER reject_create")
     with contextlib.redirect_stdout(io.StringIO()):
-        rc = main([*cli, "enable", "legacy", "--root", str(third), "--session", "priv-session",
+        _, legacy_path = auto_project_spellings(third)
+        rc = main([*cli, "enable", "legacy", "--root", str(legacy_path), "--session", "priv-session",
                    "--auto-topic", "priv-topic", "--apply"])
     assert_true(rc == 0, "legacy registration")
     before = request("list")
-    assert_true(before["projects"][1] == dict(project="legacy", root=str(third), capture="selected",
+    assert_true(before["projects"][1] == dict(project="legacy", root=str(third.resolve()), capture="selected",
                                              review_only=False, consolidation=True),
                 "disclose policy, never session IDs or topic lists")
     request("create", "legacy", "--root", str(third), "--capture", "--apply", error="duplicate_project")
@@ -15147,6 +15328,7 @@ def command_self_test() -> int:
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
         self_test_project_roots(case_dir / "project-roots")
+        self_test_project_case(case_dir / "project-case")
         self_test_project_json(case_dir / "project-json")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
