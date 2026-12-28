@@ -862,8 +862,12 @@ After the idle window, Shared clears the skipped text locally and keeps
 only the usual deduplication markers. The worker reports the skipped count
 without logging questions or answers.
 
-After 10 minutes of inactivity (`--idle-seconds`), the worker extracts up to
-three proposals per batch. Model errors trigger a five-minute retry delay,
+After 10 minutes of inactivity (`--idle-seconds`), the worker asks for up to
+eight proposals in one call per batch. It asks the model to keep independent
+decisions separate, even when one approval covers a list or several sentences.
+A decision without a clear topic can still appear as `unknown` for review.
+Check the list for omissions. A valid partial result does not trigger another
+call. Model errors trigger a five-minute retry delay,
 increasing to 12 hours on repeated failures. Approved notes continue to sync.
 Run the stages separately as needed. Check
 each fact, project and topic before approving. Assign a `--topic` for
