@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.5
+
+- List local project policies and matching hook registrations through
+  `memories project list --json`. Register a new local folder with
+  `memories project create`. It defaults to receive-only. Explicit capture
+  requires manual review and leaves consolidation off.
+- Reject duplicate names and overlapping roots inside the registration
+  transaction, including case aliases on WSL Windows mounts. Check directory
+  identity on local Windows matches. Accept a short working path for a long
+  registration. Skip automatic capture and recall for ambiguous matches and
+  legacy stored short names that may have been reassigned. See the guides
+  before reconnecting. Existing data and policies stay intact.
+
 ## 0.9.4
 
 - Eligible prompts in opted-in projects can show a catalog of up to 24
