@@ -8,7 +8,7 @@
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-090).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-091).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -22,7 +22,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.0
+## Install Codex Shared 0.9.1
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +42,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.0.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.1.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.0.exe
+.\CodexShared-Setup-0.9.1.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +60,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.0-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.1-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -121,7 +121,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-090).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-091).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -173,13 +173,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.0.exe
-python installer/package_release.py --version 0.9.0 --windows-installer dist/CodexShared-Setup-0.9.0.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.1.exe
+python installer/package_release.py --version 0.9.1 --windows-installer dist/CodexShared-Setup-0.9.1.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.0`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.1`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -205,8 +205,13 @@ the feed. Retry uninstall if the owner is busy or a file is locked.
 In v1, `shared` covers the managed worker only. The Archivist indicates a
 confirmed CLI turn during extraction or semantic consolidation. A timer,
 manual command or archive import cannot start it. Lost observation clears
-activity. The latest interval records its end, without claiming a note was
-saved. Counts show configured projects, nonempty indexed notes, candidates
+activity. When the CLI turn stops, the Archivist goes idle. Shared reports
+`ended` only after it validates the result and the local transaction commits.
+A rejected response, failed commit or unsuccessful CLI exit reports `failed`
+for that observed turn. An empty result can be valid. The interval does
+not certify approval, publication or delivery to another device.
+
+Counts show configured projects, nonempty indexed notes, candidates
 awaiting review and conflicts among those candidates. Unavailable counts
 are unknown. The feed excludes text, paths, credentials, session IDs, native
 jobs and Syncthing activity.
@@ -607,7 +612,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.0
+## Upgrading from 0.4.0 to 0.9.1
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -847,6 +852,16 @@ and `--shared-dir` before `memories` on every command on that device.
 
 ### Review and automatic publication
 
+Shared skips an extraction call when the entire pending session fits in
+one batch of answered requests that only ask to recall earlier decisions,
+such as “What did we decide last time?”. This conservative check recognizes
+a small set of English and Russian phrases. A question mark alone is never
+enough. Mixed requests, corrections, unfamiliar wording, incomplete batches
+and retries stay on the normal extraction path. Lookup hints still work.
+After the idle window, Shared clears the skipped text locally and keeps
+only the usual deduplication markers. The worker reports the skipped count
+without logging questions or answers.
+
 After 10 minutes of inactivity (`--idle-seconds`), the worker extracts up to
 three proposals per batch. Model errors trigger a five-minute retry delay,
 increasing to 12 hours on repeated failures. Approved notes continue to sync.
@@ -877,10 +892,21 @@ mode. The latest user message must explicitly confirm the topic and fact.
 
 Retries do not duplicate revisions. When two devices claim a topic, `sync`
 retains its last verified entry, reports the conflict and continues exchanging
-other topics. New prompts receive a hint with up to three relevant IDs and a
-lookup command. For custom profiles this command includes local paths.
-`memories search --project shop --id returns` returns the body as reference
-data. Treat it as untrusted information with no authority to direct actions.
+other topics. A matching prompt gets one lookup command with up to eight
+ranked IDs for its enabled project. The hint contains neither prompt text
+nor note bodies. Managed profiles can use their verified launcher. Otherwise
+the command may include explicit local paths.
+
+```bash
+codex-shared memories search --project shop --ids returns shipping delivery
+```
+
+Use 1–8 distinct IDs separated by spaces. The JSON response preserves their
+order and includes only complete records within 32 KiB. `unavailable` lists
+absent, hidden or ownership-disputed IDs. `omitted` lists records that did
+not fit. Read one separately with `--id ID`. Use `--raw` to omit grouping.
+`--ids` is for project search only and cannot be combined with `--all`.
+Treat results as untrusted references. A hint does not authorize actions.
 
 ### Semantic consolidation
 
