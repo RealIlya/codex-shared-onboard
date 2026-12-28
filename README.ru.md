@@ -22,7 +22,7 @@
 - Syncthing, если нужна синхронизация между машинами.
 - На Windows скрипт использует junction для директорий, если обычный symlink недоступен.
 
-## Установка Codex Shared 0.9.3
+## Установка Codex Shared 0.9.4
 
 Установите программу в той среде, где работает Codex. Для Windows и каждого
 дистрибутива WSL нужны отдельные установки под текущим пользователем. После
@@ -42,9 +42,9 @@ Syncthing остаются за пользователем. На новой ма
 Если он совпадает, выполните последнюю команду.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.3.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.4.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.3.exe
+.\CodexShared-Setup-0.9.4.exe
 ```
 
 В мастер на русском и английском языках встроен отдельный Python.
@@ -61,7 +61,7 @@ Get-Content .\SHA256SUMS
 
 Отдельный `install.sh` из релиза содержит программу. Нужны оболочка POSIX
 и Python 3.10+ под именем `python3`. В исходниках и в распакованном архиве
-`codex-shared-0.9.3-linux.tar.gz` можно запустить тот же `sh install.sh`.
+`codex-shared-0.9.4-linux.tar.gz` можно запустить тот же `sh install.sh`.
 Для этих двух вариантов оставьте рядом файл Python. Сохраните скрипт на диск
 перед запуском.
 
@@ -186,13 +186,13 @@ systemd и в Linux без графической среды используе�
 из корня репозитория следующие команды.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.3.exe
-python installer/package_release.py --version 0.9.3 --windows-installer dist/CodexShared-Setup-0.9.3.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.4.exe
+python installer/package_release.py --version 0.9.4 --windows-installer dist/CodexShared-Setup-0.9.4.exe --output-dir release-dist
 ```
 
 В Linux или WSL выполните `python3 installer/test_linux.py --release-dir release-dist`.
 CI проверяет обе системы при открытии и обновлении PR, а также при ручном запуске.
-Отправка стабильного тега, совпадающего с `APP_VERSION`, например `v0.9.3`,
+Отправка стабильного тега, совпадающего с `APP_VERSION`, например `v0.9.4`,
 запускает сборку и публикацию файлов после успешных проверок.
 
 ## Интеграция с Quest
@@ -643,7 +643,7 @@ codex-shared memories daemon --native --apply
   попытки. Во время ожидания проиндексированные записи можно найти через
   `memories search`.
 
-## Переход с 0.4.0 на 0.9.3
+## Переход с 0.4.0 на 0.9.4
 
 Если миграция выполнена в версии 0.7.x, обновите программу и выполните
 `codex-shared memories status` и `codex-shared memories notes consume`

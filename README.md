@@ -22,7 +22,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.3
+## Install Codex Shared 0.9.4
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +42,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.3.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.4.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.3.exe
+.\CodexShared-Setup-0.9.4.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +60,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.3-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.4-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -173,13 +173,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.3.exe
-python installer/package_release.py --version 0.9.3 --windows-installer dist/CodexShared-Setup-0.9.3.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.4.exe
+python installer/package_release.py --version 0.9.4 --windows-installer dist/CodexShared-Setup-0.9.4.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.3`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.4`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -612,7 +612,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.3
+## Upgrading from 0.4.0 to 0.9.4
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`

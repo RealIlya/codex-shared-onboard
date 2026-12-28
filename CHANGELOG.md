@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.4
+
+- Eligible prompts in opted-in projects can show a catalog of up to 24
+  approved topic IDs, including on questions with no matching words in a
+  small project. The current agent can choose by meaning or skip the lookup.
+- Project search with `--select` returns only the chosen originals, with a
+  warning for known conflicting decisions. Existing `--ids` overviews and
+  `--related` searches retain their grouping and limits.
+- Explicit requests to avoid reading project memory suppress recall hints.
+  Use `#no-share` to skip capture as well.
+
 ## 0.9.3
 
 - The existing extraction call can suggest short alternative search phrases.
