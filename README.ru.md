@@ -8,7 +8,7 @@
 - `.codex` целиком не синхронизируется.
 - Пользовательские skills подключаются из `.codex-shared/skills-user` в локальный `.codex/skills`.
 - Codex memories можно публиковать в `.codex-shared/memories-published/current` и забирать на reader-машины как локальные копии.
-- Для перехода с 0.4.0 начните с [предпросмотра миграции](#переход-с-040-на-092).
+- Для перехода с 0.4.0 начните с [предпросмотра миграции](#переход-с-040-на-093).
 - Для отдельных проектов можно [автоматически извлекать и синхронизировать знания](#автоматическое-извлечение-и-обмен). Сбор по умолчанию выключен.
 - Подготовленными исходными заметками можно обмениваться через `memories notes`, не заменяя сгенерированную память.
 - Runtime-состояние Codex остаётся локальным: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -22,7 +22,7 @@
 - Syncthing, если нужна синхронизация между машинами.
 - На Windows скрипт использует junction для директорий, если обычный symlink недоступен.
 
-## Установка Codex Shared 0.9.2
+## Установка Codex Shared 0.9.3
 
 Установите программу в той среде, где работает Codex. Для Windows и каждого
 дистрибутива WSL нужны отдельные установки под текущим пользователем. После
@@ -42,9 +42,9 @@ Syncthing остаются за пользователем. На новой ма
 Если он совпадает, выполните последнюю команду.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.2.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.3.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.2.exe
+.\CodexShared-Setup-0.9.3.exe
 ```
 
 В мастер на русском и английском языках встроен отдельный Python.
@@ -61,7 +61,7 @@ Get-Content .\SHA256SUMS
 
 Отдельный `install.sh` из релиза содержит программу. Нужны оболочка POSIX
 и Python 3.10+ под именем `python3`. В исходниках и в распакованном архиве
-`codex-shared-0.9.2-linux.tar.gz` можно запустить тот же `sh install.sh`.
+`codex-shared-0.9.3-linux.tar.gz` можно запустить тот же `sh install.sh`.
 Для этих двух вариантов оставьте рядом файл Python. Сохраните скрипт на диск
 перед запуском.
 
@@ -130,7 +130,7 @@ sh install.sh --mode connect --shared-dir /mnt/c/Users/Alice/.codex-shared --ski
   `install-cli` выберите перенос прежних команд или `--adopt-launchers`.
   Установщик сохранит копии распознанных команд и обновит совпадающие хуки.
   Заранее остановите демон, если запускали его вручную.
-- При переходе с 0.4.0 изучите [план миграции](#переход-с-040-на-092).
+- При переходе с 0.4.0 изучите [план миграции](#переход-с-040-на-093).
   Миграция включается отдельно. Например, сначала посмотрите результат
   `setup --mode connect --migrate --source active` без `--apply`. Вместо
   `active` можно указать идентификатор доступного снимка. Миграция создаёт
@@ -186,13 +186,13 @@ systemd и в Linux без графической среды используе�
 из корня репозитория следующие команды.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.2.exe
-python installer/package_release.py --version 0.9.2 --windows-installer dist/CodexShared-Setup-0.9.2.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.3.exe
+python installer/package_release.py --version 0.9.3 --windows-installer dist/CodexShared-Setup-0.9.3.exe --output-dir release-dist
 ```
 
 В Linux или WSL выполните `python3 installer/test_linux.py --release-dir release-dist`.
 CI проверяет обе системы при открытии и обновлении PR, а также при ручном запуске.
-Отправка стабильного тега, совпадающего с `APP_VERSION`, например `v0.9.2`,
+Отправка стабильного тега, совпадающего с `APP_VERSION`, например `v0.9.3`,
 запускает сборку и публикацию файлов после успешных проверок.
 
 ## Интеграция с Quest
@@ -643,7 +643,7 @@ codex-shared memories daemon --native --apply
   попытки. Во время ожидания проиндексированные записи можно найти через
   `memories search`.
 
-## Переход с 0.4.0 на 0.9.2
+## Переход с 0.4.0 на 0.9.3
 
 Если миграция выполнена в версии 0.7.x, обновите программу и выполните
 `codex-shared memories status` и `codex-shared memories notes consume`
