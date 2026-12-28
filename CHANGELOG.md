@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.6
+
+- Select Russian for Russian UI locales in setup, the Linux wizard and CLI.
+  English is the default and fallback. Keep machine protocols stable.
+- Add revision-guarded local JSON management for Shared hooks, capture
+  policies, project removal and private review. Codex controls hook trust.
+- Preview and exchange selected global instructions or role instruction
+  text per file. Keep role permissions and settings local, require explicit
+  decisions, and save private originals before replacement.
+
 ## 0.9.5
 
 - List local project policies and matching hook registrations through

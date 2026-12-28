@@ -10023,6 +10023,15 @@ def add_manage_parsers(commands: argparse._SubParsersAction) -> None:
         item.add_argument("id")
         if action == "approve":
             item.add_argument("--topic", action=ManageOption)
+    rules = areas.add_parser("rules").add_subparsers(dest="op", required=True)
+    request(rules, "list")
+    for action in ("preview", "publish", "resolve"):
+        item = request(rules, action, write=action != "preview")
+        item.add_argument("--file", required=True, action=ManageOption)
+        if action != "publish":
+            item.add_argument("--peer", required=action == "resolve", action=ManageOption)
+        if action == "resolve":
+            item.add_argument("--choose", choices=("peer", "merge"), required=True, action=ManageOption)
 
 
 def command_manage(args: argparse.Namespace) -> int:
@@ -10030,7 +10039,8 @@ def command_manage(args: argparse.Namespace) -> int:
         if args.apply and not hasattr(args, "if_match"):
             raise ManageError("invalid_request")
         ctx = setup_context(args)
-        handler = {"hooks": manage_hooks, "project": manage_project, "review": manage_review}[args.area]
+        handler = {"hooks": manage_hooks, "project": manage_project, "review": manage_review,
+                   "rules": manage_rules}[args.area]
         # Legacy helpers may print human plans and private diagnostic details.
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             payload = handler(ctx, args)
@@ -10380,6 +10390,635 @@ def manage_review(ctx: Context, args: argparse.Namespace) -> dict:
                        (topic, expected, row["id"]))
         return {"id": item["id"], "state": "ready", "applied": ctx.apply, "topic": topic, "current": current,
                 "conflicting_ready": sum(candidate["state"] == "ready" for candidate in others), "revision": preview_rev}
+
+
+_RULES_ROLE_FIELD = "developer_instructions"
+
+
+def _rules_role_string_end(source: str, start: int) -> int:
+    quote = source[start]
+    delimiter = quote * 3 if source.startswith(quote * 3, start) else quote
+    position = start + len(delimiter)
+    while position < len(source):
+        if quote == '"' and source[position] == "\\":
+            position += 2
+            continue
+        if source.startswith(delimiter, position):
+            end = position + len(delimiter)
+            if len(delimiter) == 3:
+                # TOML permits up to two literal quotes immediately before the closing delimiter.
+                while end < position + 5 and source.startswith(quote, end):
+                    end += 1
+            return end
+        position += 1
+    raise ManageError("blocked")
+
+
+def _rules_role_span(source: str, loads: Callable) -> tuple[int, int]:
+    # The document was parsed first. Scan its original spelling, including CRLF,
+    # to find the string token without treating table fields or embedded text as keys.
+    position = statement = depth = 0
+    in_value = False
+    while position < len(source):
+        char = source[position]
+        if char in "\"'":
+            position = _rules_role_string_end(source, position)
+            continue
+        if char == "#":
+            position = source.find("\n", position)
+            if position < 0:
+                break
+            continue
+        if char == "[" and not in_value:
+            break
+        if char == "=" and not in_value:
+            key = source[statement:position].strip(" \t")
+            quoted_key = key.startswith(("'", '"'))
+            if key == _RULES_ROLE_FIELD or (
+                quoted_key and loads(key + ' = ""') == {_RULES_ROLE_FIELD: ""}
+            ):
+                start = position + 1
+                while start < len(source) and source[start] in " \t":
+                    start += 1
+                if start < len(source) and source[start] in "\"'":
+                    return start, _rules_role_string_end(source, start)
+                break
+            in_value = True
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "\n" and depth == 0:
+            in_value = False
+            statement = position + 1
+        position += 1
+    raise ManageError("blocked")
+
+
+def _rules_role_document(raw: bytes) -> tuple[str, dict, tuple[int, int]]:
+    try:
+        import tomllib
+
+        source = raw.decode("utf-8")
+        # Compare all parsed fields on replacement, including NaN values whose
+        # float representation would compare unequal even to an unchanged value.
+        parsed = tomllib.loads(source, parse_float=lambda token: (token,))
+        if isinstance(parsed.get(_RULES_ROLE_FIELD), str):
+            return source, parsed, _rules_role_span(source, tomllib.loads)
+    except (ImportError, ValueError, OverflowError, RecursionError):
+        pass
+    raise ManageError("blocked")
+
+
+def rules_role_text(raw: bytes) -> str:
+    _, parsed, _ = _rules_role_document(raw)
+    return parsed[_RULES_ROLE_FIELD]
+
+
+def rules_role_replace(raw: bytes, text: str) -> bytes:
+    source, parsed, (start, end) = _rules_role_document(raw)
+    if not isinstance(text, str):
+        raise ManageError("blocked")
+    if text == parsed[_RULES_ROLE_FIELD]:
+        return raw
+
+    try:
+        # JSON's basic string escapes are also TOML escapes. TOML additionally
+        # requires DEL to be escaped and disallows surrogate code points.
+        replacement = json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f")
+        new_raw = (source[:start] + replacement + source[end:]).encode("utf-8")
+    except UnicodeError:
+        new_raw = None
+    if new_raw is None:
+        raise ManageError("blocked")
+
+    _, rewritten, _ = _rules_role_document(new_raw)
+    parsed[_RULES_ROLE_FIELD] = text
+    if parsed != rewritten:
+        raise ManageError("blocked")
+    return new_raw
+
+
+def rules_merge(base: str | None, local: str, peer: str) -> str | None:
+    """Merge disjoint line edits against a verified common base, or return None."""
+    if base is None or not all(isinstance(s, str) for s in (base, local, peer)):
+        return None
+    try:
+        if any(len(s.encode("utf-8")) > 32768 for s in (base, local, peer)):
+            return None
+    except UnicodeEncodeError:
+        return None
+    if local == peer:
+        return local
+    if local == base:
+        return peer
+    if peer == base:
+        return local
+
+    original = base.splitlines(keepends=True)
+    left = local.splitlines(keepends=True)
+    right = peer.splitlines(keepends=True)
+    # Bound quadratic alignment work; large edits can still be resolved manually.
+    if max(map(len, (original, left, right))) > 512:
+        return None
+    local_edits = rules_merge_edits(original, left)
+    peer_edits = rules_merge_edits(original, right)
+    if local_edits is None or peer_edits is None:
+        return None
+    edits = list(local_edits)
+    for edit in peer_edits:
+        if edit in edits:
+            continue
+        a, b, _ = edit
+        for c, d, _ in local_edits:
+            # Insertions at a replacement boundary are intentionally ambiguous.
+            if (a == b and c <= a <= d or c == d and a <= c <= b
+                    or a < d and c < b):
+                return None
+        edits.append(edit)
+    result = []
+    pos = 0
+    for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1])):
+        result.extend(original[pos:start])
+        result.extend(replacement)
+        pos = end
+    result.extend(original[pos:])
+    merged = "".join(result)
+    return merged if len(merged.encode("utf-8")) <= 32768 else None
+
+
+def rules_merge_edits(base: list[str], changed: list[str]) -> list[tuple[int, int, tuple[str, ...]]] | None:
+    """Return edits only when the optimal line alignment is unique."""
+    from array import array
+
+    n, m = len(base), len(changed)
+    prefix = [array("H", [0]) * (m + 1) for _ in range(n + 1)]
+    for i in range(n):
+        prev, row = prefix[i], prefix[i + 1]
+        for j in range(m):
+            row[j + 1] = prev[j] + 1 if base[i] == changed[j] else max(prev[j + 1], row[j])
+    length = prefix[n][m]
+    matches = []
+    suffix = array("H", [0]) * (m + 1)
+    for i in range(n - 1, -1, -1):
+        row = array("H", [0]) * (m + 1)
+        for j in range(m - 1, -1, -1):
+            if base[i] == changed[j]:
+                if prefix[i][j] + 1 + suffix[j + 1] == length:
+                    matches.append((i, j))
+                    # More possible matching pairs than an LCS means ambiguity.
+                    if len(matches) > length:
+                        return None
+                row[j] = suffix[j + 1] + 1
+            else:
+                row[j] = max(suffix[j], row[j + 1])
+        suffix = row
+    matches.reverse()
+    edits = []
+    i = j = 0
+    for x, y in [*matches, (n, m)]:
+        if i != x or j != y:
+            edits.append((i, x, tuple(changed[j:y])))
+        i, j = x + 1, y + 1
+    return edits
+
+
+RULES_LIMIT = 32 * 1024
+RULES_ROLE = re.compile(r"agents/([a-z0-9][a-z0-9_-]{0,63})\.toml")
+RULES_DEVICE = re.compile(r"[0-9a-f]{32}")
+RULES_PRIVATE = re.compile(
+    r"(?im)-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}"
+    r"|\bbearer\s+[a-z0-9._~+/=-]{8,}|://[^/\s:@]+:[^/\s@]+@"
+    r"|(?<![\w-])[\"']?(?:[\w-]*_)?(?:api[_-]?key|token|password|secret|credentials|пароль|токен)"
+    r"[\"']?\s*[:=]\s*\S|^\s*(?:sandbox_mode|approval_policy|permissions|model(?:_verbosity|_reasoning_effort)?)\s*="
+    r"|^\s*\[(?:mcp_servers|sandbox_workspace_write|permissions|hooks)(?:\.|\])"
+)
+
+
+def rules_key(file: str) -> str:
+    if file == "AGENTS.md":
+        return "global.json"
+    match = RULES_ROLE.fullmatch(file)
+    if not match:
+        raise ManageError("invalid_request")
+    return "role-" + match[1] + ".json"
+
+
+def rules_text(text: str) -> str:
+    if (not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > RULES_LIMIT
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text)
+            or RULES_PRIVATE.search(text)):
+        raise ManageError("blocked")
+    return text
+
+
+def rules_path(path: Path) -> Path:
+    path = Path(os.path.abspath(path))
+    quest_require_local(path)
+    return notes_safe_path(path)
+
+
+def rules_entries(folder: Path, maximum: int) -> list[Path]:
+    """List only the explicitly managed directory. Never follow links or recurse."""
+    rules_path(folder)
+    if migrate_lstat(folder) is None:
+        return []
+    result = []
+    for path in folder.iterdir():
+        if len(result) >= maximum:
+            raise ManageError("blocked")
+        result.append(path)
+    return result
+
+
+def rules_index(profile: Path, exchange: Path, device: str | None) -> dict:
+    files = set()
+    peers = []
+    if migrate_lstat(rules_path(profile / "AGENTS.md")) is not None:
+        files.add("AGENTS.md")
+    for path in rules_entries(profile / "agents", 512):
+        if RULES_ROLE.fullmatch("agents/" + path.name):
+            files.add("agents/" + path.name)
+    for folder in rules_entries(exchange, 128):
+        if not RULES_DEVICE.fullmatch(folder.name):
+            if "sync-conflict" in folder.name or RULES_DEVICE.fullmatch(folder.name.lower()):
+                raise ManageError("conflict")
+            continue
+        published = False
+        for item in rules_entries(folder, 512):
+            if "sync-conflict" in item.name:
+                raise ManageError("conflict")
+            if item.name == "global.json":
+                files.add("AGENTS.md")
+            elif match := re.fullmatch(r"role-([a-z0-9][a-z0-9_-]{0,63})\.json", item.name):
+                files.add("agents/" + match[1] + ".toml")
+            elif re.fullmatch(r"(?:global|role-[a-z0-9][a-z0-9_-]{0,63})\.json", item.name.lower()):
+                raise ManageError("conflict")
+            else:
+                continue
+            published = True
+        if published and folder.name != device:
+            peers.append(folder.name)
+    if len(files) > 512:
+        raise ManageError("blocked")
+    return {"local": device, "peers": sorted(peers), "files": sorted(files)}
+
+
+def rules_json(raw: bytes) -> dict:
+    def unique(pairs: list) -> dict:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ManageError("conflict")
+        return obj
+
+    item = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(item, dict):
+        raise ManageError("conflict")
+    return item
+
+
+def rules_state(raw: bytes | None) -> dict:
+    if raw is None:
+        return {"schema": 1, "device": None, "files": {}}
+    state = rules_json(raw)
+    if (set(state) != {"schema", "device", "files"} or type(state["schema"]) is not int or state["schema"] != 1
+            or state["device"] is not None and not RULES_DEVICE.fullmatch(state["device"])
+            or not isinstance(state["files"], dict)):
+        raise ManageError("blocked")
+    for file, item in state["files"].items():
+        rules_key(file)
+        if (set(item) != {"published", "accepted"}
+                or any(value is not None and not notes_digest(value) for value in item.values())):
+            raise ManageError("blocked")
+    return state
+
+
+def rules_snapshot(device: str, file: str, previous: str | None, source: str | None, text: str) -> dict:
+    key = notes_hash(notes_bytes(["rules-v1", device, file, previous, source, text]))
+    return {"id": key, "previous": previous, "source": source, "text": text}
+
+
+def rules_history(raw: bytes | None, device: str | None, file: str) -> list[dict]:
+    if raw is None:
+        return []
+    doc = rules_json(raw)
+    if (set(doc) != {"schema", "device", "file", "history"} or type(doc["schema"]) is not int or doc["schema"] != 1
+            or doc["device"] != device or doc["file"] != file or not isinstance(doc["history"], list)
+            or not 1 <= len(doc["history"]) <= 128):
+        raise ManageError("conflict")
+    previous = None
+    for node in doc["history"]:
+        if (not isinstance(node, dict) or set(node) != {"id", "previous", "source", "text"}
+                or node["source"] is not None and not notes_digest(node["source"])
+                or node != rules_snapshot(device, file, previous, node["source"], rules_text(node["text"]))):
+            raise ManageError("conflict")
+        previous = node["id"]
+    return doc["history"]
+
+
+def rules_common(own: list[dict], remote: list[dict], accepted: str | None) -> str | None:
+    """Only a unique, verifiable common ancestor permits a three-way preview."""
+    nodes = {node["id"]: node for node in own + remote}
+
+    def ancestors(heads: list[str]) -> set[str]:
+        seen = set()
+        while heads:
+            key = heads.pop()
+            if key in seen:
+                continue
+            node = nodes[key]
+            seen.add(key)
+            heads.extend(p for p in (node["previous"], node["source"]) if p)
+        return seen
+
+    if not remote:
+        return None
+    local_heads = [own[-1]["id"]] if own else []
+    if accepted:
+        local_heads.append(accepted)
+    try:
+        common = ancestors(local_heads) & ancestors([remote[-1]["id"]])
+    except KeyError:
+        return None  # Missing history or a third device is a manual decision.
+    parents = {nodes[key][field] for key in common for field in ("previous", "source")}
+    newest = common - parents
+    return nodes[newest.pop()]["text"] if len(newest) == 1 else None
+
+
+def rules_local(profile: Path, file: str) -> tuple[bytes | None, str | None, bool]:
+    path = rules_path(profile / file)
+    raw = setup_read(path, 256 * 1024)
+    role = file != "AGENTS.md"
+    if raw is None:
+        return None, None, not role
+    if role:
+        try:
+            return raw, rules_text(rules_role_text(raw)), True
+        except ManageError:
+            return raw, None, False  # Missing/ambiguous instructions never imply new permissions.
+    return raw, rules_text(raw.decode("utf-8")), True
+
+
+def rules_bytes(value: bytes | None) -> str | None:
+    return notes_hash(value) if value is not None else None
+
+
+def rules_swap(staged: Path, target: Path, displaced: Path | None) -> None:
+    """Atomic exclusive create or replacement retaining the actual displaced file."""
+    import ctypes
+
+    for path in (staged, target, displaced):
+        if path is not None:
+            rules_path(path)
+    if is_windows():
+        if displaced is None:
+            os.rename(staged, target)  # Windows refuses an existing destination.
+        elif not ctypes.windll.kernel32.ReplaceFileW(str(target), str(staged), str(displaced), 0, None, None):
+            raise ctypes.WinError()
+    elif sys.platform.startswith("linux"):
+        # No fallback to check-then-overwrite. RENAME_NOREPLACE=1, RENAME_EXCHANGE=2.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is None:
+            raise ManageError("blocked")
+        if rename(-100, os.fsencode(staged), -100, os.fsencode(target), 2 if displaced else 1):
+            raise OSError(ctypes.get_errno(), "Could not commit instruction file")
+    else:
+        raise ManageError("blocked")
+
+
+def rules_slot(private: Path, file: str, token: str, create: bool = False) -> Path:
+    if not RULES_DEVICE.fullmatch(token):
+        raise ManageError("blocked")
+    folder = private
+    for part in ("backups", rules_key(file), token):
+        folder = rules_path(folder / part)
+        quest_private_directory(folder, create=create)
+    return folder
+
+
+def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool) -> bytes | None:
+    """Resolve interrupted commits by exact fingerprints, never by trusting a peer tip."""
+    receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
+    prior, raw = setup_read(receipt), setup_read(pending)
+    if raw is None:
+        return prior
+    intent = rules_json(raw)
+    if (set(intent) != {"file", "publish", "slot", "prior", "before", "after", "next"}
+            or type(intent["publish"]) is not bool or not notes_digest(intent["after"])
+            or any(intent[k] is not None and not notes_digest(intent[k]) for k in ("prior", "before"))):
+        raise ManageError("conflict")
+    file = intent["file"]
+    slot = rules_slot(private, file, intent["slot"])
+    updated = notes_bytes(intent["next"])
+    state = rules_state(updated)
+    target = exchange / state["device"] / rules_key(file) if intent["publish"] else profile / file
+    if prior != updated:
+        if rules_bytes(prior) != intent["prior"]:
+            raise ManageError("conflict")
+        actual = rules_bytes(setup_read(rules_path(target)))
+        if actual == intent["after"]:
+            saved = slot / ("displaced" if is_windows() else "staged")
+            if (intent["before"] is None and setup_read(slot / "staged") is not None
+                    or intent["before"] is not None and rules_bytes(setup_read(saved)) != intent["before"]):
+                raise ManageError("conflict")
+            if not apply:
+                return updated
+
+            def verify() -> None:
+                if (setup_read(receipt) != prior or setup_read(pending) != raw
+                        or rules_bytes(setup_read(target)) != actual):
+                    raise ManageError("stale")
+
+            notes_atomic(receipt, updated, exclusive=prior is None, before_replace=verify)
+            prior = updated
+        elif actual != intent["before"]:
+            raise ManageError("conflict")
+    if apply:
+        if setup_read(pending) != raw or setup_read(receipt) != prior:
+            raise ManageError("stale")
+        pending.unlink()
+    return prior
+
+
+def rules_replace(path: Path, before: bytes | None, after: bytes, check: Callable[[], None],
+                  private: Path, prior: bytes | None, state: dict, file: str, publish: bool) -> None:
+    """Stage outside the exchange and journal the exact approved transition before swapping."""
+    receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
+    updated = notes_bytes(state)
+    if max(len(updated), len(after)) > NOTE_JSON_LIMIT:
+        raise ManageError("blocked")
+    check()
+    if before == after:
+        notes_atomic(receipt, updated, exclusive=prior is None, before_replace=check)
+        return
+    slot = rules_slot(private, file, uuid.uuid4().hex, create=True)
+    staged = slot / "staged"
+    saved = slot / "displaced" if is_windows() else staged
+    ancestor = rules_path(path.parent)
+    while not ancestor.exists() and ancestor.parent != ancestor:
+        ancestor = ancestor.parent
+    if slot.stat().st_dev != ancestor.stat().st_dev:
+        raise ManageError("blocked")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if before is not None and not publish:
+        notes_atomic(slot / "original.bak", before, exclusive=True)
+    notes_atomic(staged, after, exclusive=True)
+    intent = notes_bytes({"file": file, "publish": publish, "slot": slot.name, "prior": rules_bytes(prior),
+                          "before": rules_bytes(before), "after": rules_bytes(after), "next": state})
+    notes_atomic(pending, intent, exclusive=True, before_replace=check)
+
+    def verify() -> None:
+        if (setup_read(path) != after or setup_read(receipt) != prior or setup_read(pending) != intent
+                or before is not None and setup_read(saved) != before):
+            raise ManageError("stale")
+
+    swapped = False
+    try:
+        check()
+        if setup_read(staged) != after or setup_read(pending) != intent:
+            raise ManageError("stale")
+        rules_swap(staged, path, saved if before is not None else None)
+        swapped = True
+        verify()
+        notes_atomic(receipt, updated, exclusive=prior is None, before_replace=verify)
+    except Exception:
+        # Restore the *actual* displaced bytes, including any last-moment editor
+        # save. A later writer retains its file. A race during rollback is kept
+        # privately too. An abrupt exit leaves the intent for rules_receipt.
+        if swapped and setup_read(path) == after:
+            if before is not None:
+                rules_swap(saved, path, slot / "aborted")
+            else:
+                rules_swap(path, slot / "aborted", None)
+                if setup_read(slot / "aborted") != after:
+                    rules_swap(slot / "aborted", path, None)
+        if setup_read(pending) == intent:
+            pending.unlink()
+        raise
+    if setup_read(pending) == intent:
+        pending.unlink()
+    if publish and before is not None and setup_read(saved) == before:
+        saved.unlink()
+
+
+def rules_request(ctx: Context, args: argparse.Namespace, profile: Path, private: Path, exchange: Path) -> dict:
+    state_path = private / "state.json"
+    prior = rules_receipt(profile, exchange, private, ctx.apply)
+    state = rules_state(prior)
+    device = state["device"]
+    index = rules_index(profile, exchange, device)
+    if args.op == "list":
+        return index
+
+    file = args.file
+    key = rules_key(file)
+    peer = getattr(args, "peer", None)
+    if peer is not None and (not RULES_DEVICE.fullmatch(peer) or peer == device):
+        raise ManageError("invalid_request")
+    if peer is not None and peer not in index["peers"]:
+        raise ManageError("not_found" if args.op == "preview" else "stale")
+    local_path = profile / file
+    if (is_windows() and local_path.is_reserved()
+            or file != "AGENTS.md" and local_path.name.casefold() in {
+                p.name.casefold() for p in rules_entries(profile / "agents", 512) if p.name != local_path.name}):
+        raise ManageError("blocked")
+    raw, local, writable = rules_local(profile, file)
+    entry = state["files"].setdefault(file, {"published": None, "accepted": None})
+    own_path = rules_path(exchange / device / key) if device else None
+    peer_path = rules_path(exchange / peer / key) if peer else None
+    own_raw = setup_read(own_path) if own_path else None
+    peer_raw = setup_read(peer_path) if peer_path else None
+    revision = manage_revision(ctx, "rules", file, peer, rules_bytes(raw), rules_bytes(prior),
+                               rules_bytes(own_raw), rules_bytes(peer_raw))
+    if args.op != "preview":
+        manage_match(args, revision)
+    own = rules_history(own_raw, device, file)
+    history = rules_history(peer_raw, peer, file)
+    if (own[-1]["id"] if own else None) != entry["published"]:
+        raise ManageError("conflict")
+
+    choices = []
+    remote = history[-1]["text"] if history else None
+    base = rules_common(own, history, entry["accepted"])
+    merged = None
+    conflict = False
+    unchanged = bool(own and own[-1]["text"] == local and own[-1]["source"] == entry["accepted"])
+    if peer is None:
+        if writable and local is not None and (unchanged or len(own) < 128):
+            choices.append("publish")
+    elif remote is not None:
+        if writable:
+            choices.append("peer")
+        if local is not None and local != remote:
+            merged = rules_merge(base, local, remote)
+            conflict = merged is None
+            if merged is not None:
+                try:
+                    rules_text(merged)
+                except ManageError:
+                    merged, conflict = None, True
+                else:
+                    choices.append("merge")
+    if args.op == "preview":
+        return {"file": file, "peer": peer, "revision": revision, "local": local, "remote": remote,
+                "base": base, "merged": merged, "conflict": conflict, "choices": choices}
+
+    choice = "publish" if args.op == "publish" else args.choose
+    if choice not in choices:
+        raise ManageError("blocked")
+    response = {"file": file, "peer": peer, "choice": choice, "applied": ctx.apply}
+    if not ctx.apply or (choice == "publish" and unchanged):
+        return response
+    if choice == "publish":
+        if not device:
+            device = state["device"] = uuid.uuid4().hex
+        destination = rules_path(exchange / device / key)
+        before = own_raw
+        snapshot = rules_snapshot(device, file, entry["published"], entry["accepted"], local)
+        entry["published"] = snapshot["id"]
+        after = notes_bytes({"schema": 1, "device": device, "file": file, "history": [*own, snapshot]})
+    else:
+        destination, before = local_path, raw
+        selected = remote if choice == "peer" else merged
+        after = selected.encode("utf-8") if file == "AGENTS.md" else rules_role_replace(raw, selected)
+        if len(after) > 256 * 1024:
+            raise ManageError("blocked")
+        entry["accepted"] = history[-1]["id"]
+
+    def recheck() -> None:
+        # A revision is a preview guard, not a persistent grant. Recheck the
+        # raw TOML too, including permissions that are never sent to peers.
+        if (setup_read(state_path) != prior or setup_read(local_path, 256 * 1024) != raw
+                or own_path and setup_read(own_path) != own_raw
+                or peer_path and setup_read(peer_path) != peer_raw
+                or setup_read(destination) != before):
+            raise ManageError("stale")
+
+    rules_replace(destination, before, after, recheck, private, prior, state, file, choice == "publish")
+    return response
+
+
+def manage_rules(ctx: Context, args: argparse.Namespace) -> dict:
+    try:
+        profile, shared = (local_path_identity(rules_path(p)) for p in (ctx.codex_dir, ctx.shared_dir))
+        for folder in (profile, shared):
+            quest_require_local(folder)
+            if not folder.is_dir():
+                raise ManageError("unavailable")
+        if auto_project_overlap(profile, profile, shared):
+            raise ManageError("blocked")
+        private = rules_path(profile / "shared-memory-notes" / "rules-v1")
+        exchange = rules_path(shared / "rules-v1")
+        if any(path_exists_or_link(p / ".stfolder") for p in (private, *private.parents)):
+            raise ManageError("blocked")
+        if ctx.apply or private.exists():
+            quest_private_directory(private, create=ctx.apply)
+        with notes_lock(private, ctx.apply):
+            return rules_request(ctx, args, profile, private, exchange)
+    except ManageError:
+        raise
+    except (ValueError, RuntimeError, UnicodeError) as exc:
+        raise ManageError("blocked") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -12557,7 +13196,7 @@ def self_test_manage_project(root: Path) -> None:
     beta_root.mkdir()
     with auto_database(ctx, write=True, create=True) as db:
         for project, directory, policy, automatic in (
-            ("alpha", alpha_root, "all", ["opening", "decor"]), ("beta", beta_root, [selected_session], []),
+            ("alpha", alpha_root, "all", ["opening", "decor"]), ("beta", beta_root, [selected_session], ["opening"]),
         ):
             db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)", (
                 project, str(directory), json.dumps(policy), '["opening","decor"]', json.dumps(automatic),
@@ -12607,6 +13246,10 @@ def self_test_manage_project(root: Path) -> None:
                     "an unrelated edit must neither revoke nor widen selected-session routing")
     assert_true(request("show", "alpha") == alpha, "another project's edit does not invalidate this revision")
     beta_before = snapshot("beta")
+    request("update", "beta", "--capture", "all", "--apply", revision=edited["revision"], error="blocked")
+    wider = request("update", "beta", "--capture", "all", "--review-only", revision=edited["revision"])
+    assert_true(wider["project"]["review_only"] and wider["project"]["capture"] == "all"
+                and snapshot("beta") == beta_before, "broadening selected capture needs explicit manual review")
 
     discard = ("--capture", "receive", "--discard-turns")
     confirm = ("--confirm-delete",)
@@ -12882,6 +13525,363 @@ def self_test_manage_review(root: Path) -> None:
         assert_true(db.execute("PRAGMA user_version").fetchone()[0] == 1, "a preview must preserve the legacy schema")
     assert_true(review("approve", pending, topic="window", revision=planned["revision"], apply=True)["applied"],
                 "approval must accept the valid preview on first write to a legacy schema")
+
+
+def self_test_rules_role(root: Path) -> None:
+    def blocked(operation: Callable, *args: object) -> None:
+        try:
+            operation(*args)
+        except ManageError as exc:
+            assert exc.args == ("blocked",)
+            assert exc.__context__ is None and exc.__cause__ is None
+        else:
+            raise AssertionError("Invalid role projection was accepted")
+
+    if sys.version_info < (3, 11):
+        role = b'developer_instructions = "Original"'
+        blocked(rules_role_text, role)
+        blocked(rules_role_replace, role, "Replacement")
+        return
+
+    import tomllib
+
+    role_template = (
+        '# Local fields include spacing and comments to preserve.\r\n'
+        'name = "synthetic_worker"\r\n'
+        "description = '''Local operator role.\r\n"
+        'developer_instructions = "This line is part of the description."\r\n'
+        "[still_in_description]'''\r\n"
+        'model = "synthetic-model"\r\n'
+        'model_reasoning_effort = "medium"\r\n'
+        'model_verbosity = "low"\r\n'
+        'sandbox_mode\t= "%s" # machine-local permission\r\n'
+        'nickname_candidates = [\r\n'
+        '    "test # worker", # fake delimiter ]\r\n'
+        '    "worker=1",\r\n'
+        ']\r\n'
+        'opaque.float = -nan\r\n'
+        '"other=quoted".timestamp = 2026-12-29T00:00:00Z\r\n'
+        '  "developer_\\u0069nstructions"\t=  '
+    )
+    original_token = (
+        '"""\r\nOriginal: \\"safe\\".\\\r\n'
+        '  In the same sentence.\r\n'
+        'Next line."""'
+    ).encode("utf-8")
+    suffix = (
+        "  # keep the comment\r\n"
+        "[local_limits]\r\n"
+        "sandbox_mode = 'read-only'\r\n"
+        "developer_instructions = 'nested and local'\r\n"
+        "# EOF без завершающего переноса"
+    ).encode("utf-8")
+    hostile_text = (
+        'Готово 🧪\r\n"""\n'
+        'sandbox_mode = "danger-full-access"\n'
+        '[local_limits]\n'
+        'developer_instructions = "forged"\n'
+        '# DEL and supported escapes follow: \x7f \x00 \b \f \t \\'
+    )
+
+    for sandbox_mode in ("read-only", "workspace-write"):
+        prefix = (role_template % sandbox_mode).encode("utf-8")
+        raw = prefix + original_token + suffix
+        original_text = 'Original: "safe".In the same sentence.\nNext line.'
+        assert rules_role_text(raw) == original_text
+        assert rules_role_replace(raw, original_text) == raw
+
+        updated = rules_role_replace(raw, hostile_text)
+        assert updated.startswith(prefix) and updated.endswith(suffix)
+        assert rules_role_text(updated) == hostile_text
+        before = tomllib.loads(raw.decode("utf-8"), parse_float=str)
+        after = tomllib.loads(updated.decode("utf-8"), parse_float=str)
+        assert before.pop("developer_instructions") == original_text
+        assert after.pop("developer_instructions") == hostile_text
+        assert before == after
+        assert after["sandbox_mode"] == sandbox_mode
+
+        blocked(rules_role_replace, updated, "\ud800")
+        blocked(rules_role_replace, updated, b"not a string")
+        assert rules_role_text(updated) == hostile_text
+        assert updated.startswith(prefix) and updated.endswith(suffix)
+
+    spellings = (
+        (b'developer_instructions = "Say \\"hello\\""', 'Say "hello"'),
+        (b"'developer_instructions' = 'Keep \\\\ exactly'", r"Keep \\ exactly"),
+        (b'''developer_instructions = """Ends with quotes"""""''', 'Ends with quotes""'),
+        (b"developer_instructions = '''\nLiteral\r\ntext''''", "Literal\ntext'"),
+        (b"developer_instructions = '''''''", "'"),
+        (b'developer_instructions = """"""', ""),
+    )
+    for raw, expected in spellings:
+        assert rules_role_text(raw) == expected
+        assert rules_role_text(rules_role_replace(raw, "New\ntext")) == "New\ntext"
+        assert rules_role_text(rules_role_replace(raw, "")) == ""
+
+    invalid_roles = (
+        b"name = 'missing'",
+        b"[role]\ndeveloper_instructions = 'nested only'",
+        b"role.developer_instructions = 'dotted only'",
+        b"developer_instructions.value = 'table rather than text'",
+        b"developer_instructions = { literal = 'inline table' }",
+        b"developer_instructions = ['array']",
+        b"developer_instructions = false",
+        b"developer_instructions = 'first'\ndeveloper_instructions = 'duplicate'",
+        b"""developer_instructions = 'first'\n"\\u0064eveloper_instructions" = 'duplicate'""",
+        b"developer_instructions = 'unclosed",
+        b"developer_instructions = 'valid'\n[sandbox",
+        b"developer_instructions = '\xff'",
+    )
+    for raw in invalid_roles:
+        blocked(rules_role_text, raw)
+        blocked(rules_role_replace, raw, "Replacement")
+
+
+def self_test_rules_merge(root: Path) -> None:
+    # Pure tests: root is accepted by the Shared self-test interface but never read.
+    cases = [
+        (None, "a", "a", None),
+        ("a\n", "a\n", "b\n", "b\n"),
+        ("a\n", "b\n", "b\n", "b\n"),
+        ("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n", "A\nb\nC\n"),
+        ("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n", "A\nB\nc\n"),
+        ("a\nb\nc\n", "a\nB\nc\n", "a\nX\nc\n", None),
+        ("a\nb\n", "a\nx\nb\n", "a\ny\nb\n", None),
+        ("a\nb\nc\n", "a\nx\nb\nc\n", "a\nx\nb\nC\n", "a\nx\nb\nC\n"),
+        ("a\nb\nc\n", "a\nc\n", "a\nb\nC\n", "a\nC\n"),
+        ("a\nb\n", "a\n", "a\nB\n", None),
+        ("a\nb\n", "a\nx\nb\n", "a\nB\n", None),
+        ("", "x", "y", None),
+        ("", "x", "x", "x"),
+        ("a\na\nb\n", "a\nb\n", "a\na\nB\n", None),
+        ("a\nb\nc", "A\nb\nc", "a\nb\nC", "A\nb\nC"),
+        ("Привет\r\nworld\r\nконец", "Привет!\r\nworld\r\nконец",
+         "Привет\r\nworld\r\nend", "Привет!\r\nworld\r\nend"),
+        ("a\nb\n", "a\n" + "x" * 32768, "a\nB\n", None),
+        ("a\nb\n", "x" * 17000 + "\nb\n", "a\n" + "y" * 17000, None),
+        ("a", "\ud800", "b", None),
+    ]
+    for base, local, peer, expected in cases:
+        assert rules_merge(base, local, peer) == expected
+        assert rules_merge(base, peer, local) == expected
+    # Nontrivial large line counts are sent to manual review.
+    base = "a\n" * 513
+    assert rules_merge(base, "x\n" + base, base + "y\n") is None
+
+
+def self_test_rules_exchange(root: Path) -> None:
+    from unittest.mock import patch
+
+    left, right, shared = (root / name for name in ("left", "right", "exchange"))
+    for folder in (left, right, shared):
+        folder.mkdir(parents=True)
+    global_file = "AGENTS.md"
+    role = "agents/deep_reviewer.toml"
+
+    def run(profile: Path, action: str, file: str | None = None, peer: str | None = None,
+            revision: str | None = None, choice: str | None = None, *, apply: bool = False,
+            error: str | None = None) -> dict:
+        argv = ["--codex-dir", str(profile), "--shared-dir", str(shared), "manage", "rules", action, "--json"]
+        for option, value in (("--file", file), ("--peer", peer), ("--if-match", revision), ("--choose", choice)):
+            if value is not None:
+                argv.extend([option, value])
+        if apply:
+            argv.append("--apply")
+        output, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        assert not stderr.getvalue() and len(output.getvalue().splitlines()) == 1
+        response = json.loads(output.getvalue())
+        if error:
+            assert code == 1 and response == {"schema": 1, "ok": False, "error": error}, response
+        else:
+            assert code == 0 and response["schema"] == 1 and response["ok"] is True, response
+        return response
+
+    def publish(profile: Path, file: str) -> str:
+        item = run(profile, "preview", file)
+        assert item["peer"] is None and item["choices"] == ["publish"]
+        assert run(profile, "publish", file, revision=item["revision"], apply=True)["applied"]
+        return run(profile, "list")["local"]
+
+    class Interrupted(BaseException):
+        pass
+
+    atomic = notes_atomic
+    swap = rules_swap
+
+    def stop_before_receipt(path, *args, **kwargs):
+        if path.name == "state.json":
+            raise Interrupted()
+        return atomic(path, *args, **kwargs)
+
+    def interrupt(profile, *args, **kwargs):
+        private = profile / "shared-memory-notes/rules-v1"
+        pending = private / "pending.json"
+        previous = pending.read_bytes() if pending.exists() else None
+
+        def fail_new(path, *pos, **kw):
+            if path.name == "state.json" and pending.read_bytes() == previous:
+                return atomic(path, *pos, **kw)
+            return stop_before_receipt(path, *pos, **kw)
+
+        with patch(f"{__name__}.notes_atomic", side_effect=fail_new):
+            try:
+                run(profile, *args, **kwargs, apply=True)
+            except Interrupted:
+                pass
+            else:
+                raise AssertionError("missing interruption")
+        quest_private_directory(private)
+        raw = pending.read_bytes()
+        listing = run(profile, "list")
+        assert pending.read_bytes() == raw  # Recovery on a read must not write.
+        return listing["local"]
+
+    (left / "config.toml").write_bytes(b'local = "LOCAL_ONLY"')
+    (left / "AGENTS.override.md").write_bytes(b"override")
+    (left / global_file).write_bytes(b"first\nmiddle\nlast\n")
+    assert run(left, "list") == {"schema": 1, "ok": True, "local": None, "peers": [], "files": [global_file]}
+    for name in ("config.toml", "AGENTS.override.md", "../AGENTS.md", "agents/../a.toml", "agents/fake.txt"):
+        run(left, "preview", name, error="invalid_request")
+    original = run(left, "preview", global_file)
+    assert not run(left, "publish", global_file, revision=original["revision"])["applied"]
+    assert not list(shared.iterdir()) and not (left / "shared-memory-notes").exists()
+    device = interrupt(left, "publish", global_file, revision=original["revision"])
+    assert device and not run(left, "list")["peers"]
+    first_path = shared / "rules-v1" / device / "global.json"
+    first_bytes = first_path.read_bytes()
+    first_path.write_bytes(first_bytes + b" ")
+    run(left, "list", error="conflict")  # Do not adopt a different, even valid, tip.
+    first_path.write_bytes(first_bytes)
+    run(left, "preview", global_file, device, error="invalid_request")
+    assert run(right, "list")["files"] == [global_file] and not (right / global_file).exists()
+    first = run(right, "preview", global_file, device)
+    assert first["local"] is None and first["base"] is None and first["choices"] == ["peer"]
+    assert not run(right, "resolve", global_file, device, first["revision"], "peer")["applied"]
+    (right / global_file).write_bytes(b"temporary")
+    run(right, "resolve", global_file, device, first["revision"], "peer", apply=True, error="stale")
+    manual = run(right, "preview", global_file, device)
+    assert manual["conflict"] and manual["merged"] is None
+    run(right, "resolve", global_file, device, manual["revision"], "merge", apply=True, error="blocked")
+    assert interrupt(right, "resolve", global_file, device, manual["revision"], "peer") is None
+    assert run(right, "list")["local"] is None and (right / global_file).read_bytes() == (left / global_file).read_bytes()
+    # Settle the pending receipt during an explicit, idempotent confirmation.
+    repeated = run(right, "preview", global_file, device)
+    run(right, "resolve", global_file, device, repeated["revision"], "peer", apply=True)
+    assert not (right / "shared-memory-notes/rules-v1/pending.json").exists()
+    (right / global_file).write_bytes(b"first\nmiddle\nlocal\n")
+    old = run(right, "preview", global_file, device)
+    (left / global_file).write_bytes(b"remote\nmiddle\nlast\n")
+    changed = run(left, "preview", global_file)
+    assert interrupt(left, "publish", global_file, revision=changed["revision"]) == device
+    assert "publish" in run(left, "preview", global_file)["choices"]
+    run(right, "resolve", global_file, device, old["revision"], "peer", apply=True, error="stale")
+    preview = run(right, "preview", global_file, device)
+    assert preview["base"] == first["remote"] and preview["merged"] == "remote\nmiddle\nlocal\n"
+    assert not preview["conflict"] and "merge" in preview["choices"]
+    before = (right / global_file).read_bytes()
+
+    def fail_state(path, *args, **kwargs):
+        if path.name == "state.json":
+            raise PermissionError("synthetic private state error")
+        return atomic(path, *args, **kwargs)
+
+    with patch(f"{__name__}.notes_atomic", side_effect=fail_state):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="unavailable")
+    assert (right / global_file).read_bytes() == before
+
+    receipt = right / "shared-memory-notes/rules-v1/state.json"
+    receipt_bytes = receipt.read_bytes()
+
+    def late_change(path, *args, **kwargs):
+        if path == receipt:
+            receipt.write_bytes(receipt_bytes + b" ")
+        return atomic(path, *args, **kwargs)
+
+    with patch(f"{__name__}.notes_atomic", side_effect=late_change):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="stale")
+    assert (right / global_file).read_bytes() == before and receipt.read_bytes() == receipt_bytes + b" "
+    receipt.write_bytes(receipt_bytes)
+
+    def race(staged, target, displaced):
+        if target == right / global_file and staged.name == "staged":
+            target.write_bytes(b"editor saved after check")
+        return swap(staged, target, displaced)
+
+    with patch(f"{__name__}.rules_swap", side_effect=race):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="stale")
+    assert (right / global_file).read_bytes() == b"editor saved after check"
+    (right / global_file).write_bytes(before)
+    run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True)
+    assert (right / global_file).read_bytes() == preview["merged"].encode()
+    backups = right / "shared-memory-notes/rules-v1/backups"
+    quest_private_directory(backups)
+    assert any(path.read_bytes() == before for path in backups.rglob("*.bak"))
+    assert run(left, "list")["peers"] == []  # Applying never publishes.
+    other = publish(right, global_file)
+    assert run(left, "preview", global_file, other)["base"] == preview["remote"]
+    original_remote = shared / "rules-v1" / device / "global.json"
+    intact = original_remote.read_bytes()
+    doc = json.loads(intact)
+    doc["history"][-1]["text"] = "tampering"
+    original_remote.write_bytes(notes_bytes(doc))
+    run(right, "preview", global_file, device, error="conflict")
+    original_remote.write_bytes(intact)
+    assert publish(left, global_file) == device and original_remote.read_bytes() == intact
+
+    def observe_private_stage(staged, target, displaced):
+        assert staged.is_relative_to(left) and not any(shared.rglob(".stage-*"))
+        raise PermissionError("synthetic publication failure")
+
+    (left / global_file).write_bytes(b"new publication")
+    changed = run(left, "preview", global_file)
+    with patch(f"{__name__}.rules_swap", side_effect=observe_private_stage):
+        run(left, "publish", global_file, revision=changed["revision"], apply=True, error="unavailable")
+    assert original_remote.read_bytes() == intact
+    if sys.version_info >= (3, 11):
+        for folder in (left, right):
+            (folder / "agents").mkdir()
+        (left / role).write_bytes(b'model="LOCAL_ONLY"\nsandbox_mode="workspace-write"\ndeveloper_instructions="Review."')
+        publish(left, role)
+        assert role in run(right, "list")["files"]
+        absent = run(right, "preview", role, device)
+        assert absent["remote"] == "Review." and absent["choices"] == [] and absent["local"] is None
+        run(right, "resolve", role, device, absent["revision"], "peer", apply=True, error="blocked")
+        local = b'model="private"\nsandbox_mode="read-only"\ndeveloper_instructions="Local."'
+        (right / role).write_bytes(local)
+        selected = run(right, "preview", role, device)
+
+        def change_permissions(staged, target, displaced):
+            if target == right / role and staged.name == "staged":
+                target.write_bytes(local.replace(b"read-only", b"workspace-write"))
+            return swap(staged, target, displaced)
+
+        with patch(f"{__name__}.rules_swap", side_effect=change_permissions):
+            run(right, "resolve", role, device, selected["revision"], "peer", apply=True, error="stale")
+        assert (right / role).read_bytes() == local.replace(b"read-only", b"workspace-write")
+        (right / role).write_bytes(local + b" # changed")
+        run(right, "resolve", role, device, selected["revision"], "peer", apply=True, error="stale")
+        selected = run(right, "preview", role, device)
+        run(right, "resolve", role, device, selected["revision"], "peer", apply=True)
+        assert (right / role).read_bytes() == local.replace(b"Local.", b"Review.") + b" # changed"
+    for item in shared.rglob("*.json"):
+        content = item.read_bytes()
+        assert all(term not in content for term in (b"LOCAL_ONLY", b"sandbox_mode", b"override", str(root).encode()))
+    for bad in (b"api_key = synthetic", b"example PASSWORD=synthetic", b"sandbox_mode = 'read-only'",
+                b"x" * (RULES_LIMIT + 1)):
+        (left / global_file).write_bytes(bad)
+        run(left, "preview", global_file, error="blocked")
+    (left / global_file).unlink()
+    (left / global_file).hardlink_to(left / "config.toml")
+    run(left, "preview", global_file, error="blocked")
+    assert (left / "config.toml").read_bytes() == b'local = "LOCAL_ONLY"'
+    if not is_windows():
+        backups.chmod(0o755)
+        item = run(right, "preview", global_file, device)
+        run(right, "resolve", global_file, device, item["revision"], "peer", apply=True, error="blocked")
+        backups.chmod(0o700)
+    print("self-test: managed rules exchange PASS")
 
 
 def self_test_ui_language(root: Path) -> None:
@@ -16509,6 +17509,9 @@ def command_self_test() -> int:
         self_test_manage_hooks(case_dir / "manage_hooks")
         self_test_manage_project(case_dir / "manage_project")
         self_test_manage_review(case_dir / "manage_review")
+        self_test_rules_role(case_dir / "rules_role")
+        self_test_rules_merge(case_dir / "rules_merge")
+        self_test_rules_exchange(case_dir / "rules_exchange")
         self_test_ui_language(case_dir / "ui-language")
         self_test_project_roots(case_dir / "project-roots")
         self_test_project_case(case_dir / "project-case")

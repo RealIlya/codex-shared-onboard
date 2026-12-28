@@ -177,6 +177,7 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     cmd = env.get("COMSPEC") or str(Path(env["SYSTEMROOT"]) / "System32" / "cmd.exe")
     output = run([cmd, "/d", "/c", "call", str(launcher), "--version"], env=env, cwd=root)
     assert output.strip() == f"codex-shared {version}", output
+    exercise_rules(python, script, root / "rules", env)
     assert set(codex.iterdir()) == {codex / "codex-data.txt"}
     assert set(shared.iterdir()) == {shared / "shared-data.txt"}
 
@@ -301,6 +302,64 @@ def exercise(installer: Path, root: Path, version: str) -> None:
                   Path(env["TEMP"]))
     for path, data in existing.items():
         assert path.read_bytes() == data, f"Existing file changed: {path}"
+
+
+def exercise_rules(python: Path, script: Path, root: Path, env: dict[str, str]) -> None:
+    """Check the packaged TOML reader and a real protected file outside the managed profile."""
+    import ctypes
+    from ctypes import wintypes
+
+    first, second, exchange = (root / part for part in ("source", "destination", "exchange"))
+    exchange.mkdir(parents=True)
+    role = "agents/deep_reviewer.toml"
+    for folder, mode, text in ((first, "workspace-write", "Review."), (second, "read-only", "Old.")):
+        (folder / "agents").mkdir(parents=True)
+        (folder / role).write_bytes(f'sandbox_mode="{mode}"\ndeveloper_instructions="{text}"\n'.encode())
+
+    def invoke(folder: Path, *args: str) -> dict:
+        result = json.loads(run([str(python), "-I", "-B", "-X", "utf8", str(script),
+                                 "--codex-dir", str(folder), "--shared-dir", str(exchange),
+                                 "manage", "rules", *args, "--json"], env=env, cwd=root))
+        assert result["ok"] and result["schema"] == 1
+        return result
+
+    api = ctypes.windll.advapi32
+    target = str(second / role)
+    acl = ctypes.c_void_p()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(acl), None):
+        raise ctypes.WinError()
+    try:
+        if not api.SetFileSecurityW(target, 0x80000004, acl):
+            raise ctypes.WinError()
+    finally:
+        ctypes.windll.kernel32.LocalFree(acl)
+
+    def permissions() -> str:
+        data, length = ctypes.create_string_buffer(4096), wintypes.DWORD()
+        if not api.GetFileSecurityW(target, 4, data, len(data), ctypes.byref(length)):
+            raise ctypes.WinError()
+        value = ctypes.c_wchar_p()
+        if not api.ConvertSecurityDescriptorToStringSecurityDescriptorW(data, 1, 4, ctypes.byref(value), None):
+            raise ctypes.WinError()
+        try:
+            # ReplaceFileW may mark the protected ACL auto-inherited. Require
+            # the same protection flag and exactly the same access entries.
+            return value.value.replace("D:PAI(", "D:P(")
+        finally:
+            ctypes.windll.kernel32.LocalFree(value)
+
+    original = permissions()
+    assert original == "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+    revision = invoke(first, "preview", "--file", role)["revision"]
+    invoke(first, "publish", "--file", role, "--if-match", revision, "--apply")
+    peer, = invoke(second, "list")["peers"]
+    preview = invoke(second, "preview", "--file", role, "--peer", peer)
+    assert preview["remote"] == "Review."
+    invoke(second, "resolve", "--file", role, "--peer", peer, "--if-match", preview["revision"],
+           "--choose", "peer", "--apply")
+    assert (second / role).read_bytes() == b'sandbox_mode="read-only"\ndeveloper_instructions="Review."\n'
+    assert permissions() == original, "Instruction replacement changed the local DACL"
 
 
 def main() -> None:
