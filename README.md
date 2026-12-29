@@ -19,7 +19,7 @@ diagnostics, set `CODEX_SHARED_UI_LANGUAGE=en`.
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-096).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-097).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -33,7 +33,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.6
+## Install Codex Shared 0.9.7
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -53,9 +53,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.6.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.7.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.6.exe
+.\CodexShared-Setup-0.9.7.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -71,7 +71,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.6-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.7-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -132,7 +132,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-096).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-097).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -184,13 +184,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.6.exe
-python installer/package_release.py --version 0.9.6 --windows-installer dist/CodexShared-Setup-0.9.6.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.7.exe
+python installer/package_release.py --version 0.9.7 --windows-installer dist/CodexShared-Setup-0.9.7.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.6`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.7`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -623,7 +623,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.6
+## Upgrading from 0.4.0 to 0.9.7
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -989,6 +989,17 @@ Local model and sandbox settings stay intact. `config.toml`, hooks, trust,
 credentials, chat logs and `AGENTS.override.md` are outside the exchange.
 A nonempty global override may take precedence over `AGENTS.md`.
 
+A local `AGENTS.md` that contains only whitespace or UTF-8 byte order marks
+(BOMs), including an empty file, has no instructions to publish or merge.
+Within the 32 KiB limit you can preview a peer's rules and explicitly
+accept them. Even a change to a BOM or whitespace requires a fresh preview.
+Empty role instructions and empty incoming rules remain blocked.
+
+Shared checks for sensitive settings across line endings and ignores BOMs
+during validation. Valid text keeps its original BOMs and line endings.
+An older snapshot that fails these new checks cannot serve as a merge base.
+You can still preview and accept a valid newer version in the same history.
+
 Before replacing a local file, Shared saves its complete original privately
 under `shared-memory-notes/rules-v1/backups/` in the Codex profile. These
 copies can contain private settings. Keep them outside synchronized folders.
@@ -997,6 +1008,56 @@ concurrent edits. After an interruption, list and preview verify the pending
 operation without writing. The next confirmed operation settles its receipt.
 If the bytes no longer match, stop and compare the current file, the saved
 `original.bak` and any displaced copy before restoring anything manually.
+
+### Create missing roles on another device
+
+Use **Rules → Roles** in a compatible Quest client or `manage roles` on
+Python 3.11+. Both devices need the same configured exchange folder.
+Either can send or receive, including two devices on the same OS.
+Use `manage rules` above to update the instructions of an existing role.
+
+```sh
+# Sender
+codex-shared manage roles list --json
+codex-shared manage roles preview --file agents/worker.toml --file agents/pr-explorer.toml --json
+codex-shared manage roles publish --file agents/worker.toml --file agents/pr-explorer.toml --if-match REV --apply --json
+
+# Receiver, after the folder has synchronized
+codex-shared manage roles list --json
+codex-shared manage roles list --peer DEVICE --json
+codex-shared manage roles preview --file agents/pr-explorer.toml --peer DEVICE --no-shell --json
+codex-shared manage roles create --file agents/pr-explorer.toml --peer DEVICE --no-shell --if-match REV --apply --json
+```
+
+Use the sender's portable device ID from `peers` as `DEVICE`. Review all
+items and use that preview's `revision` as `REV`. Keep the exact file order,
+peer and options. A changed input requires another preview. Choose 1–16
+distinct files. The list contains filenames only. Skip `present` (occupied
+path or role name) and `invalid` (unsupported or ambiguous). File stems
+and role names may differ. Both use `[a-z0-9][a-z0-9_-]{0,63}`. Avoid
+reserved Windows filenames and filenames containing `sync-conflict`.
+
+Each explicit publication sends the filename, `name`, `description` (up to
+2 KiB) and `developer_instructions` (up to 32 KiB) with device and integrity
+metadata. Check both text fields for secrets and machine-specific references.
+The latest plaintext template lives in `roles-v1/<device>/<stem>.json` in the
+exchange folder. Its ID and files are separate from `rules-v1`. The default
+Syncthing ignores allow these files. Custom ignore rules may prevent delivery.
+Treat incoming text as untrusted. Synchronization alone never creates a role.
+
+Creation writes only missing files in the receiving profile's `agents/`.
+A custom `worker`, `explorer` or `default` takes precedence over that built-in
+agent. Sender model, permissions and local tool restrictions are **not copied**.
+The [Codex role format](https://learn.chatgpt.com/docs/agent-configuration/subagents)
+inherits parent permissions. Omit `--model` for local defaults or supply
+`--model MODEL` during preview and creation. `--no-shell` disables only
+`features.shell_tool`. It does not give the role a separate read-only sandbox.
+
+A rejected preflight writes no roles. After it passes, each file commits
+separately. Check `complete` and every item even on exit 0. On a failure
+the earlier successes remain and later files are `skipped`. Reload after
+a partial result or interruption and preview only the remaining files.
+Never replay an uncertain write automatically.
 
 ### Set up two devices
 
