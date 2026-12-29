@@ -989,10 +989,16 @@ Local model and sandbox settings stay intact. `config.toml`, hooks, trust,
 credentials, chat logs and `AGENTS.override.md` are outside the exchange.
 A nonempty global override may take precedence over `AGENTS.md`.
 
-A local `AGENTS.md` that is empty or contains only whitespace within the
-32 KiB limit has no instructions to publish or merge. You can preview a
-peer's rules and explicitly accept them. Even a change to whitespace
-after the preview requires a fresh confirmation.
+A local `AGENTS.md` that contains only whitespace or UTF-8 byte order marks
+(BOMs), including an empty file, has no instructions to publish or merge.
+Within the 32 KiB limit you can preview a peer's rules and explicitly
+accept them. Even a change to a BOM or whitespace requires a fresh preview.
+Empty role instructions and empty incoming rules remain blocked.
+
+Shared checks for sensitive settings across line endings and ignores BOMs
+during validation. Valid text keeps its original BOMs and line endings.
+An older snapshot that fails these new checks cannot serve as a merge base.
+You can still preview and accept a valid newer version in the same history.
 
 Before replacing a local file, Shared saves its complete original privately
 under `shared-memory-notes/rules-v1/backups/` in the Codex profile. These

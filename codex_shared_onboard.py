@@ -10635,8 +10635,10 @@ RULES_PRIVATE = re.compile(
     r"(?im)-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}"
     r"|\bbearer\s+[a-z0-9._~+/=-]{8,}|://[^/\s:@]+:[^/\s@]+@"
     r"|(?<![\w-])[\"']?(?:[\w-]*_)?(?:api[_-]?key|token|password|secret|credentials|пароль|токен)"
-    r"[\"']?\s*[:=]\s*\S|^\s*(?:sandbox_mode|approval_policy|permissions|model(?:_verbosity|_reasoning_effort)?)\s*="
-    r"|^\s*\[(?:mcp_servers|sandbox_workspace_write|permissions|hooks)(?:\.|\])"
+    # Under MULTILINE, indentation must stop at LF to avoid repeatedly
+    # scanning whole runs of empty lines from every possible line start.
+    r"[\"']?\s*[:=]\s*\S|^[^\S\n]*(?:sandbox_mode|approval_policy|permissions|model(?:_verbosity|_reasoning_effort)?)\s*="
+    r"|^[^\S\n]*\[(?:mcp_servers|sandbox_workspace_write|permissions|hooks)(?:\.|\])"
 )
 
 
@@ -10649,10 +10651,25 @@ def rules_key(file: str) -> str:
     return "role-" + match[1] + ".json"
 
 
-def rules_text(text: str, *, allow_blank: bool = False) -> str:
+def rules_v1_text(text: str, *, allow_blank: bool = False) -> str:
+    """Keep the original v1 checks for every node, including superseded snapshots."""
     if (not isinstance(text, str) or (not allow_blank and not text.strip()) or len(text.encode("utf-8")) > RULES_LIMIT
             or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text)
             or RULES_PRIVATE.search(text)):
+        raise ManageError("blocked")
+    return text
+
+
+def rules_text(text: str, *, allow_blank: bool = False) -> str | None:
+    rules_v1_text(text, allow_blank=allow_blank)
+    # Inspect the same line boundaries as rules_merge, ignoring invisible BOMs
+    # only for validation. Keep the exact text for display, hashing and writes.
+    view = "\n".join(text.replace("\ufeff", "").splitlines())
+    if not view.strip():
+        if allow_blank:
+            return None
+        raise ManageError("blocked")
+    if view != text and RULES_PRIVATE.search(view):
         raise ManageError("blocked")
     return text
 
@@ -10755,7 +10772,7 @@ def rules_history(raw: bytes | None, device: str | None, file: str) -> list[dict
     for node in doc["history"]:
         if (not isinstance(node, dict) or set(node) != {"id", "previous", "source", "text"}
                 or node["source"] is not None and not notes_digest(node["source"])
-                or node != rules_snapshot(device, file, previous, node["source"], rules_text(node["text"]))):
+                or node != rules_snapshot(device, file, previous, node["source"], rules_v1_text(node["text"]))):
             raise ManageError("conflict")
         previous = node["id"]
     return doc["history"]
@@ -10787,7 +10804,13 @@ def rules_common(own: list[dict], remote: list[dict], accepted: str | None) -> s
         return None  # Missing history or a third device is a manual decision.
     parents = {nodes[key][field] for key in common for field in ("previous", "source")}
     newest = common - parents
-    return nodes[newest.pop()]["text"] if len(newest) == 1 else None
+    if len(newest) != 1:
+        return None
+    try:
+        return rules_text(nodes[newest.pop()]["text"])
+    except ManageError:
+        # An obsolete base never authorizes a merge or fallback to an older node.
+        return None
 
 
 def rules_local(profile: Path, file: str) -> tuple[bytes | None, str | None, bool]:
@@ -10803,8 +10826,7 @@ def rules_local(profile: Path, file: str) -> tuple[bytes | None, str | None, boo
             return raw, None, False  # Missing/ambiguous instructions never imply new permissions.
     # Only the comparison treats a blank AGENTS.md as missing. Keep its
     # exact bytes for the preview revision, replacement and recovery.
-    text = rules_text(raw.decode("utf-8"), allow_blank=True)
-    return raw, text if text.strip() else None, True
+    return raw, rules_text(raw.decode("utf-8"), allow_blank=True), True
 
 
 def rules_bytes(value: bytes | None) -> str | None:
@@ -10986,7 +11008,7 @@ def rules_request(ctx: Context, args: argparse.Namespace, profile: Path, private
         raise ManageError("conflict")
 
     choices = []
-    remote = history[-1]["text"] if history else None
+    remote = rules_text(history[-1]["text"]) if history else None
     base = rules_common(own, history, entry["accepted"])
     merged = None
     conflict = False
@@ -13907,15 +13929,43 @@ def self_test_rules_exchange(root: Path) -> None:
     assert {p.read_bytes() for p in private.rglob("original.bak")} == {b"", whitespace}
     guide.write_bytes(b" " * RULES_LIMIT)
     assert run(blank, "preview", global_file)["choices"] == []
-    for unsafe in (b" " * (RULES_LIMIT + 1), b"\t\x0b", b" \x1f", b"\xff"):
+    bom = b"\xef\xbb\xbf"
+    guide.write_bytes(bom)
+    invisible = run(blank, "preview", global_file)
+    assert invisible["local"] is None and invisible["choices"] == []
+    run(blank, "publish", global_file, revision=invisible["revision"], error="blocked")
+    run(blank, "publish", global_file, revision=invisible["revision"], apply=True, error="blocked")
+    old_blank = run(blank, "preview", global_file, device)
+    assert old_blank["choices"] == ["peer"] and not old_blank["conflict"] and old_blank["merged"] is None
+    padded = bom + b"\t\r\n" + bom
+    guide.write_bytes(padded)
+    run(blank, "resolve", global_file, device, old_blank["revision"], "peer", apply=True, error="stale")
+    current = run(blank, "preview", global_file, device)
+    assert current["local"] is None and current["choices"] == ["peer"]
+    run(blank, "resolve", global_file, device, current["revision"], "peer", apply=True)
+    assert guide.read_bytes() == (left / global_file).read_bytes()
+    assert padded in [p.read_bytes() for p in private.rglob("original.bak")]
+    guide.write_bytes(bom + b" " * (RULES_LIMIT - len(bom)))
+    assert run(blank, "preview", global_file)["local"] is None
+    for unsafe in (b" " * (RULES_LIMIT + 1), b"\t\x0b", b" \x1f", b"\xff",
+                   bom + b" " * (RULES_LIMIT - len(bom) + 1), bom + b"\x00", bom + b'model = "demo"'):
         guide.write_bytes(unsafe)
         run(blank, "preview", global_file, error="blocked")
+    for sep in ("\r", "\r\n", "\n", "\x85", "\u2028", "\u2029", "\n\ufeff"):
+        guide.write_bytes(("First" + sep + "[hooks]").encode())
+        run(blank, "preview", global_file, error="blocked")
+    # Many empty lines must not make the normalized settings scan quadratic.
+    dense = "Title" + "\r" * (RULES_LIMIT - 8) + "End"
+    assert rules_text(dense) == dense
+    guide.write_bytes(("\r" * (RULES_LIMIT - 8) + "\t[hooks]").encode())
+    run(blank, "preview", global_file, error="blocked")
 
     # A correctly hashed peer snapshot still cannot carry empty instructions.
     empty_peer = rules_json(first_bytes)
-    empty_peer["history"] = [rules_snapshot(device, global_file, None, None, " \n")]
-    first_path.write_bytes(notes_bytes(empty_peer))
-    run(right, "preview", global_file, device, error="blocked")
+    for invalid in (" \n", "\ufeff", "\ufeff \r\n", "\ufeff[hooks]", "First\rmodel = 'demo'"):
+        empty_peer["history"] = [rules_snapshot(device, global_file, None, None, invalid)]
+        first_path.write_bytes(notes_bytes(empty_peer))
+        run(right, "preview", global_file, device, error="blocked")
     first_path.write_bytes(first_bytes)
 
     assert run(right, "list")["files"] == [global_file] and not (right / global_file).exists()
@@ -14011,8 +14061,14 @@ def self_test_rules_exchange(root: Path) -> None:
         absent = run(right, "preview", role, device)
         assert absent["remote"] == "Review." and absent["choices"] == [] and absent["local"] is None
         run(right, "resolve", role, device, absent["revision"], "peer", apply=True, error="blocked")
-        (right / role).write_bytes(b'developer_instructions="  "')
-        assert run(right, "preview", role, device)["choices"] == []
+        for invalid in ("  ", "\ufeff \t", "\ufeffsandbox_mode = 'test'", "First\r[hooks]"):
+            raw = ("developer_instructions=" + json.dumps(invalid)).encode()
+            (right / role).write_bytes(raw)
+            assert run(right, "preview", role)["choices"] == []
+            blocked = run(right, "preview", role, device)
+            assert blocked["local"] is None and blocked["choices"] == [] and blocked["merged"] is None
+            run(right, "resolve", role, device, blocked["revision"], "peer", apply=True, error="blocked")
+            assert (right / role).read_bytes() == raw
         local = b'model="private"\nsandbox_mode="read-only"\ndeveloper_instructions="Local."'
         (right / role).write_bytes(local)
         selected = run(right, "preview", role, device)
@@ -14046,6 +14102,56 @@ def self_test_rules_exchange(root: Path) -> None:
         item = run(right, "preview", global_file, device)
         run(right, "resolve", global_file, device, item["revision"], "peer", apply=True, error="blocked")
         backups.chmod(0o700)
+
+    # Simulate a v1 client that published and accepted a BOM-only revision.
+    # A safe successor must remain usable without exposing that older base.
+    owner, receiver = root / "old-owner", root / "old-receiver"
+    owner.mkdir()
+    receiver.mkdir()
+    (owner / global_file).write_bytes(b"original")
+    origin = publish(owner, global_file)
+    chain = shared / "rules-v1" / origin / "global.json"
+    history = rules_json(chain.read_bytes())
+    first_node = history["history"][0]
+    obsolete = rules_snapshot(origin, global_file, first_node["id"], None, "\ufeff")
+    history["history"].append(obsolete)
+    chain.write_bytes(notes_bytes(history))
+    state_file = Path("shared-memory-notes/rules-v1/state.json")
+    owner_state = rules_state((owner / state_file).read_bytes())
+    owner_state["files"][global_file]["published"] = obsolete["id"]
+    (owner / state_file).write_bytes(notes_bytes(owner_state))
+    previous = rules_state(None)
+    previous["files"][global_file] = {"published": None, "accepted": obsolete["id"]}
+    quest_private_directory((receiver / state_file).parent, create=True)
+    (receiver / state_file).write_bytes(notes_bytes(previous))
+    (receiver / global_file).write_bytes(b"current")
+    run(receiver, "preview", global_file, origin, error="blocked")
+    exact = bom + b"Valid\r\nText\n" + bom + b"\n"
+    (owner / global_file).write_bytes(exact)
+    assert publish(owner, global_file) == origin
+    saved = chain.read_bytes()
+    nodes = rules_json(saved)["history"]
+    assert nodes[:2] == [first_node, obsolete] and nodes[-1]["text"].encode() == exact
+    fresh = run(receiver, "preview", global_file, origin)
+    assert fresh["remote"].encode() == exact and fresh["choices"] == ["peer"]
+    assert fresh["base"] is None and fresh["merged"] is None and fresh["conflict"]
+    run(receiver, "resolve", global_file, origin, fresh["revision"], "merge", apply=True, error="blocked")
+    run(receiver, "resolve", global_file, origin, fresh["revision"], "peer", apply=True)
+    assert (receiver / global_file).read_bytes() == exact
+    assert run(receiver, "preview", global_file, origin)["base"].encode() == exact
+    broken = rules_json(saved)
+    broken["history"][1]["text"] = "\ufeff "
+    chain.write_bytes(notes_bytes(broken))
+    run(receiver, "preview", global_file, origin, error="conflict")
+    chain.write_bytes(saved)
+    # Disjoint deletions can leave only the invisible last line.
+    (receiver / global_file).write_bytes(b"Text\n" + bom + b"\n")
+    (owner / global_file).write_bytes(bom + b"Valid\r\n" + bom + b"\n")
+    assert publish(owner, global_file) == origin
+    filtered = run(receiver, "preview", global_file, origin)
+    assert rules_merge(filtered["base"], filtered["local"], filtered["remote"]) == "\ufeff\n"
+    assert filtered["merged"] is None and filtered["conflict"] and filtered["choices"] == ["peer"]
+    run(receiver, "resolve", global_file, origin, filtered["revision"], "merge", apply=True, error="blocked")
     print("self-test: managed rules exchange PASS")
 
 
