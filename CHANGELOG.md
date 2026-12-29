@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.7
+
+- Publish selected portable role templates and create up to 16 missing
+  roles after a guarded preview. Preserve existing roles and keep model
+  and tool choices on the receiving device.
+- Allow receiving instructions into a blank local `AGENTS.md`. Account for
+  UTF-8 BOMs and line endings in validation while preserving exact bytes,
+  backups and valid later versions in existing histories.
+
 ## 0.9.6
 
 - Select Russian for Russian UI locales in setup, the Linux wizard and CLI.
