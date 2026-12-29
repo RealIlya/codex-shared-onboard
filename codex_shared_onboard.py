@@ -45,7 +45,7 @@ from typing import Callable, Iterable, Mapping
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.7"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -10035,6 +10035,17 @@ def add_manage_parsers(commands: argparse._SubParsersAction) -> None:
             item.add_argument("--peer", required=action == "resolve", action=ManageOption)
         if action == "resolve":
             item.add_argument("--choose", choices=("peer", "merge"), required=True, action=ManageOption)
+    roles = areas.add_parser("roles").add_subparsers(dest="op", required=True)
+    for action in ("list", "preview", "publish", "create"):
+        write = action in ("publish", "create")
+        item = request(roles, action, write=write)
+        if action != "list":
+            item.add_argument("--file", action="append", required=True)
+        if action != "publish":
+            item.add_argument("--peer", required=action == "create", action=ManageOption)
+        if action in ("preview", "create"):
+            item.add_argument("--model", action=ManageOption)
+            item.add_argument("--no-shell", nargs=0, action=ManageOption)
 
 
 def command_manage(args: argparse.Namespace) -> int:
@@ -10043,7 +10054,7 @@ def command_manage(args: argparse.Namespace) -> int:
             raise ManageError("invalid_request")
         ctx = setup_context(args)
         handler = {"hooks": manage_hooks, "project": manage_project, "review": manage_review,
-                   "rules": manage_rules}[args.area]
+                   "rules": manage_rules, "roles": manage_roles}[args.area]
         # Legacy helpers may print human plans and private diagnostic details.
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             payload = handler(ctx, args)
@@ -10866,7 +10877,8 @@ def rules_slot(private: Path, file: str, token: str, create: bool = False) -> Pa
     return folder
 
 
-def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool) -> bytes | None:
+def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool,
+                  *, portable: bool = False) -> bytes | None:
     """Resolve interrupted commits by exact fingerprints, never by trusting a peer tip."""
     receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
     prior, raw = setup_read(receipt), setup_read(pending)
@@ -10881,16 +10893,26 @@ def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool) -> 
     slot = rules_slot(private, file, intent["slot"])
     updated = notes_bytes(intent["next"])
     state = rules_state(updated)
-    target = exchange / state["device"] / rules_key(file) if intent["publish"] else profile / file
+    key = roles_key(file) if portable else rules_key(file)
+    target = exchange / state["device"] / key if intent["publish"] else profile / file
     if prior != updated:
         if rules_bytes(prior) != intent["prior"]:
             raise ManageError("conflict")
         actual = rules_bytes(setup_read(rules_path(target)))
-        if actual == intent["after"]:
+        if (portable and intent["before"] is None
+                and rules_bytes(setup_read(slot / "staged")) == intent["after"]):
+            # An exclusive rename consumes the staged file. An intact stage
+            # proves we never installed it, even if an editor made the target.
+            pass
+        elif actual == intent["after"]:
             saved = slot / ("displaced" if is_windows() else "staged")
             if (intent["before"] is None and setup_read(slot / "staged") is not None
                     or intent["before"] is not None and rules_bytes(setup_read(saved)) != intent["before"]):
                 raise ManageError("conflict")
+            if portable and not intent["publish"]:
+                local = roles_catalog(profile / "agents")
+                if local.unreadable or file not in local.items or file in local.invalid:
+                    raise ManageError("conflict")
             if not apply:
                 return updated
 
@@ -10911,7 +10933,8 @@ def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool) -> 
 
 
 def rules_replace(path: Path, before: bytes | None, after: bytes, check: Callable[[], None],
-                  private: Path, prior: bytes | None, state: dict, file: str, publish: bool) -> None:
+                  private: Path, prior: bytes | None, state: dict, file: str, publish: bool,
+                  after_swap: Callable[[], None] | None = None) -> None:
     """Stage outside the exchange and journal the exact approved transition before swapping."""
     receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
     updated = notes_bytes(state)
@@ -10949,6 +10972,8 @@ def rules_replace(path: Path, before: bytes | None, after: bytes, check: Callabl
             raise ManageError("stale")
         rules_swap(staged, path, saved if before is not None else None)
         swapped = True
+        if after_swap is not None:
+            after_swap()
         verify()
         notes_atomic(receipt, updated, exclusive=prior is None, before_replace=verify)
     except Exception:
@@ -10965,10 +10990,16 @@ def rules_replace(path: Path, before: bytes | None, after: bytes, check: Callabl
         if setup_read(pending) == intent:
             pending.unlink()
         raise
-    if setup_read(pending) == intent:
-        pending.unlink()
-    if publish and before is not None and setup_read(saved) == before:
-        saved.unlink()
+    try:
+        if setup_read(pending) == intent:
+            pending.unlink()
+        if publish and before is not None and setup_read(saved) == before:
+            saved.unlink()
+    except OSError:
+        # The batch must report a committed item accurately. A retained intent
+        # is verified on the next operation, never overwritten by another item.
+        if after_swap is None:
+            raise
 
 
 def rules_request(ctx: Context, args: argparse.Namespace, profile: Path, private: Path, exchange: Path) -> dict:
@@ -11068,7 +11099,285 @@ def rules_request(ctx: Context, args: argparse.Namespace, profile: Path, private
     return response
 
 
-def manage_rules(ctx: Context, args: argparse.Namespace) -> dict:
+# Portable templates are separate from rules-v1. Nothing in this protocol
+# updates an existing role or conveys the sender's execution settings.
+ROLE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+ROLE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+ROLE_FIELDS = ("name", "description", "developer_instructions")
+ROLE_BYTES = 256 * 1024
+
+
+def roles_key(file: str) -> str:
+    match = RULES_ROLE.fullmatch(file)
+    if (not match or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", match[1])
+            or "sync-conflict" in match[1]):
+        raise ManageError("invalid_request")
+    return match[1] + ".json"
+
+
+def roles_item(file: str, values: dict) -> dict:
+    roles_key(file)
+    item = {key: rules_text(values.get(key)) for key in ROLE_FIELDS}
+    if not ROLE_NAME.fullmatch(item["name"]) or len(item["description"].encode()) > 2048:
+        raise ManageError("blocked")
+    return {"file": file, **item}
+
+
+def roles_snapshot(device: str, item: dict) -> bytes:
+    body = {"schema": 1, "device": device, **item}
+    return notes_bytes({**body, "digest": notes_hash(notes_bytes(body))})
+
+
+def roles_toml(item: dict, model: str | None, no_shell: bool) -> bytes:
+    import tomllib
+
+    values = {k: item[k] for k in ROLE_FIELDS}
+    if model:
+        values["model"] = model
+    text = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items())
+    if no_shell:
+        text += "\n[features]\nshell_tool = false\n"
+        values["features"] = {"shell_tool": False}
+    # No interpolated keys, tables or options from the sender.
+    if tomllib.loads(text) != values or len(text.encode()) > ROLE_BYTES:
+        raise ManageError("blocked")
+    return text.encode()
+
+
+@dataclass
+class RoleCatalog:
+    items: dict[str, dict] = field(default_factory=dict)
+    hashes: dict[str, str] = field(default_factory=dict)
+    paths: set[str] = field(default_factory=set)
+    names: dict[str, set[str]] = field(default_factory=dict)
+    files: set[str] = field(default_factory=set)
+    invalid: set[str] = field(default_factory=set)
+    unreadable: bool = False
+
+    def occupied(self, item: dict) -> bool:
+        return item["file"] in self.paths or item["name"] in self.names
+
+
+def roles_catalog(folder: Path, device: str | None = None, *, changes_since: RoleCatalog | None = None) -> RoleCatalog:
+    """Index paths and actual names. During a batch only reparse changed files."""
+    import tomllib
+
+    result = RoleCatalog()
+    suffix = ".json" if device else ".toml"
+    total = 0
+    for path in rules_entries(folder, 512):
+        if device and "sync-conflict" in path.name.lower():
+            raise ManageError("conflict")
+        if not path.name.casefold().endswith(suffix):
+            continue
+        file = "agents/" + path.name[:-len(suffix)] + ".toml"
+        key = file.casefold()
+        if key in result.paths:
+            result.invalid.add(key)
+        result.paths.add(key)
+        if RULES_ROLE.fullmatch(file) and path.suffix == suffix:
+            result.files.add(file)
+        elif device:
+            raise ManageError("conflict")
+        try:
+            # Do not open Win32 device paths, even if they were created on Linux.
+            if is_windows() and path.is_reserved():
+                raise ValueError()
+            raw = setup_read(rules_path(path), ROLE_BYTES)
+            if raw is None:
+                raise ValueError()
+        except (OSError, ValueError):
+            result.unreadable = True
+            result.invalid.add(file)
+            continue
+        total += len(raw)
+        if total > 16 * 1024 * 1024:
+            raise ManageError("blocked")
+        result.hashes[file] = notes_hash(raw)
+        if changes_since is not None and changes_since.hashes.get(file) == result.hashes[file]:
+            continue  # These exact bytes already passed the batch's collision check.
+        try:
+            # The required fields must be real TOML strings. A leading BOM
+            # can still identify an occupied name, even in an ineligible file.
+            values = rules_json(raw) if device else tomllib.loads(raw.decode("utf-8-sig"))
+            name = values.get("name")
+            if isinstance(name, str):
+                result.names.setdefault(name.strip().casefold(), set()).add(file)
+            if not device and raw.startswith(b"\xef\xbb\xbf"):
+                raise ManageError("blocked")
+            item = roles_item(file, values)
+            if device and (type(values.get("schema")) is not int or values != rules_json(roles_snapshot(device, item))):
+                raise ManageError("blocked")
+            result.items[file] = item
+        except (ValueError, OverflowError, RecursionError):
+            result.invalid.add(file)
+    for files in result.names.values():
+        if len(files) > 1:
+            result.invalid.update(files)
+    return result
+
+
+def roles_devices(exchange: Path, device: str | None) -> list[str]:
+    peers = []
+    for path in rules_entries(exchange, 128):
+        if "sync-conflict" in path.name.lower():
+            raise ManageError("conflict")
+        if RULES_DEVICE.fullmatch(path.name.lower()):
+            if not RULES_DEVICE.fullmatch(path.name) or not rules_path(path).is_dir():
+                raise ManageError("conflict")
+            if path.name != device:
+                peers.append(path.name)
+    return sorted(peers)
+
+
+def roles_request(ctx: Context, args: argparse.Namespace, profile: Path, private: Path, exchange: Path) -> dict:
+    peer = getattr(args, "peer", None)
+    model = getattr(args, "model", None)
+    no_shell = getattr(args, "no_shell", None) is not None
+    write = args.op in ("publish", "create")
+    files = getattr(args, "file", [])
+    if (ctx.apply != write or (peer is not None and not RULES_DEVICE.fullmatch(peer))
+            or (peer is None and (model is not None or no_shell))
+            or (model is not None and not ROLE_MODEL.fullmatch(model))
+            or (args.op != "list" and not 1 <= len(files) <= 16) or len(set(files)) != len(files)):
+        raise ManageError("invalid_request")
+    if model:
+        rules_text(model)
+    for file in files:
+        roles_key(file)
+
+    prior = rules_receipt(profile, exchange, private, ctx.apply, portable=True)
+    state = rules_state(prior)
+    device = state["device"]
+    peers = roles_devices(exchange, device)
+    if peer is not None:
+        if peer == device:
+            raise ManageError("invalid_request")
+        if peer not in peers:
+            raise ManageError("stale" if write else "not_found")
+    local = roles_catalog(profile / "agents")
+    source = roles_catalog(exchange / peer, peer) if peer else local
+    invalid = source.invalid & source.files
+    present = set()
+    if peer:
+        if local.unreadable:
+            # The name hidden by a link or unreadable file might be occupied.
+            raise ManageError("blocked")
+        present = {file for file in source.files - invalid if local.occupied(source.items[file])}
+    if args.op == "list":
+        return {"local": device, "peers": peers, "files": sorted(source.files),
+                "present": sorted(present), "invalid": sorted(invalid)}
+
+    own = roles_catalog(exchange / device, device) if device and not peer else RoleCatalog()
+    entries = state["files"]
+    guards = [(file, source.hashes.get(file), own.hashes.get(file), file in present) for file in files]
+    revision = manage_revision(ctx, "roles", peer, model, no_shell, guards, rules_bytes(prior))
+    if write:
+        manage_match(args, revision)
+    if any(file not in source.files for file in files):
+        raise ManageError("not_found")
+    if invalid.intersection(files):
+        raise ManageError("blocked")
+    if present.intersection(files):
+        raise ManageError("conflict")
+    items = [source.items[file] for file in files]
+    if len({item["name"] for item in items}) != len(items):
+        raise ManageError("conflict")
+    for item in items:
+        file = item["file"]
+        if peer:
+            roles_toml(item, model, no_shell)
+        elif (file in own.invalid or own.names.get(item["name"], set()) - {file}
+              or entries.get(file, {}).get("published") != own.hashes.get(file)):
+            raise ManageError("conflict")
+    if not write:
+        return {"peer": peer, "model": model, "no_shell": no_shell, "revision": revision, "items": items}
+
+    if not peer and not device:
+        device = state["device"] = uuid.uuid4().hex
+    outcomes = []
+    complete = True
+    for item in items:
+        file = item["file"]
+        status = "skipped"
+        if complete:
+            try:
+                status, prior = roles_write_item(profile, exchange, private, source.hashes[file], own.hashes.get(file),
+                                                 prior, state, item, peer, model, no_shell, local)
+            except FileExistsError:
+                status = "conflict"
+            except ManageError as exc:
+                status = exc.code if exc.code in ("stale", "conflict", "blocked") else "unavailable"
+            except (OSError, ValueError, RuntimeError, OverflowError, RecursionError):
+                status = "unavailable"
+            complete = status in ("published", "unchanged", "created")
+        outcomes.append({"file": file, "status": status})
+    return {"complete": complete, "items": outcomes}
+
+
+def roles_write_item(profile: Path, exchange: Path, private: Path, expected: str, published: str | None,
+                     prior: bytes | None, state: dict, item: dict, peer: str | None,
+                     model: str | None, no_shell: bool, catalog: RoleCatalog) -> tuple[str, bytes | None]:
+    if setup_read(private / "pending.json") is not None:
+        raise ManageError("unavailable")
+    file = item["file"]
+    local = profile / file
+    device = state["device"]
+    remote = exchange / (peer or device) / roles_key(file)
+    src, target = (remote, local) if peer else (local, remote)
+    before = setup_read(rules_path(target), ROLE_BYTES)
+    if rules_bytes(before) != published:
+        raise ManageError("stale")
+    after = roles_toml(item, model, no_shell) if peer else roles_snapshot(device, item)
+
+    def check_source() -> None:
+        if rules_bytes(setup_read(rules_path(src), ROLE_BYTES)) != expected:
+            raise ManageError("stale")
+        for path in rules_entries(remote.parent, 512):
+            if ("sync-conflict" in path.name.casefold()
+                    or path.name.casefold() == remote.name and path.name != remote.name):
+                raise ManageError("conflict")
+
+    def check_names() -> None:
+        # Detect a same-name save under another filename up to and including
+        # the exclusive creation. Never rely on the source filename for this.
+        current = roles_catalog(profile / "agents", changes_since=catalog)
+        if current.names.get(item["name"], set()) - {file} or file in current.invalid:
+            raise ManageError("conflict")
+        if peer and current.unreadable:
+            raise ManageError("blocked")
+
+    def check() -> None:
+        if (setup_read(private / "state.json") != prior or setup_read(rules_path(target), ROLE_BYTES) != before):
+            raise ManageError("stale")
+        check_source()
+
+    def committed() -> None:
+        check_names()
+        check_source()
+
+    check_names()
+    if before == after:
+        check()
+        return "unchanged", prior
+    entry = state["files"].setdefault(file, {"published": None, "accepted": None})
+    if peer:
+        entry["accepted"] = expected
+    else:
+        entry["published"] = notes_hash(after)
+    rules_replace(target, before, after, check, private, prior, state, file, not peer, after_swap=committed)
+    if peer:
+        catalog.hashes[file] = notes_hash(after)
+    return ("created" if peer else "published"), notes_bytes(state)
+
+
+def manage_roles(ctx: Context, args: argparse.Namespace) -> dict:
+    if sys.version_info < (3, 11):
+        raise ManageError("unavailable")
+    return manage_rules(ctx, args, portable=True)
+
+
+def manage_rules(ctx: Context, args: argparse.Namespace, *, portable: bool = False) -> dict:
     try:
         profile, shared = (local_path_identity(rules_path(p)) for p in (ctx.codex_dir, ctx.shared_dir))
         for folder in (profile, shared):
@@ -11077,13 +11386,16 @@ def manage_rules(ctx: Context, args: argparse.Namespace) -> dict:
                 raise ManageError("unavailable")
         if auto_project_overlap(profile, profile, shared):
             raise ManageError("blocked")
-        private = rules_path(profile / "shared-memory-notes" / "rules-v1")
-        exchange = rules_path(shared / "rules-v1")
+        area = "roles-v1" if portable else "rules-v1"
+        private = rules_path(profile / "shared-memory-notes" / area)
+        exchange = rules_path(shared / area)
         if any(path_exists_or_link(p / ".stfolder") for p in (private, *private.parents)):
             raise ManageError("blocked")
         if ctx.apply or private.exists():
             quest_private_directory(private, create=ctx.apply)
         with notes_lock(private, ctx.apply):
+            if portable:
+                return roles_request(ctx, args, profile, private, exchange)
             return rules_request(ctx, args, profile, private, exchange)
     except ManageError:
         raise
@@ -14153,6 +14465,244 @@ def self_test_rules_exchange(root: Path) -> None:
     assert filtered["merged"] is None and filtered["conflict"] and filtered["choices"] == ["peer"]
     run(receiver, "resolve", global_file, origin, filtered["revision"], "merge", apply=True, error="blocked")
     print("self-test: managed rules exchange PASS")
+
+
+def self_test_portable_roles(root: Path) -> None:
+    import fnmatch
+    from unittest.mock import patch
+
+    if sys.version_info < (3, 11):
+        return
+    import tomllib
+
+    sender, receiver, shared = (root / part for part in ("sender", "receiver", "shared"))
+    for directory in (sender / "agents", receiver / "agents", shared):
+        directory.mkdir(parents=True)
+    ctx = Context(sender, shared, apply=True)
+    with (patch(f"{__name__}.tool_path", return_value="synthetic"),
+          patch(f"{__name__}.syncthing_request", side_effect=[(200, "[]"), (200, "")]) as api):
+        prepare_shared_layout(ctx)
+        configure_syncthing_folder(ctx, "synthetic", "synthetic")
+    config = api.call_args.kwargs["body"]
+    assert config["type"] == "sendreceive" and Path(config["path"]).samefile(shared)
+    ignores = (shared / ".stignore").read_text(encoding="utf-8").splitlines()
+
+    def run(profile, *args):
+        argv = ["--codex-dir", str(profile), "--shared-dir", str(shared),
+                "manage", "roles", *args, "--json"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        assert not err.getvalue() and len(out.getvalue().splitlines()) == 1
+        result = json.loads(out.getvalue())
+        assert result["schema"] == 1 and code in (0, 1), result
+        assert result["ok"] == (code == 0), result
+        return result
+
+    def options(files, peer=None, model=None, no_shell=False):
+        args = []
+        for file in files:
+            args.extend(("--file", file))
+        if peer is not None:
+            args.extend(("--peer", peer))
+        if model is not None:
+            args.extend(("--model", model))
+        if no_shell:
+            args.append("--no-shell")
+        return args
+
+    def preview(profile, files, **kwargs):
+        result = run(profile, "preview", *options(files, **kwargs))
+        assert result["ok"], result
+        return result
+
+    def apply(profile, action, files, revision, **kwargs):
+        return run(profile, action, *options(files, **kwargs), "--if-match", revision, "--apply")
+
+    files = [f"agents/check_{i}.toml" for i in range(12)]
+    files[0] = "agents/pr-explorer.toml"
+    for i, file in enumerate(files):
+        name = "pr_explorer" if i == 0 else f"check_{i}"
+        raw = (f'name = "{name}"\n description = "Review item {i}"\n'
+               'model = "private-model"\n sandbox_mode = "workspace-write"\n'
+               'model_verbosity = "low"\n'
+               f'developer_instructions = "Review item {i} carefully."\n')
+        (sender / file).write_text(raw, encoding="utf-8")
+    p = preview(sender, files)
+    assert len(p["items"]) == 12 and p["items"][0]["name"] == "pr_explorer"
+    result = apply(sender, "publish", files, p["revision"])
+    assert result["ok"] and result["complete"], result
+    assert all(x["status"] == "published" for x in result["items"])
+    device = run(sender, "list")["local"]
+    assert device and set(run(receiver, "list", "--peer", device)["files"]) == set(files)
+    wire = b"".join(p.read_bytes() for p in (shared / "roles-v1").rglob("*.json"))
+    assert all(s not in wire for s in (b"private-model", b"workspace-write", b"model_verbosity", b"sandbox_mode"))
+    assert not (shared / "rules-v1").exists() and not (shared / "memory-notes").exists()
+    assert not list(iter_shared_skills(ctx)) and not notes_shared(shared / "memory-notes")
+    for path in (shared / "roles-v1").rglob("*.json"):
+        assert not any(fnmatch.fnmatchcase(path.relative_to(shared).as_posix(), rule.removeprefix("(?d)"))
+                       for rule in ignores)
+    assert run(receiver, "preview", *options([f"agents/r{i}.toml" for i in range(17)]))["error"] == "invalid_request"
+    assert not run(receiver, "preview", *options(files[:1] * 2, device))["ok"]
+    for bad in ("agents/con.toml", "agents/a-sync-conflict-x.toml", "../agents/a.toml"):
+        assert run(receiver, "preview", *options([bad], device))["error"] == "invalid_request"
+    q = preview(sender, files[:1])
+    assert apply(sender, "publish", files[:1], q["revision"])["items"][0]["status"] == "unchanged"
+
+    opts = dict(peer=device, model="chosen-model", no_shell=True)
+    p = preview(receiver, files, **opts)
+    assert p["model"] == "chosen-model" and p["no_shell"]
+    result = apply(receiver, "create", files, p["revision"], **opts)
+    assert result["ok"] and result["complete"], result
+    assert all(x["status"] == "created" for x in result["items"])
+    first = receiver / files[0]
+    data = tomllib.loads(first.read_text(encoding="utf-8"))
+    assert data["name"] == "pr_explorer" and data["model"] == "chosen-model"
+    assert data["features"]["shell_tool"] is False and "sandbox_mode" not in data
+    original = first.read_bytes()
+    assert run(receiver, "preview", *options(files[:1], device))["error"] == "conflict"
+    assert first.read_bytes() == original
+
+    # An occupied role name under another filename must also block creation.
+    first.unlink()
+    other = receiver / "agents/other.toml"
+    other.write_bytes(original)
+    listing = run(receiver, "list", "--peer", device)
+    assert files[0] in listing["present"]
+    result = run(receiver, "preview", *options(files[:1], device))
+    assert not first.exists() and other.read_bytes() == original
+    assert result["error"] == "conflict"
+    other.write_bytes(b"\xef\xbb\xbf" + original)
+    assert files[0] in run(receiver, "list", "--peer", device)["present"]
+
+    # Options and source changes invalidate the exact preview.
+    other.unlink()
+    p = preview(receiver, [files[0]], **opts)
+    result = apply(receiver, "create", [files[0]], p["revision"], peer=device)
+    assert not first.exists() and result["error"] == "stale"
+    source = sender / files[0]
+    raw = source.read_bytes()
+    q = preview(sender, [files[0]])
+    source.write_bytes(raw + b"# local-only edit\n")
+    assert apply(sender, "publish", [files[0]], q["revision"])["error"] == "stale"
+    source.write_bytes(raw.replace(b"carefully", b"independently"))
+    q = preview(sender, [files[0]])
+    assert apply(sender, "publish", [files[0]], q["revision"])["complete"]
+    result = apply(receiver, "create", [files[0]], p["revision"], **opts)
+    assert not first.exists() and result["error"] == "stale"
+
+    # A file created after the final check must never be replaced.
+    selected = [files[1], files[0], files[2]]
+    (receiver / files[1]).unlink()
+    (receiver / files[2]).unlink()
+    p = preview(receiver, selected, peer=device)
+    swap = rules_swap
+
+    def race(staged, target, displaced):
+        if target == first:
+            target.write_bytes(b"external creation")
+        return swap(staged, target, displaced)
+
+    with patch(f"{__name__}.rules_swap", side_effect=race):
+        result = apply(receiver, "create", selected, p["revision"], peer=device)
+    assert first.read_bytes() == b"external creation" and not result["complete"]
+    assert [x["status"] for x in result["items"]] == ["created", "conflict", "skipped"]
+    assert set(tomllib.loads((receiver / files[1]).read_text(encoding="utf-8"))) == set(ROLE_FIELDS)
+    assert not (receiver / files[2]).exists()
+    first.unlink()
+
+    def alias_race(staged, target, displaced):
+        if target == first:
+            other.write_bytes(original)
+        return swap(staged, target, displaced)
+
+    p = preview(receiver, files[:1], peer=device)
+    with patch(f"{__name__}.rules_swap", side_effect=alias_race):
+        result = apply(receiver, "create", files[:1], p["revision"], peer=device)
+    assert result["items"][0]["status"] == "conflict" and not first.exists() and other.read_bytes() == original
+    other.unlink()
+
+    # Recheck the selected snapshot at commit, including byte-only changes.
+    remote = shared / "roles-v1" / device / roles_key(files[0])
+    snapshot = remote.read_bytes()
+
+    def snapshot_race(staged, target, displaced):
+        if target == first:
+            remote.write_bytes(snapshot + b" ")
+        return swap(staged, target, displaced)
+
+    with patch(f"{__name__}.rules_swap", side_effect=snapshot_race):
+        result = apply(receiver, "create", files[:1], p["revision"], peer=device)
+    assert result["items"][0]["status"] == "stale" and not first.exists()
+    remote.write_bytes(notes_bytes({**rules_json(snapshot), "model": "untrusted"}))
+    assert files[0] in run(receiver, "list", "--peer", device)["invalid"]
+    remote.write_bytes(snapshot)
+    assert (receiver / files[1]).exists() and not (receiver / "config.toml").exists()
+
+    # An interrupted exclusive create must never claim a racing editor's file.
+    class Interrupted(BaseException):
+        pass
+
+    recovery = root / "recovery"
+    recovery.mkdir()
+    pending = recovery / "shared-memory-notes/roles-v1/pending.json"
+    target_file = recovery / files[0]
+    alias = recovery / "agents/alternate.toml"
+
+    def interrupt(staged, target, displaced):
+        if target == target_file:
+            target.write_bytes(original)
+        else:
+            swap(staged, target, displaced)
+            alias.write_bytes(target.read_bytes())
+        raise Interrupted()
+
+    for file in files[:2]:
+        p = preview(recovery, [file], peer=device)
+        with patch(f"{__name__}.rules_swap", side_effect=interrupt):
+            try:
+                apply(recovery, "create", [file], p["revision"], peer=device)
+            except Interrupted:
+                pass
+            else:
+                raise AssertionError("expected interruption")
+        assert pending.exists() and target_file.read_bytes() == original
+        if file == files[0]:
+            assert file in run(recovery, "list", "--peer", device)["present"]
+        else:
+            assert run(recovery, "list")["error"] == "conflict"
+            alias.unlink()
+            assert file in run(recovery, "list", "--peer", device)["present"]
+    assert pending.exists()  # Read-only discovery never settles an interrupted write.
+    p = preview(recovery, files[2:3], peer=device)
+    unlink = Path.unlink
+
+    def deny_cleanup(path, *args, **kwargs):
+        if path == pending and (recovery / files[2]).exists():
+            raise PermissionError("simulated cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    with patch.object(Path, "unlink", deny_cleanup):
+        result = apply(recovery, "create", files[2:3], p["revision"], peer=device)
+    assert result["complete"] and result["items"][0]["status"] == "created" and pending.exists()
+    p = preview(recovery, files[3:4], peer=device)
+    assert apply(recovery, "create", files[3:4], p["revision"], peer=device)["complete"]
+    assert not pending.exists() and target_file.read_bytes() == original
+
+    # Blank and unsafe instructions are never eligible for publication.
+    for text in ("", "\ufeff \r\n", "[hooks]\ncommand = 'demo'"):
+        source.write_text('name = "pr_explorer"\ndescription = "Review"\n'
+                          + "developer_instructions = " + json.dumps(text) + "\n", encoding="utf-8")
+        listing = run(sender, "list")
+        assert files[0] in listing["invalid"]
+    source.write_text('name = "pr_explorer"\ndescription = "Review"\n', encoding="utf-8")
+    assert files[0] in run(sender, "list")["invalid"]
+    for key in ROLE_FIELDS:
+        values = dict(name="pr_explorer", description="Review", developer_instructions="Review safely.")
+        source.write_text("".join(f"{k} = {'1e5' if key == k else json.dumps(v)}\n" for k, v in values.items()),
+                          encoding="utf-8")
+        assert files[0] in run(sender, "list")["invalid"]
+    print("self-test: portable roles PASS")
 
 
 def self_test_ui_language(root: Path) -> None:
@@ -17783,6 +18333,7 @@ def command_self_test() -> int:
         self_test_rules_role(case_dir / "rules_role")
         self_test_rules_merge(case_dir / "rules_merge")
         self_test_rules_exchange(case_dir / "rules_exchange")
+        self_test_portable_roles(case_dir / "portable_roles")
         self_test_ui_language(case_dir / "ui-language")
         self_test_project_roots(case_dir / "project-roots")
         self_test_project_case(case_dir / "project-case")
