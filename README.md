@@ -922,6 +922,14 @@ pending items per page. Use `--offset` with `next_offset` until it is null.
 
 - `hooks install` and `hooks remove` manage only the matching Shared hooks.
   Check trust separately in Codex. Registration cannot confirm execution.
+  After `stale`, reload and review the current handlers. A successful
+  replacement retains the displaced file as `hooks.json.bak-local-*`.
+  A save through an already open file handle can land in that backup.
+  If `conflict` persists after an interruption or concurrent edits, stop
+  editing and compare `hooks.json`, its backups and any files in the
+  profile's `shared-memory-notes/automation/setup/hook-staging/` folder.
+  Never delete unreviewed copies. Move them to private storage after review,
+  reconcile your handlers locally and reload before trying again.
 - `project update` keeps unrelated policies. Use `--capture all` only to
   include all chats. Changing scope with automatic topics requires
   `--review-only`, which revokes automatic approval. Stopping with

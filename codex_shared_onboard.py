@@ -1404,6 +1404,12 @@ def notes_roots(ctx: Context) -> tuple[Path, Path]:
 
 
 def notes_json(path: Path) -> dict:
+    notes_safe_path(path)
+    with path.open("rb") as stream:
+        return _notes_json_bytes(path, stream.read(NOTE_JSON_LIMIT + 1))
+
+
+def _notes_json_bytes(path: Path, data: bytes) -> dict:
     def unique(pairs: list[tuple[str, object]]) -> dict:
         result = {}
         for key, value in pairs:
@@ -1412,9 +1418,6 @@ def notes_json(path: Path) -> dict:
             result[key] = value
         return result
 
-    notes_safe_path(path)
-    with path.open("rb") as stream:
-        data = stream.read(NOTE_JSON_LIMIT + 1)
     if len(data) > NOTE_JSON_LIMIT:
         raise ValueError(ui_message("Oversized notes JSON: {0}", path))
     result = json.loads(data, object_pairs_hook=unique)
@@ -3426,9 +3429,9 @@ def _hook_owned(handler: object, command: str, command_windows: str) -> bool:
 
 
 def auto_hook_document(path: Path, command: str, command_windows: str, *,
-                       alternates: tuple[tuple[str, str], ...] = ()) -> dict | None:
-    if path.exists():
-        document = notes_json(path)
+                       alternates: tuple[tuple[str, str], ...] = (), raw: bytes | None = None) -> dict | None:
+    if raw is not None or path.exists():
+        document = _notes_json_bytes(path, raw) if raw is not None else notes_json(path)
         if not isinstance(document.get("hooks"), dict):
             raise ValueError(ui_message("Unsupported hooks.json shape: {0}", path))
         current = document["hooks"]
@@ -10082,12 +10085,21 @@ def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
                                     for p in (sys.executable, __file__)):
             raise ValueError("Install the hook script and Python outside the shared folder")
         commands = _auto_memory_commands(ctx)
-        lock = auto_root(ctx) / "setup" if op != "list" else None
+        store = auto_root(ctx) if op != "list" else profile / "shared-memory-notes" / "automation"
+        lock = store / "setup"
+        folder = rules_path(lock / "hook-staging")
     except (ValueError, RuntimeError) as exc:
         raise ManageError("blocked") from exc
     except OSError as exc:
         raise ManageError("unavailable") from exc
 
+    def check_recovery() -> None:
+        # A crash or a second editor save during rollback can leave the last
+        # version here. Never present a clean result or overwrite that version.
+        if folder.exists() and any(folder.iterdir()):
+            raise ManageError("conflict")
+
+    check_recovery()
     # Exact bytes include unowned entries and formatting. The command pair binds
     # ownership to this launcher and profile without returning either path.
     def revision(raw: bytes | None) -> str:
@@ -10103,7 +10115,9 @@ def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
             raise ManageError("stale")
 
     try:
-        document = auto_hook_document(path, *commands)
+        # Parse exactly the approved bytes, even if an editor briefly installs
+        # a different file and restores the original before the next check.
+        document = auto_hook_document(path, *commands, raw=before) if before is not None else None
     except (ValueError, RecursionError) as exc:
         recheck()
         raise ManageError("conflict") from exc
@@ -10129,15 +10143,8 @@ def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
     if not ctx.apply or after == original:
         return result
 
-    # Share the legacy `memories hooks` profile lock. A last exact-byte compare
-    # also protects against external edits while staging the new document.
-    def before_replace() -> None:
-        recheck()
-        if before is not None:
-            backup = notes_safe_path(next_backup_path(path))
-            notes_atomic(backup, before, exclusive=True)
-            recheck()
-
+    # Keep the legacy profile lock and exact backup. An editor need not hold
+    # this lock, so also inspect the file actually displaced at commit.
     with contextlib.ExitStack() as active:
         try:
             active.enter_context(notes_lock(lock, True))
@@ -10145,7 +10152,45 @@ def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
             raise ManageError("blocked") from exc
         recheck()
         try:
-            notes_atomic(path, after, exclusive=before is None, before_replace=before_replace)
+            if any(path_exists_or_link(p / ".stfolder") for p in (lock, folder)):
+                raise ManageError("blocked")
+            quest_private_directory(folder, create=True)
+            check_recovery()
+            staged = folder / (uuid.uuid4().hex + ".new")
+            saved = staged.with_suffix(".old") if is_windows() else staged
+            aborted = staged.with_suffix(".aborted")
+
+            def discard_proposal() -> None:
+                # On Linux a swap leaves the displaced file at the staging
+                # name. Only discard our own exact, uncommitted output.
+                for candidate in (staged, aborted):
+                    with contextlib.suppress(ManageError, OSError):
+                        if _manage_hooks_read(candidate) == after:
+                            candidate.unlink()
+
+            notes_atomic(staged, after, exclusive=True)
+            active.callback(discard_proposal)
+            if _manage_hooks_read(staged) != after:
+                raise ManageError("stale")
+            recheck()
+            try:
+                rules_swap(staged, path, saved if before is not None else None)
+            except OSError:
+                recheck()  # A late exclusive create or removal is stale.
+                raise
+            if before is not None:
+                try:
+                    if _manage_hooks_read(saved) != before:
+                        raise ManageError("stale")
+                    # Keep the actual file as the backup. On Linux an editor
+                    # can still hold and save through its original descriptor.
+                    rules_swap(saved, notes_safe_path(next_backup_path(path)), None)
+                except (ManageError, OSError, ValueError):
+                    if _manage_hooks_read(path) == after:
+                        rules_swap(saved, path, aborted)
+                    raise
+            if _manage_hooks_read(path) != after:
+                raise ManageError("stale")
         except ManageError:
             raise
         except ValueError as exc:
@@ -13038,6 +13083,17 @@ def self_test_manage_hooks(root: Path) -> None:
         rejected("blocked", "install", revision, apply=True)
         assert_true(request("list") == missing, "list does not wait for the write lock")
     assert_true(not config.exists() and not shared.exists(), "blocked install changes no hook or exchange files")
+    swap = rules_swap
+
+    def concurrent_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        if target == config and staged.suffix == ".new" and not config.exists():
+            config.write_bytes(b'{"hooks":{},"keep":true}')
+        swap(staged, target, displaced)
+
+    with patch.dict(globals(), {"rules_swap": concurrent_save}):
+        rejected("stale", "install", revision, apply=True)
+    assert_true(config.read_bytes() == b'{"hooks":{},"keep":true}', "exclusive create keeps a concurrent new file")
+    config.unlink()
     installed = request("install", revision, apply=True)
     assert_true(installed["applied"] and installed["events"] == events and installed["revision"] != revision,
                 "first install opts into the three registrations")
@@ -13058,7 +13114,16 @@ def self_test_manage_hooks(root: Path) -> None:
     unrelated = request("list")
     assert_true(unrelated["events"] == [], "unrelated hooks never count as Shared")
     backup_set = set(profile.glob("hooks.json.bak-local-*"))
-    updated = request("install", unrelated["revision"], apply=True)
+    def transient_save(path: Path, *commands: str, **options: object) -> dict | None:
+        config.write_bytes(b'{"hooks":{}}')
+        try:
+            return validator(path, *commands, **options)
+        finally:
+            config.write_bytes(original)
+
+    validator = auto_hook_document
+    with patch.dict(globals(), {"auto_hook_document": transient_save}):
+        updated = request("install", unrelated["revision"], apply=True)
     assert_true(updated == {**request("list"), "applied": True} and updated["events"] == events, "stable applied revision")
     added = set(profile.glob("hooks.json.bak-local-*")) - backup_set
     assert_true(len(added) == 1 and next(iter(added)).read_bytes() == original, "backup preserves the exact prior bytes")
@@ -13082,7 +13147,7 @@ def self_test_manage_hooks(root: Path) -> None:
     atomic = notes_atomic
 
     def interpose(path: Path, data: bytes, **options: object) -> None:
-        if path == config:
+        if path.suffix == ".new":
             config.write_bytes(changed_before + b"\n")
         atomic(path, data, **options)
 
@@ -13091,11 +13156,58 @@ def self_test_manage_hooks(root: Path) -> None:
     assert_true(config.read_bytes() == changed_before + b"\n" and request("list")["events"] == guarded["events"],
                 "same-count stale edit is preserved")
     current = request("list")
-    with patch.object(os, "replace", side_effect=PermissionError("simulated locked hooks file")):
+    with patch(f"{__name__}.rules_swap", side_effect=PermissionError("simulated locked hooks file")):
         rejected("unavailable", "remove", current["revision"], apply=True)
     assert_true(request("list") == current and config.read_bytes() == changed_before + b"\n",
                 "replacement failure keeps the previous file and allows retry")
-    removed = request("remove", current["revision"], apply=True)
+
+    def last_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        nonlocal intercepted
+        if not intercepted and target == config:
+            intercepted = True
+            config.write_bytes(editor_bytes)
+        swap(staged, target, displaced)
+
+    for action, data in (("install", original), ("remove", changed_before)):
+        config.write_bytes(data)
+        intercepted = False
+        editor_bytes = notes_bytes({**json.loads(data), "unrelated": "editor"})
+        current = request("list")
+        with patch.dict(globals(), {"rules_swap": last_save}):
+            rejected("stale", action, current["revision"], apply=True)
+        assert_true(intercepted and config.read_bytes() == editor_bytes and not shared.exists(),
+                    "last-window hook edits survive install and remove")
+    assert_true(not list((lock / "hook-staging").iterdir()), "failed writes leave no staged proposals")
+    # Another save can arrive even during rollback. Keep it for recovery
+    # and block a misleading clean list until the user inspects both files.
+    saves = iter((b'{"hooks":{},"first":true}', b'{"hooks":{},"second":true}'))
+
+    def double_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        if target == config:
+            config.write_bytes(next(saves))
+        swap(staged, target, displaced)
+
+    current = request("list")
+    with patch.dict(globals(), {"rules_swap": double_save}):
+        rejected("stale", "remove", current["revision"], apply=True)
+    rejected("conflict", "list")
+    rejected("conflict", "install", current["revision"], apply=True)
+    recovery, = (lock / "hook-staging").iterdir()
+    assert_true(json.loads(recovery.read_bytes()).get("second") and json.loads(config.read_bytes()).get("first"),
+                "retain both saves when a second edit races rollback")
+    recovery.rename(root / "inspected-save")
+
+    config.write_bytes(changed_before + b"\n")
+    current = request("list")
+    with contextlib.ExitStack() as writers:
+        if not is_windows():
+            writer = writers.enter_context(config.open("ab"))
+        removed = request("remove", current["revision"], apply=True)
+        if not is_windows():
+            writer.write(b"  \n")
+            writer.flush()
+            assert_true(any(p.read_bytes() == changed_before + b"\n  \n" for p in profile.glob("hooks.json.bak-local-*")),
+                        "an editor saving to an open descriptor still writes to the retained backup")
     assert_true(removed == {**request("list"), "applied": True} and json.loads(config.read_bytes()) == original_doc,
                 "remove preserves unrelated handlers, metadata and empty arrays")
     backup_set = set(profile.glob("hooks.json.bak-local-*"))
