@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.8
+
+- Reuse existing portable role templates for creation and comparison.
+  Distinguish matching instructions, differences and identity collisions
+  without changing the default list response.
+- Update one role's instructions after explicit comparison. Recheck both
+  files, preserve local TOML settings and keep a private recovery copy.
+  Legacy rules history and global instructions remain separate.
+
 ## 0.9.7
 
 - Publish selected portable role templates and create up to 16 missing
