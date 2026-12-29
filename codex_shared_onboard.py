@@ -10649,8 +10649,8 @@ def rules_key(file: str) -> str:
     return "role-" + match[1] + ".json"
 
 
-def rules_text(text: str) -> str:
-    if (not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > RULES_LIMIT
+def rules_text(text: str, *, allow_blank: bool = False) -> str:
+    if (not isinstance(text, str) or (not allow_blank and not text.strip()) or len(text.encode("utf-8")) > RULES_LIMIT
             or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text)
             or RULES_PRIVATE.search(text)):
         raise ManageError("blocked")
@@ -10801,7 +10801,10 @@ def rules_local(profile: Path, file: str) -> tuple[bytes | None, str | None, boo
             return raw, rules_text(rules_role_text(raw)), True
         except ManageError:
             return raw, None, False  # Missing/ambiguous instructions never imply new permissions.
-    return raw, rules_text(raw.decode("utf-8")), True
+    # Only the comparison treats a blank AGENTS.md as missing. Keep its
+    # exact bytes for the preview revision, replacement and recovery.
+    text = rules_text(raw.decode("utf-8"), allow_blank=True)
+    return raw, text if text.strip() else None, True
 
 
 def rules_bytes(value: bytes | None) -> str | None:
@@ -13867,6 +13870,54 @@ def self_test_rules_exchange(root: Path) -> None:
     run(left, "list", error="conflict")  # Do not adopt a different, even valid, tip.
     first_path.write_bytes(first_bytes)
     run(left, "preview", global_file, device, error="invalid_request")
+
+    # No local instructions to compare, but a real file to guard and back up.
+    blank = root / "blank"
+    blank.mkdir()
+    guide = blank / global_file
+    private = blank / "shared-memory-notes/rules-v1"
+    missing = run(blank, "preview", global_file, device)
+    guide.write_bytes(b"")
+    empty = run(blank, "preview", global_file)
+    assert empty["local"] is None and empty["choices"] == []
+    run(blank, "publish", global_file, revision=empty["revision"], apply=True, error="blocked")
+    run(blank, "resolve", global_file, device, missing["revision"], "peer", apply=True, error="stale")
+    initial = run(blank, "preview", global_file, device)
+    assert initial["choices"] == ["peer"] and initial["local"] is None and not initial["conflict"]
+    assert interrupt(blank, "resolve", global_file, device, initial["revision"], "peer") is None
+    assert guide.read_bytes() == (left / global_file).read_bytes()
+    assert rules_json((private / "pending.json").read_bytes())["before"] == notes_hash(b"")
+    assert [p.read_bytes() for p in private.rglob("original.bak")] == [b""]
+    recovered = run(blank, "preview", global_file, device)
+    run(blank, "resolve", global_file, device, recovered["revision"], "peer", apply=True)
+    assert not (private / "pending.json").exists()
+
+    guide.write_bytes(b" ")
+    earlier = run(blank, "preview", global_file, device)
+    whitespace = "\t \r\n\u2003".encode()
+    guide.write_bytes(whitespace)
+    run(blank, "resolve", global_file, device, earlier["revision"], "peer", apply=True, error="stale")
+    selected = run(blank, "preview", global_file, device)
+    assert selected["local"] is None and selected["remote"] == initial["remote"] and selected["choices"] == ["peer"]
+    assert not selected["conflict"] and selected["merged"] is None
+    run(blank, "resolve", global_file, device, selected["revision"], "merge", apply=True, error="blocked")
+    assert guide.read_bytes() == whitespace
+    run(blank, "resolve", global_file, device, selected["revision"], "peer", apply=True)
+    assert guide.read_bytes() == (left / global_file).read_bytes()
+    assert {p.read_bytes() for p in private.rglob("original.bak")} == {b"", whitespace}
+    guide.write_bytes(b" " * RULES_LIMIT)
+    assert run(blank, "preview", global_file)["choices"] == []
+    for unsafe in (b" " * (RULES_LIMIT + 1), b"\t\x0b", b" \x1f", b"\xff"):
+        guide.write_bytes(unsafe)
+        run(blank, "preview", global_file, error="blocked")
+
+    # A correctly hashed peer snapshot still cannot carry empty instructions.
+    empty_peer = rules_json(first_bytes)
+    empty_peer["history"] = [rules_snapshot(device, global_file, None, None, " \n")]
+    first_path.write_bytes(notes_bytes(empty_peer))
+    run(right, "preview", global_file, device, error="blocked")
+    first_path.write_bytes(first_bytes)
+
     assert run(right, "list")["files"] == [global_file] and not (right / global_file).exists()
     first = run(right, "preview", global_file, device)
     assert first["local"] is None and first["base"] is None and first["choices"] == ["peer"]
@@ -13960,6 +14011,8 @@ def self_test_rules_exchange(root: Path) -> None:
         absent = run(right, "preview", role, device)
         assert absent["remote"] == "Review." and absent["choices"] == [] and absent["local"] is None
         run(right, "resolve", role, device, absent["revision"], "peer", apply=True, error="blocked")
+        (right / role).write_bytes(b'developer_instructions="  "')
+        assert run(right, "preview", role, device)["choices"] == []
         local = b'model="private"\nsandbox_mode="read-only"\ndeveloper_instructions="Local."'
         (right / role).write_bytes(local)
         selected = run(right, "preview", role, device)
