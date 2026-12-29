@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import contextvars
 import datetime as dt
 import hashlib
 import io
@@ -39,12 +40,12 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 
 APP_NAME = "codex-shared-onboard"
 OPERATOR_APP_NAME = "codex-shared"
-APP_VERSION = "0.9.4"
+APP_VERSION = "0.9.6"
 CLI_NAME_ENV = "CODEX_SHARED_CLI_NAME"
 CODEX_ANALYSIS_SEPARATOR = "--- Codex analysis ---"
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
@@ -115,6 +116,8 @@ MEMORIES_HELP_EPILOG = """Memory sharing commands:
 
   Opt-in automatic exchange (separate from whole-directory copies)
     1. project enable NAME --root PATH (--session ID | --all-sessions | --receive-only) [--apply]
+       project list --json
+       project create NAME --root ABSOLUTE_PATH [--capture] --json [--apply]
     2. hooks install [--apply]  (review and trust in Codex)
     3. daemon [--native [--no-native-wake]] [--once] [--apply]
        Run extraction, exchange and consolidation. With --native, also start a
@@ -298,6 +301,135 @@ class StatusOverview:
     review: int = 0
 
 
+UI_LANGUAGE_ENV = "CODEX_SHARED_UI_LANGUAGE"
+_RUSSIAN_UI = contextvars.ContextVar("russian_ui", default=False)
+
+
+def windows_ui_language(language_id: int) -> str:
+    # Primary language ID, independent of the region, keyboard and code page.
+    return "ru" if language_id & 0x3FF == 0x19 else "en"
+
+
+def posix_ui_language(env: Mapping[str, str]) -> str:
+    name = env.get("LC_ALL") or env.get("LC_MESSAGES") or env.get("LANG") or "C"
+    if re.split(r"[.@]", name, 1)[0].lower() not in ("c", "posix"):
+        name = next((part for part in env.get("LANGUAGE", "").split(":") if part), name)
+    return "ru" if re.match(r"^ru(?:$|[-_.@])", name, re.I | re.ASCII) else "en"
+
+
+def ui_language() -> str:
+    override = os.environ.get(UI_LANGUAGE_ENV, "")
+    if override:
+        return "ru" if override.lower() == "ru" else "en"
+    if is_windows():
+        import ctypes
+        try:
+            return windows_ui_language(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+        except (AttributeError, OSError):
+            return "en"
+    return posix_ui_language(os.environ)
+
+
+class UiMessage(str):
+    """Keep the English diagnostic for logic and storage. Only translate at display time."""
+
+    translated: str
+
+
+def ui_display(text: str) -> str:
+    if not _RUSSIAN_UI.get():
+        return text
+    if isinstance(text, UiMessage):
+        return text.translated
+    return RU_MESSAGES.get(text, text)
+
+
+def ui_detail(value: object) -> object:
+    # Only known application errors have translations. Keep OS messages, paths,
+    # project IDs, and arbitrary user or peer data intact.
+    if isinstance(value, (ValueError, RuntimeError, OSError)) and len(value.args) == 1:
+        detail = value.args[0]
+        if isinstance(detail, str) and str(value) == detail:
+            return ui_display(detail)
+    return value
+
+
+def ui_message(template: str, *values: object) -> str:
+    original = template.format(*values)
+    if not _RUSSIAN_UI.get():
+        return original
+    message = UiMessage(original)
+    message.translated = RU_MESSAGES.get(template, template).format(*(ui_detail(item) for item in values))
+    return message
+
+
+class RussianHelp(argparse.RawDescriptionHelpFormatter):
+    def start_section(self, heading: str) -> None:
+        super().start_section({"options": "параметры", "optional arguments": "параметры",
+                               "positional arguments": "позиционные аргументы"}.get(heading, heading))
+
+    def add_usage(self, usage, actions, groups, prefix=None) -> None:
+        super().add_usage(usage, actions, groups, prefix or "использование: ")
+
+    def _get_help_string(self, action: argparse.Action) -> str:
+        if isinstance(action, argparse._HelpAction):
+            return "Показать эту справку и выйти."
+        if isinstance(action, argparse._VersionAction):
+            return "Показать версию и выйти."
+        return RU_HELP.get(action.help, action.help)
+
+    def _format_text(self, text: str) -> str:
+        return super()._format_text(RU_HELP.get(text, text))
+
+
+def russian_argument_error(message: str) -> str:
+    prefix = ""
+    if message.startswith("argument ") and ": " in message:
+        option, message = message[len("argument "):].split(": ", 1)
+        prefix = f"аргумент {option}: "
+    for english, russian in (
+        ("the following arguments are required: ", "укажите обязательные аргументы: "),
+        ("unrecognized arguments: ", "неизвестные аргументы: "),
+        ("invalid choice: ", "недопустимое значение: "),
+        ("invalid int value: ", "ожидается целое число: "),
+        ("invalid float value: ", "ожидается число: "),
+        ("not allowed with argument ", "нельзя использовать вместе с аргументом "),
+        ("expected one argument", "ожидается одно значение"),
+        ("expected at least one argument", "ожидается хотя бы одно значение"),
+        ("one of the arguments ", "укажите один из аргументов "),
+        ("ambiguous option: ", "неоднозначный параметр: "),
+    ):
+        if message.startswith(english):
+            tail = message[len(english):]
+            if english == "invalid choice: ":
+                tail = tail.replace(" (choose from ", " (варианты: ", 1)
+            elif english == "one of the arguments ":
+                tail = tail.removesuffix(" is required")
+            return prefix + russian + tail
+    return prefix + message
+
+
+class CliParser(argparse.ArgumentParser):
+    def _get_formatter(self) -> argparse.HelpFormatter:
+        return RussianHelp(prog=self.prog) if _RUSSIAN_UI.get() else super()._get_formatter()
+
+    def error(self, message: str) -> None:
+        if not _RUSSIAN_UI.get():
+            return super().error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: ошибка: {russian_argument_error(message)}\n")
+
+
+def cli_human_output(args: argparse.Namespace) -> bool:
+    if args.command in ("version", "self-test", "manage") or getattr(args, "project_json", False):
+        return False
+    if args.command == "daemon" and args.action in ("status", "run", "login"):
+        return False  # Existing Quest versions parse the English status literally.
+    if args.command == "memories" and args.memories_command in ("hook", "daemon"):
+        return False
+    return not (args.command == "doctor" and args.codex)  # Preserve the diagnostic model input.
+
+
 @dataclass
 class Context:
     codex_dir: Path
@@ -347,21 +479,21 @@ class Context:
         return self.published_memories_dir / MEMORIES_SNAPSHOTS_DIR_NAME
 
     def info(self, message: str) -> None:
-        print(message)
+        print(ui_display(message))
 
     def plan(self, message: str) -> None:
         prefix = "APPLY" if self.apply else "DRY-RUN"
         line = f"[{prefix}] {message}"
         self.actions.append(line)
-        print(line)
+        print(f"[{prefix}] {ui_display(message)}")
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)
-        print(f"[WARN] {message}")
+        print(f"[WARN] {ui_display(message)}")
 
     def error(self, message: str) -> None:
         self.errors.append(message)
-        print(f"[ERROR] {message}")
+        print(f"[ERROR] {ui_display(message)}")
 
 
 def ensure_dir(ctx: Context, path: Path) -> bool:
@@ -371,19 +503,19 @@ def ensure_dir(ctx: Context, path: Path) -> bool:
         exists = path.exists()
         is_dir = path.is_dir() if exists else False
     except OSError as exc:
-        ctx.error(f"Failed to inspect directory {path}: {exc}")
+        ctx.error(ui_message("Failed to inspect directory {0}: {1}", path, exc))
         return False
     if exists:
         if not is_dir:
-            ctx.error(f"Expected directory but found file: {path}")
+            ctx.error(ui_message("Expected directory but found file: {0}", path))
             return False
         return True
-    ctx.plan(f"create directory {path}")
+    ctx.plan(ui_message("create directory {0}", path))
     if ctx.apply:
         try:
             path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            ctx.error(f"Failed to create directory {path}: {exc}")
+            ctx.error(ui_message("Failed to create directory {0}: {1}", path, exc))
             return False
     return True
 
@@ -397,29 +529,29 @@ def write_text_if_missing(ctx: Context, path: Path, text: str) -> None:
         path_exists = path.exists()
         path_is_dir = path.is_dir() if path_exists else False
     except OSError as exc:
-        ctx.error(f"Failed to inspect file path {path}: {exc}")
+        ctx.error(ui_message("Failed to inspect file path {0}: {1}", path, exc))
         return
     if parent_exists and not parent_is_dir:
-        ctx.error(f"Expected parent directory but found file: {path.parent}")
+        ctx.error(ui_message("Expected parent directory but found file: {0}", path.parent))
         return
     if path_exists:
         if path_is_dir:
-            ctx.error(f"Expected file but found directory: {path}")
+            ctx.error(ui_message("Expected file but found directory: {0}", path))
         return
-    ctx.plan(f"write {path}")
+    ctx.plan(ui_message("write {0}", path))
     if ctx.apply:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8", newline="\n")
         except OSError as exc:
-            ctx.error(f"Failed to write {path}: {exc}")
+            ctx.error(ui_message("Failed to write {0}: {1}", path, exc))
 
 
 def iter_shared_skills(ctx: Context) -> Iterable[Path]:
     if not ctx.shared_skills_dir.exists():
         return
     if not ctx.shared_skills_dir.is_dir():
-        ctx.error(f"Expected shared skills directory but found file: {ctx.shared_skills_dir}")
+        ctx.error(ui_message("Expected shared skills directory but found file: {0}", ctx.shared_skills_dir))
         return
 
     for path in sorted(ctx.shared_skills_dir.iterdir(), key=lambda item: item.name.casefold()):
@@ -428,7 +560,7 @@ def iter_shared_skills(ctx: Context) -> Iterable[Path]:
         if not path.is_dir():
             continue
         if not (path / "SKILL.md").is_file():
-            ctx.warn(f"Skipping invalid shared skill without SKILL.md: {path}")
+            ctx.warn(ui_message("Skipping invalid shared skill without SKILL.md: {0}", path))
             continue
         yield path
 
@@ -482,7 +614,7 @@ def next_pending_link_path(path: Path) -> Path:
 
 
 def create_windows_junction(ctx: Context, link: Path, target: Path) -> bool:
-    ctx.plan(f"create junction {link} -> {target}")
+    ctx.plan(ui_message("create junction {0} -> {1}", link, target))
     if not ctx.apply:
         return True
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -503,7 +635,7 @@ def create_windows_junction(ctx: Context, link: Path, target: Path) -> bool:
             break
         if attempt < 5:
             time.sleep(0.1)
-    ctx.error(f"Failed to create junction {link} -> {target}: {last_detail}")
+    ctx.error(ui_message("Failed to create junction {0} -> {1}: {2}", link, target, last_detail))
     return False
 
 
@@ -522,12 +654,12 @@ def move_empty_link_stub(ctx: Context, link: Path) -> bool:
     while backup.exists() or backup.is_symlink():
         backup = link.with_name(f"{link.name}.link-stub-bak-{now_stamp()}-{index}")
         index += 1
-    ctx.warn(f"Empty link stub exists at {link}; preserving it as {backup}")
+    ctx.warn(ui_message("Empty link stub exists at {0}; preserving it as {1}", link, backup))
     return rename_path(ctx, link, backup, "empty link stub")
 
 
 def create_directory_link(ctx: Context, link: Path, target: Path) -> bool:
-    ctx.plan(f"create directory link {link} -> {target}")
+    ctx.plan(ui_message("create directory link {0} -> {1}", link, target))
     if not ctx.apply:
         return True
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -542,7 +674,7 @@ def create_directory_link(ctx: Context, link: Path, target: Path) -> bool:
                 return True
             except OSError as retry_exc:
                 exc = retry_exc
-        ctx.error(f"Failed to create symlink {link} -> {target}: {exc}")
+        ctx.error(ui_message("Failed to create symlink {0} -> {1}: {2}", link, target, exc))
         return False
     return True
 
@@ -558,7 +690,7 @@ def remove_pending_link(ctx: Context, pending: Path) -> None:
         else:
             pending.unlink()
     except OSError as exc:
-        ctx.error(f"Failed to clean up staged link {pending}: {exc}")
+        ctx.error(ui_message("Failed to clean up staged link {0}: {1}", pending, exc))
 
 
 def restore_symlink(ctx: Context, link: Path, old_target: str) -> None:
@@ -567,28 +699,28 @@ def restore_symlink(ctx: Context, link: Path, old_target: str) -> None:
     try:
         os.symlink(old_target, link, target_is_directory=True)
     except OSError as exc:
-        ctx.error(f"Failed to restore original symlink {link} -> {old_target}: {exc}")
+        ctx.error(ui_message("Failed to restore original symlink {0} -> {1}: {2}", link, old_target, exc))
 
 
 def replace_wrong_symlink(ctx: Context, link: Path, pending: Path) -> None:
     old_target = os.readlink(link) if ctx.apply else ""
-    ctx.plan(f"remove wrong symlink {link}")
-    ctx.plan(f"rename staged link {pending} -> {link}")
+    ctx.plan(ui_message("remove wrong symlink {0}", link))
+    ctx.plan(ui_message("rename staged link {0} -> {1}", pending, link))
     if not ctx.apply:
         return
     try:
         link.unlink()
         pending.rename(link)
     except OSError as exc:
-        ctx.error(f"Failed to replace symlink {link} with staged link {pending}: {exc}")
+        ctx.error(ui_message("Failed to replace symlink {0} with staged link {1}: {2}", link, pending, exc))
         remove_pending_link(ctx, pending)
         if old_target:
             restore_symlink(ctx, link, old_target)
 
 
 def replace_local_skill(ctx: Context, link: Path, pending: Path, backup: Path) -> bool:
-    ctx.plan(f"rename local skill {link} -> {backup}")
-    ctx.plan(f"rename staged link {pending} -> {link}")
+    ctx.plan(ui_message("rename local skill {0} -> {1}", link, backup))
+    ctx.plan(ui_message("rename staged link {0} -> {1}", pending, link))
     if not ctx.apply:
         return True
     try:
@@ -596,12 +728,12 @@ def replace_local_skill(ctx: Context, link: Path, pending: Path, backup: Path) -
         link.rename(backup)
         pending.rename(link)
     except OSError as exc:
-        ctx.error(f"Failed to replace local skill {link} with staged link {pending}: {exc}")
+        ctx.error(ui_message("Failed to replace local skill {0} with staged link {1}: {2}", link, pending, exc))
         if (not link.exists() and not link.is_symlink()) and backup.exists():
             try:
                 backup.rename(link)
             except OSError as rollback_exc:
-                ctx.error(f"Failed to restore local skill {backup} -> {link}: {rollback_exc}")
+                ctx.error(ui_message("Failed to restore local skill {0} -> {1}: {2}", backup, link, rollback_exc))
         remove_pending_link(ctx, pending)
         return False
     return True
@@ -614,22 +746,22 @@ def path_exists_or_link(path: Path) -> bool:
 def validate_skill_name(ctx: Context, name: str) -> bool:
     if SKILL_NAME_PATTERN.fullmatch(name):
         return True
-    ctx.error(f"Invalid skill name '{name}'. Use lowercase letters, digits, and single hyphens.")
+    ctx.error(ui_message("Invalid skill name '{0}'. Use lowercase letters, digits, and single hyphens.", name))
     return False
 
 
 def read_skill_frontmatter_name(ctx: Context, skill_dir: Path, label: str) -> str | None:
     skill_file = skill_dir / "SKILL.md"
     if not skill_file.is_file():
-        ctx.error(f"{label} is missing SKILL.md: {skill_file}")
+        ctx.error(ui_message("{0} is missing SKILL.md: {1}", label, skill_file))
         return None
     try:
         lines = skill_file.read_text(encoding="utf-8-sig").splitlines()
     except OSError as exc:
-        ctx.error(f"Failed to read {skill_file}: {exc}")
+        ctx.error(ui_message("Failed to read {0}: {1}", skill_file, exc))
         return None
     if not lines or lines[0].strip() != "---":
-        ctx.error(f"{label} SKILL.md is missing YAML frontmatter: {skill_file}")
+        ctx.error(ui_message("{0} SKILL.md is missing YAML frontmatter: {1}", label, skill_file))
         return None
 
     frontmatter_closed = False
@@ -647,10 +779,10 @@ def read_skill_frontmatter_name(ctx: Context, skill_dir: Path, label: str) -> st
         skill_name = value
 
     if not frontmatter_closed:
-        ctx.error(f"{label} SKILL.md has unclosed YAML frontmatter: {skill_file}")
+        ctx.error(ui_message("{0} SKILL.md has unclosed YAML frontmatter: {1}", label, skill_file))
         return None
     if not skill_name:
-        ctx.error(f"{label} SKILL.md is missing the 'name' field: {skill_file}")
+        ctx.error(ui_message("{0} SKILL.md is missing the 'name' field: {1}", label, skill_file))
         return None
     return skill_name
 
@@ -672,37 +804,37 @@ def validate_no_conflicts(ctx: Context, root: Path, label: str) -> bool:
     if not conflicts:
         return True
     for path in conflicts:
-        ctx.error(f"Conflict-like file found in {label}: {path}")
-    ctx.error(f"Resolve {label} conflicts before changing memory links.")
+        ctx.error(ui_message("Conflict-like file found in {0}: {1}", label, path))
+    ctx.error(ui_message("Resolve {0} conflicts before changing memory links.", label))
     return False
 
 
 def copy_directory_tree(ctx: Context, source: Path, target: Path) -> bool:
-    ctx.plan(f"copy directory {source} -> {target}")
+    ctx.plan(ui_message("copy directory {0} -> {1}", source, target))
     if not ctx.apply:
         return True
     try:
         shutil.copytree(source, target, symlinks=True)
     except OSError as exc:
-        ctx.error(f"Failed to copy directory {source} -> {target}: {exc}")
+        ctx.error(ui_message("Failed to copy directory {0} -> {1}: {2}", source, target, exc))
         return False
     return True
 
 
 def rename_path(ctx: Context, source: Path, target: Path, label: str) -> bool:
-    ctx.plan(f"rename {label} {source} -> {target}")
+    ctx.plan(ui_message("rename {0} {1} -> {2}", label, source, target))
     if not ctx.apply:
         return True
     try:
         source.rename(target)
     except OSError as exc:
-        ctx.error(f"Failed to rename {source} -> {target}: {exc}")
+        ctx.error(ui_message("Failed to rename {0} -> {1}: {2}", source, target, exc))
         return False
     return True
 
 
 def remove_path(ctx: Context, path: Path, label: str) -> bool:
-    ctx.plan(f"remove {label} {path}")
+    ctx.plan(ui_message("remove {0} {1}", label, path))
     if not ctx.apply:
         return True
     try:
@@ -711,7 +843,7 @@ def remove_path(ctx: Context, path: Path, label: str) -> bool:
         else:
             path.unlink()
     except OSError as exc:
-        ctx.error(f"Failed to remove {path}: {exc}")
+        ctx.error(ui_message("Failed to remove {0}: {1}", path, exc))
         return False
     return True
 
@@ -765,13 +897,13 @@ def build_memories_manifest(root: Path, source_label: str) -> dict[str, object]:
 
 def write_memories_manifest(ctx: Context, root: Path, manifest: dict[str, object]) -> bool:
     path = root / MEMORIES_MANIFEST_NAME
-    ctx.plan(f"write memories manifest {path}")
+    ctx.plan(ui_message("write memories manifest {0}", path))
     if not ctx.apply:
         return True
     try:
         path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     except OSError as exc:
-        ctx.error(f"Failed to write memories manifest {path}: {exc}")
+        ctx.error(ui_message("Failed to write memories manifest {0}: {1}", path, exc))
         return False
     return True
 
@@ -779,44 +911,44 @@ def write_memories_manifest(ctx: Context, root: Path, manifest: dict[str, object
 def validate_memories_manifest(ctx: Context, root: Path, label: str) -> bool:
     manifest_path = root / MEMORIES_MANIFEST_NAME
     if not manifest_path.is_file():
-        ctx.error(f"{label} is missing required manifest: {manifest_path}")
+        ctx.error(ui_message("{0} is missing required manifest: {1}", label, manifest_path))
         return False
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        ctx.error(f"Failed to read {label} manifest {manifest_path}: {exc}")
+        ctx.error(ui_message("Failed to read {0} manifest {1}: {2}", label, manifest_path, exc))
         return False
     files = manifest.get("files")
     if not isinstance(files, dict):
-        ctx.error(f"{label} manifest has invalid files section: {manifest_path}")
+        ctx.error(ui_message("{0} manifest has invalid files section: {1}", label, manifest_path))
         return False
     ok = True
     for relative, expected in sorted(files.items()):
         if not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts:
-            ctx.error(f"{label} manifest contains unsafe relative path: {relative!r}")
+            ctx.error(ui_message("{0} manifest contains unsafe relative path: {1!r}", label, relative))
             ok = False
             continue
         if not isinstance(expected, dict):
-            ctx.error(f"{label} manifest entry is invalid for {relative}")
+            ctx.error(ui_message("{0} manifest entry is invalid for {1}", label, relative))
             ok = False
             continue
         path = root / relative
         if not path.is_file():
-            ctx.error(f"{label} manifest file is missing: {path}")
+            ctx.error(ui_message("{0} manifest file is missing: {1}", label, path))
             ok = False
             continue
         try:
             actual_size = path.stat().st_size
             actual_sha256 = sha256_file(path)
         except OSError as exc:
-            ctx.error(f"Failed to inspect {label} manifest file {path}: {exc}")
+            ctx.error(ui_message("Failed to inspect {0} manifest file {1}: {2}", label, path, exc))
             ok = False
             continue
         if expected.get("size") != actual_size:
-            ctx.error(f"{label} manifest size mismatch for {path}")
+            ctx.error(ui_message("{0} manifest size mismatch for {1}", label, path))
             ok = False
         if expected.get("sha256") != actual_sha256:
-            ctx.error(f"{label} manifest sha256 mismatch for {path}")
+            ctx.error(ui_message("{0} manifest sha256 mismatch for {1}", label, path))
             ok = False
     return ok
 
@@ -878,13 +1010,13 @@ def verify_memory_link(ctx: Context, link: Path, target: Path) -> bool:
         return True
     if same_resolved_path(link, target):
         return True
-    ctx.error(f"Memory link verification failed: {link} does not resolve to {target}")
+    ctx.error(ui_message("Memory link verification failed: {0} does not resolve to {1}", link, target))
     return False
 
 
 def create_memory_layout(ctx: Context, local: Path, shared: Path) -> bool:
     if path_exists_or_link(local) and same_resolved_path(local, shared):
-        ctx.info(f"Local memories already point to shared memories: {local} -> {shared}")
+        ctx.info(ui_message("Local memories already point to shared memories: {0} -> {1}", local, shared))
         return True
     if not create_directory_link(ctx, local, shared):
         return False
@@ -895,7 +1027,7 @@ def warn_memory_key_files(ctx: Context, root: Path, label: str) -> None:
     for name in MEMORY_KEY_FILES:
         if (root / name).is_file():
             continue
-        ctx.warn(f"{label} is missing common Codex memory file: {root / name}")
+        ctx.warn(ui_message("{0} is missing common Codex memory file: {1}", label, root / name))
 
 
 def build_codex_doctor_prompt(doctor_output: str, extra_prompt: str | None) -> str:
@@ -990,10 +1122,10 @@ def run_codex_doctor_analysis(ctx: Context, args: argparse.Namespace, doctor_out
         output_file = Path(output_name)
         command = build_codex_doctor_command(args, Path.cwd(), codex_executable, output_file)
         if ctx.verbose:
-            ctx.info(f"run: {' '.join(shlex.quote(part) for part in command)}")
+            ctx.info(ui_message("run: {0}", ' '.join(shlex.quote(part) for part in command)))
         result = subprocess.run(command, input=prompt, text=True, capture_output=True, check=False)
     except OSError as exc:
-        ctx.error(f"Failed to run codex exec: {exc}")
+        ctx.error(ui_message("Failed to run codex exec: {0}", exc))
         return 1
 
     try:
@@ -1011,7 +1143,7 @@ def run_codex_doctor_analysis(ctx: Context, args: argparse.Namespace, doctor_out
         failure_output = extract_codex_failure_output(combined_output)
         if failure_output:
             print(failure_output, end="" if failure_output.endswith("\n") else "\n")
-        ctx.error(f"codex exec failed with exit code {result.returncode}")
+        ctx.error(ui_message("codex exec failed with exit code {0}", result.returncode))
         return 1
     finally:
         if output_file is not None:
@@ -1026,14 +1158,14 @@ def command_memories_adopt(ctx: Context) -> int:
     shared = ctx.shared_memories_dir
 
     if path_exists_or_link(local) and same_resolved_path(local, shared):
-        ctx.info(f"Local memories already point to shared memories: {local} -> {shared}")
+        ctx.info(ui_message("Local memories already point to shared memories: {0} -> {1}", local, shared))
         return 0
 
     if not local.exists() or not local.is_dir() or is_link_like_path(local):
-        ctx.error(f"Adopt requires a real local memories directory: {local}")
+        ctx.error(ui_message("Adopt requires a real local memories directory: {0}", local))
         return 1
     if path_exists_or_link(shared):
-        ctx.error(f"Adopt refuses to overwrite existing shared memories: {shared}")
+        ctx.error(ui_message("Adopt refuses to overwrite existing shared memories: {0}", shared))
         ctx.error("Use 'memories link' for reader machines, or resolve/archive shared memories manually first.")
         return 1
     if not validate_no_conflicts(ctx, local, "local memories"):
@@ -1052,7 +1184,7 @@ def command_memories_adopt(ctx: Context) -> int:
             try:
                 backup.rename(local)
             except OSError as exc:
-                ctx.error(f"Failed to restore local memories backup {backup} -> {local}: {exc}")
+                ctx.error(ui_message("Failed to restore local memories backup {0} -> {1}: {2}", backup, local, exc))
         return 1
     return 1 if ctx.errors else 0
 
@@ -1062,13 +1194,13 @@ def command_memories_link(ctx: Context) -> int:
     shared = ctx.shared_memories_dir
 
     if not shared.exists() or not shared.is_dir():
-        ctx.error(f"Shared memories directory is missing: {shared}")
+        ctx.error(ui_message("Shared memories directory is missing: {0}", shared))
         ctx.error("Run 'memories adopt --apply' on the writer machine first.")
         return 1
     if not validate_no_conflicts(ctx, shared, "shared memories"):
         return 1
     if path_exists_or_link(local) and same_resolved_path(local, shared):
-        ctx.info(f"Local memories already point to shared memories: {local} -> {shared}")
+        ctx.info(ui_message("Local memories already point to shared memories: {0} -> {1}", local, shared))
         return 0
     if not ensure_dir(ctx, ctx.codex_dir):
         return 1
@@ -1076,7 +1208,7 @@ def command_memories_link(ctx: Context) -> int:
     warn_memory_key_files(ctx, shared, "shared memories")
     if path_exists_or_link(local):
         if not local.is_dir():
-            ctx.error(f"Local memories path exists but is not a replaceable real directory: {local}")
+            ctx.error(ui_message("Local memories path exists but is not a replaceable real directory: {0}", local))
             return 1
         if not validate_no_conflicts(ctx, local, "local memories"):
             return 1
@@ -1093,7 +1225,7 @@ def command_memories_publish(ctx: Context) -> int:
     current = ctx.published_current_dir
 
     if not local.exists() or not local.is_dir() or is_link_like_path(local):
-        ctx.error(f"Publish requires a real local memories directory, not a link: {local}")
+        ctx.error(ui_message("Publish requires a real local memories directory, not a link: {0}", local))
         return 1
     if not validate_no_conflicts(ctx, local, "local memories"):
         return 1
@@ -1156,8 +1288,8 @@ def check_snapshot_notes(ctx: Context, source: Path) -> bool:
         if path.is_file() and path.suffix.lower() == ".md":
             replacement = notes_safe_path(source / path.relative_to(active))
             if not replacement.is_file() or sha256_file(replacement) != sha256_file(path):
-                ctx.error(f"Snapshot would remove or change a local source note: {path}. "
-                          "Reconcile the notes first or use memories sync for independent memory.")
+                ctx.error(ui_message(
+                    "Snapshot would remove or change a local source note: {0}. Reconcile the notes first or use memories sync for independent memory.", path))
                 return False
     return True
 
@@ -1172,7 +1304,7 @@ def command_memories_consume(ctx: Context) -> int:
             native_legacy_guard(ctx, native_profile(ctx))
             return consume_memory_snapshot(ctx)
     except (OSError, ValueError) as exc:
-        ctx.error(f"Memory snapshot replacement refused: {exc}")
+        ctx.error(ui_message("Memory snapshot replacement refused: {0}", exc))
         return 1
 
 
@@ -1181,7 +1313,7 @@ def consume_memory_snapshot(ctx: Context) -> int:
     current = ctx.published_current_dir
 
     if not current.exists() or not current.is_dir():
-        ctx.error(f"Published memories current is missing: {current}")
+        ctx.error(ui_message("Published memories current is missing: {0}", current))
         ctx.error("Run 'memories publish --apply' on the writer machine first.")
         return 1
     if not validate_memories_manifest(ctx, current, "published memories current"):
@@ -1192,7 +1324,7 @@ def consume_memory_snapshot(ctx: Context) -> int:
         return 1
     if path_exists_or_link(local):
         if not is_link_like_path(local) and not local.is_dir():
-            ctx.error(f"Local memories path exists but is not a replaceable directory or link: {local}")
+            ctx.error(ui_message("Local memories path exists but is not a replaceable directory or link: {0}", local))
             return 1
         if not is_link_like_path(local) and not validate_no_conflicts(ctx, local, "local memories"):
             return 1
@@ -1223,7 +1355,7 @@ def consume_memory_snapshot(ctx: Context) -> int:
             remove_path(ctx, staging, "staged consumed memories")
         return 1
     if ctx.apply and is_link_like_path(local):
-        ctx.error(f"Consume verification failed: local memories is still link-like: {local}")
+        ctx.error(ui_message("Consume verification failed: local memories is still link-like: {0}", local))
         return 1
     return 1 if ctx.errors else 0
 
@@ -1249,7 +1381,7 @@ def notes_safe_path(path: Path) -> Path:
     path = Path(os.path.abspath(path))
     for parent in (path, *path.parents):
         if is_link_like_path(parent):
-            raise ValueError(f"Note paths must not contain links/junctions: {parent}")
+            raise ValueError(ui_message("Note paths must not contain links/junctions: {0}", parent))
     return path
 
 
@@ -1272,22 +1404,25 @@ def notes_roots(ctx: Context) -> tuple[Path, Path]:
 
 
 def notes_json(path: Path) -> dict:
+    notes_safe_path(path)
+    with path.open("rb") as stream:
+        return _notes_json_bytes(path, stream.read(NOTE_JSON_LIMIT + 1))
+
+
+def _notes_json_bytes(path: Path, data: bytes) -> dict:
     def unique(pairs: list[tuple[str, object]]) -> dict:
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"Duplicate JSON key in {path}: {key}")
+                raise ValueError(ui_message("Duplicate JSON key in {0}: {1}", path, key))
             result[key] = value
         return result
 
-    notes_safe_path(path)
-    with path.open("rb") as stream:
-        data = stream.read(NOTE_JSON_LIMIT + 1)
     if len(data) > NOTE_JSON_LIMIT:
-        raise ValueError(f"Oversized notes JSON: {path}")
+        raise ValueError(ui_message("Oversized notes JSON: {0}", path))
     result = json.loads(data, object_pairs_hook=unique)
     if not isinstance(result, dict):
-        raise ValueError(f"Expected JSON object: {path}")
+        raise ValueError(ui_message("Expected JSON object: {0}", path))
     return result
 
 
@@ -1346,32 +1481,32 @@ def notes_chains(root: Path, origin: str | None) -> dict[str, list[dict]]:
     if not root.exists():
         return {}
     if not root.is_dir() or origin is None:
-        raise ValueError(f"Invalid note registry or missing local identity: {root}")
+        raise ValueError(ui_message("Invalid note registry or missing local identity: {0}", root))
     chains = {}
     for folder in sorted(root.iterdir()):
         notes_safe_path(folder)
         if not notes_digest(folder.name) or not folder.is_dir():
-            raise ValueError(f"Invalid/conflicting note record path: {folder}")
+            raise ValueError(ui_message("Invalid/conflicting note record path: {0}", folder))
         versions = {}
         for path in sorted(folder.iterdir()):
             notes_safe_path(path)
             if path.name.startswith(".stage-") and path.is_file():
                 continue
             if not re.fullmatch(r"[1-9][0-9]*\.json", path.name) or not path.is_file():
-                raise ValueError(f"Invalid/conflicting note revision path: {path}")
+                raise ValueError(ui_message("Invalid/conflicting note revision path: {0}", path))
             record = notes_json(path)
             notes_validate(record)
             if record["origin_id"] != origin or notes_key(record) != folder.name or path.name != f'{record["revision"]}.json':
-                raise ValueError(f"Note identity does not match its path: {path}")
+                raise ValueError(ui_message("Note identity does not match its path: {0}", path))
             versions[record["revision"]] = record
         if not versions:
             continue
         if sorted(versions) != list(range(1, max(versions) + 1)):
-            raise ValueError(f"Incomplete revision chain (transport may still be syncing): {folder}")
+            raise ValueError(ui_message("Incomplete revision chain (transport may still be syncing): {0}", folder))
         chain = [versions[i] for i in sorted(versions)]
         for prev, current in zip(chain, chain[1:]):
             if current["previous_digest"] != prev["digest"]:
-                raise ValueError(f"Broken predecessor chain: {folder}")
+                raise ValueError(ui_message("Broken predecessor chain: {0}", folder))
         chains[folder.name] = chain
     return chains
 
@@ -1381,9 +1516,10 @@ def notes_merge(left: dict[str, list[dict]], right: dict[str, list[dict]]) -> di
     for key, chain in right.items():
         existing = result.get(key, [])
         if existing and existing[0]["origin_id"] != chain[0]["origin_id"]:
-            raise ValueError(f"Two origins claim logical record {chain[0]['project']}/{chain[0]['record_id']}")
+            raise ValueError(ui_message(
+                "Two origins claim logical record {0}/{1}", chain[0]['project'], chain[0]['record_id']))
         if any(a["digest"] != b["digest"] for a, b in zip(existing, chain)):
-            raise ValueError(f"Conflicting revisions for record {key}")
+            raise ValueError(ui_message("Conflicting revisions for record {0}", key))
         result[key] = chain if len(chain) > len(existing) else existing
     return result
 
@@ -1395,7 +1531,7 @@ def notes_shared(root: Path, *, conflicts: set[str] | None = None) -> dict[str, 
         for folder in sorted(root.iterdir()):
             notes_safe_path(folder)
             if not notes_origin(folder.name) or not folder.is_dir():
-                raise ValueError(f"Invalid/conflicting publication origin: {folder}")
+                raise ValueError(ui_message("Invalid/conflicting publication origin: {0}", folder))
             incoming = notes_chains(folder, folder.name)
             if conflicts is not None:
                 # A second origin cannot own an existing logical record. Isolate the
@@ -1468,7 +1604,7 @@ def notes_atomic(path: Path, data: bytes, *, exclusive: bool = False,
             except FileExistsError:
                 notes_safe_path(path)
                 if path.read_bytes() != data:
-                    raise ValueError(f"Concurrent/conflicting immutable publication: {path}")
+                    raise ValueError(ui_message("Concurrent/conflicting immutable publication: {0}", path))
         else:
             os.replace(staged, path)
     finally:
@@ -1569,7 +1705,7 @@ def native_simple_config(text: str) -> dict:
         table, _, field_name = key.rpartition(".")
         dest = data[table] if table else data
         if not match or field_name in dest:
-            raise ValueError(f"Cannot safely inspect {key} in config.toml")
+            raise ValueError(ui_message("Cannot safely inspect {0} in config.toml", key))
         literal = match[1]
         dest[field_name] = literal[1:-1] if literal.startswith("'") else json.loads(literal)
     return data
@@ -1598,7 +1734,7 @@ def native_config(ctx: Context) -> dict:
     for section, flags in (("features", ("memories",)), ("memories", ("use_memories", "generate_memories", "dual_write"))):
         table = config.get(section, {})
         if not isinstance(table, dict) or any(key in table and type(table[key]) is not bool for key in flags):
-            raise ValueError(f"Invalid memory settings under [{section}] in config.toml")
+            raise ValueError(ui_message("Invalid memory settings under [{0}] in config.toml", section))
     return config
 
 
@@ -1666,7 +1802,7 @@ def native_db_files(home: Path) -> dict[Path, tuple]:
             continue
         base, _, suffix = path.name.partition(".sqlite")
         if base + ".sqlite" not in names or suffix not in ("", "-wal", "-shm", "-journal"):
-            raise ValueError(f"Unrecognized native memory database: {path.name}")
+            raise ValueError(ui_message("Unrecognized native memory database: {0}", path.name))
         info = notes_safe_path(path).lstat()
         migrate_regular(path, info)
         if suffix == "-journal" and info.st_size:
@@ -1676,7 +1812,7 @@ def native_db_files(home: Path) -> dict[Path, tuple]:
                 raise ValueError("Native memory database/WAL exceeds the 128 MiB inspection limit")
             files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if suffix and not (home / (base + ".sqlite")).is_file():
-            raise ValueError(f"Missing native database for sidecar: {path.name}")
+            raise ValueError(ui_message("Missing native database for sidecar: {0}", path.name))
     return files
 
 
@@ -1733,7 +1869,7 @@ def native_jobs(ctx: Context, profile: NativeProfile) -> dict[str, NativeJob]:
                         try:
                             jobs[version] = native_read_job(Path(directory) / name)
                         except (ValueError, sqlite3.Error) as exc:
-                            raise ValueError(f"Cannot verify {name}: {exc}") from exc
+                            raise ValueError(ui_message("Cannot verify {0}: {1}", name, exc)) from exc
                 if before == native_db_files(home):
                     return jobs
         except FileNotFoundError:
@@ -1744,7 +1880,7 @@ def native_jobs(ctx: Context, profile: NativeProfile) -> dict[str, NativeJob]:
 def native_require_idle(jobs: dict[str, NativeJob], *, allow_expired: bool = False) -> None:
     for version, job in jobs.items():
         if job.status == "running" and (not allow_expired or job.busy()):
-            raise ValueError(f"Native {version} consolidation is running. Retry while Codex is idle")
+            raise ValueError(ui_message("Native {0} consolidation is running. Retry while Codex is idle", version))
 
 
 def native_target(ctx: Context, version: str) -> Path:
@@ -1760,13 +1896,14 @@ def native_delivery_lock(ctx: Context, version: str) -> contextlib.AbstractConte
 
 def native_workspace(ctx: Context, version: str, jobs: dict[str, NativeJob]) -> None:
     if version not in jobs:
-        raise ValueError(f"Native {version} database missing: {NATIVE_LAYOUTS[version][1]}")
+        raise ValueError(ui_message("Native {0} database missing: {1}", version, NATIVE_LAYOUTS[version][1]))
     memory = notes_safe_path(ctx.codex_dir / NATIVE_LAYOUTS[version][0])
     notes_safe_path(native_target(ctx, version))
     summary = notes_safe_path(memory / "memory_summary.md")
     required = (summary, notes_safe_path(memory / "MEMORY.md")) if version == "v1" else (summary,)
     if not all(path.is_file() for path in required) or not notes_safe_path(memory / ".git").is_dir():
-        raise ValueError(f"Native {version} memory is not initialized. Let Codex generate local memory first")
+        raise ValueError(ui_message(
+            "Native {0} memory is not initialized. Let Codex generate local memory first", version))
     for path in required:
         migrate_regular(path, path.lstat())
     if version == "v2":
@@ -1782,9 +1919,10 @@ def native_workspace(ctx: Context, version: str, jobs: dict[str, NativeJob]) -> 
     result = subprocess.run(["git", "-C", str(memory), "rev-parse", "--show-toplevel", "--verify", "HEAD"],
                             env=env, capture_output=True, text=True, timeout=10)
     if result.returncode and "dubious ownership" in result.stderr:
-        raise ValueError(f"Git refused access to native {version} memory. Run as the owner of the Codex profile")
+        raise ValueError(ui_message(
+            "Git refused access to native {0} memory. Run as the owner of the Codex profile", version))
     if result.returncode or not result.stdout.splitlines() or Path(result.stdout.splitlines()[0]).resolve() != memory.resolve():
-        raise ValueError(f"Native {version} memory Git repository is not initialized at the memory root")
+        raise ValueError(ui_message("Native {0} memory Git repository is not initialized at the memory root", version))
 
 
 def notes_native(ctx: Context, profile: NativeProfile, version: str) -> None:
@@ -1811,7 +1949,7 @@ def native_status(ctx: Context, profile: NativeProfile, overview: StatusOverview
                 last = dt.datetime.fromtimestamp(selected.last_success).astimezone().isoformat(timespec="seconds")
         overview.native += f" job={selected.status} last_success={last}"
         if selected.status == "error":
-            ctx.warn(f"Native {profile.version} consolidation reported an error.")
+            ctx.warn(ui_message("Native {0} consolidation reported an error.", profile.version))
     v1, v2 = (jobs.get(version, NativeJob("missing")) for version in NATIVE_LAYOUTS)
     dual = str(profile.dual_write).lower() if profile.dual_write is not None else "unset"
     generate = str(profile.generate).lower() if profile.generate is not None else "unset"
@@ -1844,7 +1982,7 @@ def notes_history(store: Path) -> dict[str, dict]:
     for key in first.keys() & second.keys():
         a, b = first[key], second[key]
         if a["record"]["origin_id"] != b["record"]["origin_id"] or any(x != y for x, y in zip(a["chain"], b["chain"])):
-            raise ValueError(f"Native receipt histories conflict: {key}")
+            raise ValueError(ui_message("Native receipt histories conflict: {0}", key))
     return histories
 
 
@@ -1878,7 +2016,7 @@ def notes_recover(store: Path, target_dir: Path) -> None:
         after = base64.b64decode(item["after"], validate=True)
         current = target.read_bytes() if target.exists() else None
         if current != before and current != after:
-            raise ValueError(f"Recovery refuses externally changed file: {target}")
+            raise ValueError(ui_message("Recovery refuses externally changed file: {0}", target))
         entries.append((target, before))
     for target, before in reversed(entries):
         if before is None:
@@ -1931,9 +2069,9 @@ def notes_inspect(ctx: Context, version: str | None = None) -> dict:
     for key, entry in latest.items():
         chain = combined.get(key, [])
         if chain and len(chain) < len(entry["chain"]):
-            raise ValueError(f"Shared history is older than a native receipt. Wait for sync: {key}")
+            raise ValueError(ui_message("Shared history is older than a native receipt. Wait for sync: {0}", key))
         if chain and (chain[0]["origin_id"] != entry["record"]["origin_id"] or any(r["digest"] != d for r, d in zip(chain, entry["chain"]))):
-            raise ValueError(f"Shared history conflicts with receipt: {key}")
+            raise ValueError(ui_message("Shared history conflicts with receipt: {0}", key))
     missing = []
     for layout, records in histories.items():
         if version and layout != version:
@@ -1943,7 +2081,7 @@ def notes_inspect(ctx: Context, version: str | None = None) -> dict:
             if not target.exists():
                 missing.append(key)
             elif notes_hash(target.read_bytes()) != entry["rendered_digest"]:
-                raise ValueError(f"Local managed note edited: {target}")
+                raise ValueError(ui_message("Local managed note edited: {0}", target))
     return {"own": own, "published": published, "combined": combined,
             "receipts": histories[version] if version else latest, "missing": missing}
 
@@ -1981,7 +2119,7 @@ def native_dirty_count(ctx: Context, profile: NativeProfile, receipts: dict) -> 
         with path.open("rb") as stream:
             raw = stream.read(NOTE_BODY_LIMIT + 4097)
         if notes_hash(raw) != receipt["rendered_digest"] or len(raw) > NOTE_BODY_LIMIT + 4096:
-            raise ValueError(f"Local managed note edited: {path}")
+            raise ValueError(ui_message("Local managed note edited: {0}", path))
         if key in baseline:
             mode, oid = baseline[key]
             hashed = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
@@ -2146,15 +2284,15 @@ def native_app_server(ctx: Context, profile: NativeProfile) -> Iterable[tuple[Na
                     try:
                         reply = responses.get(timeout=max(0, until - time.monotonic()))
                     except queue.Empty:
-                        raise ValueError(f"Codex app-server timed out during {method}") from None
+                        raise ValueError(ui_message("Codex app-server timed out during {0}", method)) from None
                     if reply is None:
-                        raise ValueError(f"Codex app-server disconnected during {method}")
+                        raise ValueError(ui_message("Codex app-server disconnected during {0}", method))
                     if "method" in reply:
                         # Never supply credentials, client tools or interactive approvals.
                         raise ValueError("Unexpected client request during native startup")
                     if reply["id"] == request_id:
                         if "error" in reply or not isinstance(reply.get("result"), dict):
-                            raise ValueError(f"Codex refused {method}; check the local CLI and sign-in")
+                            raise ValueError(ui_message("Codex refused {0}; check the local CLI and sign-in", method))
                         return reply["result"]
 
             reader = threading.Thread(target=drain, daemon=True)
@@ -2316,7 +2454,7 @@ def command_notes_status(ctx: Context, *, doctor: bool = False, overview: Status
         except (OSError, ValueError, sqlite3.Error) as exc:
             if not doctor:
                 raise
-            ctx.warn(f"Automatic memory queue unavailable: {exc}")
+            ctx.warn(ui_message("Automatic memory queue unavailable: {0}", exc))
         archive_status(ctx, overview)
         store, _ = notes_roots(ctx)
         pending = notes_pending(store)
@@ -2332,7 +2470,7 @@ def command_notes_status(ctx: Context, *, doctor: bool = False, overview: Status
             profile = native_profile(ctx)
             native_status(ctx, profile, overview)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-            ctx.warn(f"Native delivery blocked: {exc}")
+            ctx.warn(ui_message("Native delivery blocked: {0}", exc))
         state = notes_inspect(ctx, profile.version if profile else None)
         if overview is not None:
             overview.notes = summarize_delivery(state, overview, profile)
@@ -2342,7 +2480,7 @@ def command_notes_status(ctx: Context, *, doctor: bool = False, overview: Status
             try:
                 native_wake(ctx, overview=overview)
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                ctx.warn(f"Cannot inspect deferred native consolidation: {exc}")
+                ctx.warn(ui_message("Cannot inspect deferred native consolidation: {0}", exc))
         ctx.info(f"memory_notes local={len(state['own'])} published={len(state['published'])} delivered={len(state['receipts'])} missing={len(state['missing'])} recovery_pending=False incorporation=unverified")
         if not doctor:
             for key in sorted(set(state["combined"]) | set(state["receipts"])):
@@ -2417,8 +2555,10 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                 notes_merge(state["combined"], {key: chain + [record]})
                 receipt = state["receipts"].get(key)
                 if receipt and receipt["record"]["origin_id"] != identity:
-                    raise ValueError(f"Logical record already belongs to another origin: {args.project}/{args.record_id}")
-                ctx.plan(f"register note {args.project}/{args.record_id} origin={identity} revision={record['revision']} digest={record['digest']}")
+                    raise ValueError(ui_message(
+                        "Logical record already belongs to another origin: {0}/{1}", args.project, args.record_id))
+                ctx.plan(ui_message(
+                    "register note {0}/{1} origin={2} revision={3} digest={4}", args.project, args.record_id, identity, record['revision'], record['digest']))
                 if ctx.apply:
                     if notes_identity(store) is None:
                         notes_atomic(store / "identity.json", notes_bytes({"schema_version": 1, "origin_id": identity}))
@@ -2429,9 +2569,10 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                         target = notes_safe_path(shared / record["origin_id"] / key / f"{record['revision']}.json")
                         if target.exists():
                             if notes_json(target) != record:
-                                raise ValueError(f"Refusing to overwrite published revision: {target}")
+                                raise ValueError(ui_message("Refusing to overwrite published revision: {0}", target))
                             continue
-                        ctx.plan(f"publish note {record['project']}/{record['record_id']} revision={record['revision']}")
+                        ctx.plan(ui_message(
+                            "publish note {0}/{1} revision={2}", record['project'], record['record_id'], record['revision']))
                         if ctx.apply:
                             notes_atomic(target, notes_bytes(record), exclusive=True)
                 ctx.info("Only explicitly registered local-origin notes are published")
@@ -2450,7 +2591,7 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     if previous and previous["record"]["revision"] >= record["revision"]:
                         continue
                     if previous is None and target.exists():
-                        raise ValueError(f"Refusing unmanaged note target: {target}")
+                        raise ValueError(ui_message("Refusing unmanaged note target: {0}", target))
                     pending.append((key, chain, target))
                 selected = 0
                 for key, chain, target in pending:
@@ -2466,7 +2607,8 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                     changes = candidate
                     receipts = next_receipts
                     selected += 1
-                    ctx.plan(f"deliver note {record['project']}/{record['record_id']} revision={record['revision']} incorporation=unverified")
+                    ctx.plan(ui_message(
+                        "deliver note {0}/{1} revision={2} incorporation=unverified", record['project'], record['record_id'], record['revision']))
                 if changes and ctx.apply:
                     with native_delivery_lock(ctx, version):
                         notes_native(ctx, profile, version)
@@ -2474,7 +2616,7 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                             auto_deliver(ctx, ledger, targets, changes, args.delivery_digests)
                         else:
                             notes_deliver(ledger, targets, changes)
-                ctx.info(f"Delivery batch selected={selected} remaining={len(pending) - selected}")
+                ctx.info(ui_message("Delivery batch selected={0} remaining={1}", selected, len(pending) - selected))
                 if selected < len(pending):
                     args.more_batches = True
                     ctx.info("Repeat memories notes consume --apply to deliver the remaining notes")
@@ -2483,7 +2625,7 @@ def command_memory_notes(ctx: Context, args: argparse.Namespace) -> int:
                              "permitted by configuration, cooldown and quota. incorporation=unverified")
         return 0
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        ctx.error(f"Memory notes operation refused: {exc}")
+        ctx.error(ui_message("Memory notes operation refused: {0}", exc))
         return 1
 
 
@@ -2556,7 +2698,7 @@ def auto_root(ctx: Context) -> Path:
 
 @contextlib.contextmanager
 def auto_database(ctx: Context, *, write: bool = False, create: bool = False,
-                  migrating: bool = False) -> Iterable[sqlite3.Connection | None]:
+                  migrating: bool = False, timeout: float = 1) -> Iterable[sqlite3.Connection | None]:
     """Never create a database for an unconfigured hook or a read-only preview."""
     root = auto_root(ctx)
     if not migrating:
@@ -2577,7 +2719,7 @@ def auto_database(ctx: Context, *, write: bool = False, create: bool = False,
         raise ValueError("Refusing to write during preview")
     mode = "rwc" if create else ("rw" if write else "ro")
     uri = path.as_uri() + "?mode=" + mode
-    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA foreign_keys=ON")
@@ -2647,7 +2789,8 @@ def auto_project(ctx: Context, args: argparse.Namespace) -> None:
             auto_set_consolidation(ctx, db, project, args.mode == "on")
         return
     if action == "disable":
-        ctx.plan(f"disable {project} and remove its local queue, proposals, index and summaries; published history stays")
+        ctx.plan(ui_message(
+            "disable {0} and remove its local queue, proposals, index and summaries; published history stays", project))
         if ctx.apply:
             with auto_database(ctx, write=True) as db:
                 if db is not None:
@@ -2663,22 +2806,32 @@ def auto_project(ctx: Context, args: argparse.Namespace) -> None:
         auto_project_insert(ctx, db, values, args.no_consolidation)
 
 
-def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
-    path = notes_safe_path(args.root.expanduser())
+def auto_project_path(ctx: Context, directory: Path) -> Path:
+    path = notes_safe_path(directory)
+    if auto_project_drvfs_short(path):
+        raise ValueError("Use a long Windows folder name on WSL")
     root = local_path_identity(path)
-    if not path.is_dir() or root == Path(root.anchor) or root == local_path_identity(Path.home()):
+    home = local_path_identity(Path.home())
+    if (not path.is_dir() or root == Path(root.anchor)
+            or (len(root.parts) == len(home.parts) and auto_project_overlap(root, root, home))):
         raise ValueError("Specify an existing project directory, not a drive or home directory")
     for protected in (ctx.codex_dir, ctx.shared_dir):
         safe = local_path_identity(notes_safe_path(protected))
-        if root.is_relative_to(safe) or safe.is_relative_to(root):
+        if auto_project_overlap(root, root, safe):
             raise ValueError("Project and Codex/shared directories must not overlap")
+    return path
+
+
+def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) -> tuple[str, ...]:
+    path, _ = auto_project_spellings(auto_project_path(ctx, args.root.expanduser()))
     sessions = "receive" if args.receive_only else ("all" if args.all_sessions else sorted({auto_id(s) for s in args.session}))
     automatic = sorted({auto_slug(t) for t in args.auto_topic})
     topics = sorted({auto_slug(t) for t in args.topic} | set(automatic))
     if "unknown" in topics or len(topics) > 64 or (args.receive_only and topics):
         raise ValueError("Use at most 64 topics for capture only; 'unknown' is reserved")
     values = (project, str(path), json.dumps(sessions), json.dumps(topics), json.dumps(automatic))
-    ctx.plan(f"enable project {project} at {path}; automatic topics={automatic or 'none (review first)'}")
+    ctx.plan(ui_message(
+        "enable project {0} at {1}; automatic topics={2}", project, path, automatic or 'none (review first)'))
     if sessions != "receive":
         ctx.warn("Selected messages may go to the default Codex provider. Extraction ignores config.toml, "
                  "including custom providers. Use #no-share to skip a turn.")
@@ -2688,13 +2841,138 @@ def auto_project_values(ctx: Context, args: argparse.Namespace, project: str) ->
     return values
 
 
-def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...]) -> bool:
-    project, path = values[0], Path(values[1])
-    for row in db.execute("SELECT * FROM projects") if db is not None else ():
-        if tuple(row)[:5] == values:
+class ProjectRequestError(ValueError):
+    """Only fixed, non-sensitive protocol codes may be returned to the caller."""
+
+
+def auto_project_alias(path: Path) -> Path:
+    """Compare legacy spellings for collisions without opening the stored roots."""
+    if is_windows() and re.fullmatch(r"\\\\[?.]\\[a-zA-Z]:", path.drive):
+        return Path(str(path)[4:])
+    if path.anchor == "//":
+        return Path("/", *path.parts[1:])
+    return path
+
+
+def auto_project_spellings(path: Path) -> tuple[Path, Path]:
+    """Resolve the supplied local directory, never unrelated registrations."""
+    if not is_windows():
+        return path, path
+    plain = auto_project_alias(path)
+    try:
+        quest_require_local(plain)
+    except ValueError:
+        return path, path  # Keep lexical matching for legacy nonlocal paths.
+    import ctypes
+    long = path.resolve(strict=True)
+    if plain != path:
+        # Keep the original legacy drive namespace even if resolve dropped
+        # its prefix. It must not gain access via an ordinary drive path.
+        long = Path(str(path)[:4] + str(auto_project_alias(long)))
+    if os.path.normcase(long.drive) != os.path.normcase(path.drive):
+        raise ValueError("Ambiguous project drive mapping")
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(long), buffer, len(buffer))
+    short = Path(buffer.value)
+    if not 0 < size < len(buffer) or long.drive.lower() != short.drive.lower() or len(long.parts) != len(short.parts):
+        raise ValueError("Cannot verify the Windows project directory identity")
+    return long, short
+
+
+def auto_project_directory(path: Path) -> os.stat_result:
+    """Read a plausible local match from the top down, without traversing redirects."""
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if migrate_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Cannot verify project directory")
+    if not info.st_ino:
+        raise ValueError("Missing directory identity")
+    return info
+
+
+def auto_project_dos_name(name: str) -> bool:
+    return ("~" in name and len(name.partition(".")[0]) <= 8
+            and re.fullmatch(r"[^. ~]{1,6}~[1-9][0-9]{0,5}(?:\.[^. ]{1,3})?", name) is not None)
+
+
+def auto_project_drvfs_short(path: Path) -> bool:
+    """DrvFS can resolve a reused DOS alias but cannot expand it via realpath."""
+    if not sys.platform.startswith("linux") or not any(map(auto_project_dos_name, path.parts)):
+        return False
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        mount, _, details = line.partition(b" - ")
+        if details.startswith(b"drvfs ") or (details.startswith(b"9p ") and b"aname=drvfs" in details):
+            escaped = mount.split()[4]
+            folder = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), escaped))
+            if path.is_relative_to(folder) and any(map(auto_project_dos_name, path.relative_to(folder).parts)):
+                return True
+    return False
+
+
+def auto_project_overlap(long: Path, short: Path, stored: Path) -> bool:
+    long, short, stored = auto_project_alias(long), auto_project_alias(short), auto_project_alias(stored)
+    if not is_windows():
+        if stored.is_relative_to(long) or long.is_relative_to(stored):
             return True
-        other = Path(row["root"])
-        if project == row["project"] or path.is_relative_to(other) or other.is_relative_to(path):
+        # Linux may be accessing a case-insensitive volume (e.g. /mnt/c).
+        # Only compare plausible aliases, up to the shorter directory.
+        depth = min(len(long.parts), len(stored.parts))
+        possible_short = False
+        for a, b in zip(long.parts, stored.parts):
+            if a.casefold() != b.casefold():
+                if not (auto_project_dos_name(a) or auto_project_dos_name(b)):
+                    return False
+                # A generated alias keeps the leading simple letter/digit.
+                x, y = a.lstrip(" .")[:1], b.lstrip(" .")[:1]
+                if x.isascii() and x.isalnum() and y.isascii() and y.isalnum() and x.lower() != y.lower():
+                    return False
+                possible_short = True
+        left, right = Path(*long.parts[:depth]), Path(*stored.parts[:depth])
+        try:
+            if possible_short and not (auto_project_drvfs_short(left) or auto_project_drvfs_short(right)):
+                return False
+            quest_require_local(left)
+            quest_require_local(right)
+            return os.path.samestat(auto_project_directory(left), auto_project_directory(right))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True  # Unverifiable overlap may block registration but never grants access.
+    # Compare the common prefix, including the drive. A legacy path may use
+    # 8.3 names for just some components. Use Windows case mapping on each.
+    return all(os.path.normcase(c) in (os.path.normcase(a), os.path.normcase(b))
+               for a, b, c in zip(long.parts, short.parts, stored.parts))
+
+
+def auto_project_authorized(root: Path, ancestor: Path) -> bool:
+    if not is_windows():
+        return root == ancestor and not auto_project_drvfs_short(root)  # Aliases can only veto a match.
+    # A stored 8.3 name can be reassigned to a different directory. Older
+    # registrations have no historical file ID. Do not silently rebind them.
+    if os.path.normcase(root) != os.path.normcase(ancestor):
+        return False
+    try:
+        quest_require_local(auto_project_alias(ancestor))
+    except ValueError:
+        return root == ancestor  # Preserve legacy nonlocal spelling without new I/O.
+    try:
+        # Case-sensitive NTFS siblings can have identical normcase strings.
+        return os.path.samestat(auto_project_directory(root), auto_project_directory(ancestor))
+    except (OSError, ValueError):
+        return False
+
+
+def auto_project_exists(db: sqlite3.Connection | None, values: tuple[str, ...], *, create_only: bool = False) -> bool:
+    project = values[0]
+    if create_only and db is not None and db.execute("SELECT 1 FROM projects WHERE project=?", (project,)).fetchone():
+        raise ProjectRequestError("duplicate_project")
+    long, short = auto_project_spellings(Path(values[1]))
+    for row in db.execute("SELECT * FROM projects") if db is not None else ():
+        if not create_only and tuple(row)[:5] == values:
+            return True
+        if project == row["project"] or auto_project_overlap(long, short, Path(row["root"])):
+            if create_only:
+                raise ProjectRequestError("root_overlap")
             raise ValueError("Project or root already enabled. Disable before changing capture scope.")
     return False
 
@@ -2707,23 +2985,112 @@ def auto_project_insert(ctx: Context, db: sqlite3.Connection | None, values: tup
         auto_set_consolidation(ctx, db, values[0], True)
 
 
+def auto_project_summary(row: sqlite3.Row, policies: dict[str, str]) -> dict:
+    sessions = json.loads(row["sessions"])
+    automatic = json.loads(row["automatic"])
+    if isinstance(sessions, list) and sessions and all(notes_digest(s) for s in sessions):
+        sessions = "selected"
+    elif sessions not in ("receive", "all"):
+        raise ValueError("Invalid capture policy")
+    if (not notes_slug(row["project"]) or not Path(row["root"]).is_absolute()
+            or not isinstance(automatic, list) or not all(notes_slug(t) for t in automatic)):
+        raise ValueError("Invalid project registration")
+    return {"project": row["project"], "root": row["root"], "capture": sessions,
+            "review_only": not automatic, "consolidation": row["project"] in policies}
+
+
+def auto_registration_root(ctx: Context, path: Path) -> Path:
+    if (not path.is_absolute() or ".." in path.parts or path.anchor == "//"
+            or any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in str(path))
+            or (is_windows() and any(part.endswith((" ", ".")) or ":" in part for part in path.parts[1:]))):
+        raise ProjectRequestError("invalid_root")
+    try:
+        quest_require_local(path)
+        root = local_path_identity(auto_project_path(ctx, path))
+        if os.path.normcase(root.drive) != os.path.normcase(path.drive):
+            raise ValueError("Ambiguous drive mapping")
+        return root
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ProjectRequestError("invalid_root") from exc
+
+
+def auto_project_request(ctx: Context, args: argparse.Namespace) -> dict:
+    # Count matching registrations only. Codex owns hook trust and execution.
+    hooks = None
+    with contextlib.suppress(*AUTO_ERRORS, RuntimeError):
+        hooks = auto_hook_count(ctx)
+    if args.project_action == "list":
+        with auto_database(ctx) as db:
+            policies = auto_consolidation_projects(db)
+            rows = db.execute("SELECT project,root,sessions,automatic FROM projects ORDER BY project") if db else ()
+            return {"hooks": hooks, "projects": [auto_project_summary(row, policies) for row in rows]}
+
+    if not notes_slug(args.project):
+        raise ProjectRequestError("invalid_project")
+    if len(args.root) != 1:
+        raise ProjectRequestError("invalid_root")
+    root = auto_registration_root(ctx, args.root[0])
+    capture = "all" if args.capture else "receive"
+    values = (args.project, str(root), json.dumps(capture), "[]", "[]")
+    # Both checks and INSERT share the same BEGIN IMMEDIATE, even on a fresh profile.
+    # Never call the idempotent enable path: it can change an existing policy.
+    # Allow another first writer to finish its durable commit on slow disks.
+    # Keep the shorter wait for interactive hooks and previews.
+    with auto_database(ctx, write=ctx.apply, create=ctx.apply, timeout=5 if ctx.apply else 1) as db:
+        if ctx.apply and str(auto_registration_root(ctx, args.root[0])) != str(root):
+            raise ProjectRequestError("invalid_root")
+        auto_project_exists(db, values, create_only=True)
+        auto_project_insert(ctx, db, values, no_consolidation=True)
+        result = {"project": args.project, "root": str(root), "capture": capture,
+                  "review_only": True, "consolidation": False}
+        if ctx.apply:
+            row = db.execute("SELECT * FROM projects WHERE project=?", (args.project,)).fetchone()
+            if (not row or tuple(row)[:5] != values
+                    or auto_project_summary(row, auto_consolidation_projects(db)) != result):
+                raise ValueError("Project creation did not preserve the requested policy")
+    return {"hooks": hooks, "project": result, "created": ctx.apply}
+
+
+def command_project_json(args: argparse.Namespace) -> int:
+    # Include receipt/profile errors in the protocol. Do not echo paths on failure.
+    try:
+        response = {"schema": 1, "ok": True, **auto_project_request(setup_context(args), args)}
+    except ProjectRequestError as exc:
+        response = {"schema": 1, "ok": False, "error": str(exc)}
+    except (*AUTO_ERRORS, RuntimeError, TypeError):
+        response = {"schema": 1, "ok": False, "error": "unavailable"}
+    print(json.dumps(response, ensure_ascii=True, separators=(",", ":")))
+    return 0 if response["ok"] else 1
+
+
 def auto_target(db: sqlite3.Connection, cwd: Path, session: str) -> sqlite3.Row | None:
-    if not cwd.is_absolute():
+    if not cwd.is_absolute() or ".." in cwd.parts:
         return None
     cwd = notes_safe_path(cwd)
+    if not cwd.is_dir():
+        return None
+    long, short = auto_project_spellings(cwd)
+    match = None
     for row in db.execute("SELECT * FROM projects"):
         root = Path(row["root"])
-        if cwd.is_relative_to(root):
-            sessions = json.loads(row["sessions"])
-            if isinstance(sessions, list) and session not in sessions:
-                return None
-            # A nested repository needs its own opt-in.
-            while cwd != root:
-                if (cwd / ".git").exists():
-                    return None
-                cwd = cwd.parent
-            return row
-    return None
+        if not root.is_absolute() or len(root.parts) > len(long.parts) or not auto_project_overlap(long, short, root):
+            continue
+        if match is not None:
+            return None  # Even when just one of the overlapping policies allows this session.
+        if (auto_project_alias(root) != root or auto_project_alias(cwd) != cwd) and not cwd.is_relative_to(root):
+            return None  # A special legacy namespace can block an overlap but cannot grant new access.
+        match = row
+    if match is None:
+        return None
+    sessions = json.loads(match["sessions"])
+    if sessions not in ("all", "receive") and (not isinstance(sessions, list) or session not in sessions):
+        return None
+    # Check nested repositories on the same spelling used for traversal.
+    for _ in range(len(long.parts) - len(Path(match["root"]).parts)):
+        if (long / ".git").exists():
+            return None
+        long = long.parent
+    return match if auto_project_authorized(Path(match["root"]), long) else None
 
 
 def auto_clean(value: object, limit: int = 4096) -> bool:
@@ -3062,31 +3429,31 @@ def _hook_owned(handler: object, command: str, command_windows: str) -> bool:
 
 
 def auto_hook_document(path: Path, command: str, command_windows: str, *,
-                       alternates: tuple[tuple[str, str], ...] = ()) -> dict | None:
-    if path.exists():
-        document = notes_json(path)
+                       alternates: tuple[tuple[str, str], ...] = (), raw: bytes | None = None) -> dict | None:
+    if raw is not None or path.exists():
+        document = _notes_json_bytes(path, raw) if raw is not None else notes_json(path)
         if not isinstance(document.get("hooks"), dict):
-            raise ValueError(f"Unsupported hooks.json shape: {path}")
+            raise ValueError(ui_message("Unsupported hooks.json shape: {0}", path))
         current = document["hooks"]
         for event, groups in current.items():
             if not isinstance(event, str) or not isinstance(groups, list):
-                raise ValueError(f"Invalid hooks entry for {event!r}: {path}")
+                raise ValueError(ui_message("Invalid hooks entry for {0!r}: {1}", event, path))
             for group in groups:
                 if not isinstance(group, dict):
-                    raise ValueError(f"Invalid hook group for {event}: {path}")
+                    raise ValueError(ui_message("Invalid hook group for {0}: {1}", event, path))
                 if "matcher" in group and not isinstance(group["matcher"], str):
-                    raise ValueError(f"Invalid matcher for {event}: {path}")
+                    raise ValueError(ui_message("Invalid matcher for {0}: {1}", event, path))
                 if "timeout" in group and (type(group["timeout"]) is not int or group["timeout"] < 1):
-                    raise ValueError(f"Invalid timeout for {event}: {path}")
+                    raise ValueError(ui_message("Invalid timeout for {0}: {1}", event, path))
                 handlers = group.get("hooks")
                 if not isinstance(handlers, list):
-                    raise ValueError(f"Invalid handlers for {event}: {path}")
+                    raise ValueError(ui_message("Invalid handlers for {0}: {1}", event, path))
                 for handler in handlers:
                     if not isinstance(handler, dict):
-                        raise ValueError(f"Invalid hook handler for {event}: {path}")
+                        raise ValueError(ui_message("Invalid hook handler for {0}: {1}", event, path))
                     candidate = handler.get("command")
                     if candidate is not None and not isinstance(candidate, str):
-                        raise ValueError(f"Invalid hook command for {event}: {path}")
+                        raise ValueError(ui_message("Invalid hook command for {0}: {1}", event, path))
                     candidate_windows = handler.get("commandWindows")
                     is_managed = (
                         isinstance(candidate, str) and "memories hook --apply" in candidate
@@ -3096,7 +3463,8 @@ def auto_hook_document(path: Path, command: str, command_windows: str, *,
                     if is_managed and (set(handler) != {"type", "command", "commandWindows"}
                                        or not any(_hook_owned(handler, *pair)
                                                   for pair in ((command, command_windows), *alternates))):
-                        raise ValueError(f"Managed Codex memory hook was edited or belongs to another setup: {path}")
+                        raise ValueError(ui_message(
+                            "Managed Codex memory hook was edited or belongs to another setup: {0}", path))
         return document
     return None
 
@@ -3118,7 +3486,7 @@ def edit_auto_hooks(document: dict, command: str, command_windows: str, *, insta
         for event in AUTO_MEMORY_HOOK_EVENTS:
             groups = updated.setdefault(event, [])
             if not isinstance(groups, list):
-                raise ValueError(f"Invalid hooks entry for {event}")
+                raise ValueError(ui_message("Invalid hooks entry for {0}", event))
             found = False
             for group in groups:
                 for handler in group["hooks"]:
@@ -3166,9 +3534,9 @@ def auto_hooks(ctx: Context, install: bool) -> None:
 
     changed = edit_auto_hooks(document, command, command_windows, install=install)
     if not changed:
-        ctx.info(f"Codex memory hooks already {'installed' if install else 'removed'}: {path}")
+        ctx.info(ui_message("Codex memory hooks already {0}: {1}", 'installed' if install else 'removed', path))
         return
-    ctx.plan(f"{'install' if install else 'remove'} Codex memory hooks in {path}")
+    ctx.plan(ui_message("{0} Codex memory hooks in {1}", 'install' if install else 'remove', path))
     if not ctx.apply:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3177,7 +3545,7 @@ def auto_hooks(ctx: Context, install: bool) -> None:
             raise ValueError("hooks.json changed during installation. Review it before retrying.")
         backup = notes_safe_path(next_backup_path(path))
         shutil.copy2(path, backup)
-        ctx.info(f"Backed up hooks configuration: {backup}")
+        ctx.info(ui_message("Backed up hooks configuration: {0}", backup))
     notes_atomic(path, notes_bytes(document), exclusive=original is None)
 
 
@@ -3298,7 +3666,7 @@ def auto_parse_candidates(data: bytes, evidence: dict[str, str], topics: list[st
         raise ValueError("Memory extraction returned an invalid response object")
     candidates = response["candidates"]
     if not isinstance(candidates, list) or len(candidates) > AUTO_CANDIDATE_LIMIT:
-        raise ValueError(f"Memory extraction must return up to {AUTO_CANDIDATE_LIMIT} candidates")
+        raise ValueError(ui_message("Memory extraction must return up to {0} candidates", AUTO_CANDIDATE_LIMIT))
 
     fields = AUTO_CANDIDATE_SCHEMA["properties"]["candidates"]["items"]["properties"]
     allowed_topics = set(topics) | {"unknown"}
@@ -3895,7 +4263,7 @@ def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> Non
             "HAVING max(touched)<=? AND max(retry)<=? AND count(answer)>0 "
             "ORDER BY min(touched) LIMIT 8", (time.time() - 86400, time.time() - idle, time.time())
         ).fetchall()
-    ctx.plan(f"extract from {len(batches)} eligible local session(s)")
+    ctx.plan(ui_message("extract from {0} eligible local session(s)", len(batches)))
     if not ctx.apply:
         return
     for project, session in batches:
@@ -3909,7 +4277,7 @@ def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> Non
         if not rows or any(row["touched"] > time.time() - idle for row in rows):
             continue
         if auto_retire_readbacks(ctx, key, cfg["generation"], rows, idle):
-            ctx.info(f"Skipped extraction for a read-only batch ({len(rows)} turns)")
+            ctx.info(ui_message("Skipped extraction for a read-only batch ({0} turns)", len(rows)))
             continue
         with auto_quest_result(ctx, "extract") as persisted:
             try:
@@ -3925,7 +4293,7 @@ def auto_extract(ctx: Context, idle: int, model_home: Path | None = None) -> Non
                     db.executemany("UPDATE turns SET retry=?,attempts=attempts+1 WHERE project=? AND session=? "
                                    "AND turn=? AND touched=? AND answer IS NOT NULL",
                                    [(retry, *key, r["turn"], r["touched"]) for r in rows])
-                ctx.error(f"Extraction failed for {project}; retry in {minutes} minutes: {exc}")
+                ctx.error(ui_message("Extraction failed for {0}; retry in {1} minutes: {2}", project, minutes, exc))
                 continue
             with auto_database(ctx, write=True) as db:
                 if db is None:
@@ -3961,7 +4329,7 @@ def auto_review(ctx: Context, args: argparse.Namespace) -> None:
         if not row:
             raise ValueError("Unknown candidate. List candidates with memories review.")
         if args.reject:
-            ctx.plan(f"discard local candidate {identifier}")
+            ctx.plan(ui_message("discard local candidate {0}", identifier))
             if ctx.apply:
                 db.execute("DELETE FROM candidates WHERE id=?", (identifier,))
             return
@@ -3974,7 +4342,7 @@ def auto_review(ctx: Context, args: argparse.Namespace) -> None:
             raise ValueError("Topic is locally suppressed")
         current = db.execute("SELECT digest FROM knowledge WHERE project=? AND topic=?", (project, topic)).fetchone()
         expected = current[0] if current else ""
-        ctx.plan(f"approve {project}/{topic} for next sync: {row['fact']}")
+        ctx.plan(ui_message("approve {0}/{1} for next sync: {2}", project, topic, row['fact']))
         if ctx.apply:
             db.execute("UPDATE candidates SET state='review',reason='conflict' WHERE project=? AND topic=?",
                        (project, topic))
@@ -3989,7 +4357,7 @@ def auto_ids_json(db: sqlite3.Connection, project: str, topics: list[str], raw: 
         return json.dumps({"project": project, "reference_only": True, "results": [], "unavailable": [],
                            "omitted": [], "hint": "No matching approved project notes. Do not guess."})
     if (len(topics) > AUTO_HINT_IDS and not related) or not topics or len(set(topics)) != len(topics):
-        raise ValueError(f"Use between 1 and {AUTO_HINT_IDS} distinct topic IDs")
+        raise ValueError(ui_message("Use between 1 and {0} distinct topic IDs", AUTO_HINT_IDS))
     names = [auto_slug(topic) for topic in topics[:AUTO_HINT_IDS]]
     if selected and not all(auto_safe_topic(name) for name in names):
         raise ValueError("Use only safe topic IDs from the project catalog")
@@ -4050,8 +4418,8 @@ def auto_recall(ctx: Context, args: argparse.Namespace) -> None:
             print(json.dumps({"project": project, "reference_only": True, "results": hits}, ensure_ascii=False))
             return
         key = project, topic
-        ctx.plan(f"{'restore on next sync' if args.restore else 'suppress locally'} {project}/{topic}; "
-                 "shared revisions and native memory remain unchanged")
+        ctx.plan(ui_message(
+            "{0} {1}/{2}; shared revisions and native memory remain unchanged", 'restore on next sync' if args.restore else 'suppress locally', project, topic))
         if not ctx.apply:
             return
         if args.restore:
@@ -4133,7 +4501,8 @@ def auto_verify_index(db: sqlite3.Connection, published: dict[str, list[dict]], 
         revision = row["revision"]
         if (len(chain) < revision or chain[revision - 1]["digest"] != row["digest"]
                 or chain[0]["origin_id"] != row["origin"]):
-            raise ValueError(f"Missing or changed history for {row['project']}/{row['topic']}; keeping previous index")
+            raise ValueError(ui_message(
+                "Missing or changed history for {0}/{1}; keeping previous index", row['project'], row['topic']))
     return disputed
 
 
@@ -4223,11 +4592,11 @@ def auto_publish(ctx: Context, db: sqlite3.Connection, store: Path, shared: Path
             identity = identity or str(uuid.uuid4())
             record = notes_revision(identity, project, topic, fact, remote)
         if reason:
-            ctx.warn(f"Return {project}/{topic} to review: {reason}")
+            ctx.warn(ui_message("Return {0}/{1} to review: {2}", project, topic, reason))
             if ctx.apply:
                 db.execute("UPDATE candidates SET state='review',reason=? WHERE id=?", (reason, row["id"]))
             continue
-        ctx.plan(f"publish approved note {project}/{topic} revision={record['revision']}")
+        ctx.plan(ui_message("publish approved note {0}/{1} revision={2}", project, topic, record['revision']))
         if not ctx.apply:
             continue
         if notes_identity(store) is None:
@@ -4267,7 +4636,7 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
                 conflicts.add(key)
                 del published[key]
         for key in sorted(conflicts):
-            ctx.error(f"Two origins claim record {key}. Keeping its previous index; reconcile the owners.")
+            ctx.error(ui_message("Two origins claim record {0}. Keeping its previous index; reconcile the owners.", key))
         # The ownership scan completed. An unrelated missing history can still
         # abort the refresh below. Only a verified refresh may clear disputes.
         auto_record_disputes(ctx, conflicts)
@@ -4278,7 +4647,7 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
             chain = combined.get(key, [])
             if (len(chain) < len(entry["chain"]) or chain[0]["origin_id"] != entry["record"]["origin_id"]
                     or any(r["digest"] != d for r, d in zip(chain, entry["chain"]))):
-                raise ValueError(f"Shared history missing or conflicting with native receipt: {key}")
+                raise ValueError(ui_message("Shared history missing or conflicting with native receipt: {0}", key))
         with auto_database(ctx, write=ctx.apply) as db:
             projects = {r[0] for r in db.execute("SELECT project FROM projects")}
             muted = {tuple(r) for r in db.execute("SELECT project,topic FROM muted")}
@@ -4313,7 +4682,7 @@ def auto_sync(ctx: Context, native: bool, *, daemon: bool = False) -> bool:
                                    (project, topic, record["digest"], indexed[key][1]))
             for project in changed_projects:
                 auto_invalidate(db, project)
-    ctx.plan(f"index {len(delivery)} published note(s) for enabled projects")
+    ctx.plan(ui_message("index {0} published note(s) for enabled projects", len(delivery)))
     if native and delivery and not conflicts:
         # Filter by the exact reviewed digest. 'combined' can contain newer private manual drafts.
         if daemon and any(j.busy() for j in native_jobs(ctx, native_profile(ctx)).values()):
@@ -4393,11 +4762,11 @@ def auto_consolidation_projects(db: sqlite3.Connection | None) -> dict[str, str]
 
 def auto_set_consolidation(ctx: Context, db: sqlite3.Connection | None, project: str, enabled: bool) -> None:
     if enabled:
-        ctx.plan(f"enable local semantic consolidation for {project}")
+        ctx.plan(ui_message("enable local semantic consolidation for {0}", project))
         ctx.warn("The default Codex provider may process published notes, including notes from other devices. "
                  "Use --no-consolidation when enabling capture to opt out.")
     else:
-        ctx.plan(f"disable consolidation for {project} and clear its derived summaries; keep source notes")
+        ctx.plan(ui_message("disable consolidation for {0} and clear its derived summaries; keep source notes", project))
     if ctx.apply:
         if enabled:
             db.execute("INSERT OR IGNORE INTO consolidation_projects VALUES(?,?)", (project, uuid.uuid4().hex))
@@ -4508,7 +4877,8 @@ def auto_consolidate(ctx: Context, project: str | None, model_home: Path | None,
     if project is not None:
         project = auto_slug(project)
         if project not in projects:
-            raise ValueError(f"Consolidation is off. Use memories project consolidation {project} on --apply to opt in")
+            raise ValueError(ui_message(
+                "Consolidation is off. Use memories project consolidation {0} on --apply to opt in", project))
         projects = {project: projects[project]}
     calls = 0
     for name, generation in projects.items():
@@ -4522,7 +4892,8 @@ def auto_consolidate(ctx: Context, project: str | None, model_home: Path | None,
         pending = [(key, rows) for key, rows in batches if key not in cache
                    or (not cache[key]["done"] and cache[key]["retry"] <= time.time())]
         if pending or not daemon or ctx.verbose:
-            ctx.plan(f"consolidate {name}: {len(pending)} pending of {len(batches)} eligible batch(es)")
+            ctx.plan(ui_message(
+                "consolidate {0}: {1} pending of {2} eligible batch(es)", name, len(pending), len(batches)))
         if not ctx.apply:
             continue
         obsolete = cache.keys() - {key for key, _ in batches}
@@ -4552,17 +4923,20 @@ def auto_consolidate(ctx: Context, project: str | None, model_home: Path | None,
                             break
                         db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,NULL,?,?)",
                                    (name, key, attempts + 1, time.time() + minutes * 60))
-                    ctx.error(f"Consolidation failed for {name}; sources remain searchable. Retry in {minutes} minutes: {exc}")
+                    ctx.error(ui_message(
+                        "Consolidation failed for {0}; sources remain searchable. Retry in {1} minutes: {2}", name, minutes, exc))
                     continue
                 with auto_database(ctx, write=True) as db:
                     if auto_consolidation_projects(db).get(name) != generation:
-                        ctx.info(f"Discarded stale consolidation for {name}; sources or permissions changed")
+                        ctx.info(ui_message(
+                            "Discarded stale consolidation for {0}; sources or permissions changed", name))
                         break
                     db.execute("INSERT OR REPLACE INTO consolidation_batches VALUES(?,?,?,0,0)",
                                (name, key, json.dumps(groups, ensure_ascii=False)))
                 persisted()
             conflicts = sum(g["relation"] == "conflict" for g in groups)
-            ctx.info(f"consolidated {name} sources={len(rows)} groups={len(groups)} conflicts={conflicts}")
+            ctx.info(ui_message(
+                "consolidated {0} sources={1} groups={2} conflicts={3}", name, len(rows), len(groups), conflicts))
 
 
 def auto_views(db: sqlite3.Connection, project: str, sources: dict[str, sqlite3.Row]) -> dict[str, dict]:
@@ -4696,7 +5070,19 @@ def add_auto_parsers(commands: argparse._SubParsersAction) -> None:
     mutating(hook)
     project = commands.add_parser("project", help="Choose local project roots, allowed sessions and topic policy.")
     actions = project.add_subparsers(dest="project_action", required=True)
-    actions.add_parser("list", help="List enabled project roots and capture scopes.")
+    listing = actions.add_parser("list", allow_abbrev=False, help="List enabled project roots and capture scopes.")
+    listing.add_argument("--json", action="store_true", dest="project_json",
+                         help="Report local policy and matching hook registrations as JSON.")
+    create = actions.add_parser("create", allow_abbrev=False, help="Register a new local project only (JSON).",
+                                description="Receive only by default. With --capture, new eligible messages in all "
+                                            "chats under this root may go to the default Codex provider. "
+                                            "Proposals require manual review. No automatic topics or consolidation.")
+    create.add_argument("project", help="Stable lowercase slug shared by all devices.")
+    create.add_argument("--root", required=True, action="append", type=Path,
+                        help="One existing absolute local project directory.")
+    create.add_argument("--capture", action="store_true", help="Allow new eligible turns in all project chats.")
+    create.add_argument("--json", action="store_true", required=True, dest="project_json", help="Use JSON v1.")
+    mutating(create)
     policy = actions.add_parser("consolidation", help="Allow or stop local semantic grouping of published notes.")
     policy.add_argument("project")
     policy.add_argument("mode", choices=["on", "off"], help="Turning off also removes the local summaries.")
@@ -4794,7 +5180,7 @@ def auto_daemon_presence(ctx: Context, args: argparse.Namespace) -> Iterable[Non
             stack.callback(cleanup)
             stack.enter_context(memory_file_lock(marker, "Cannot lock daemon marker", seed_byte=True))
         except (OSError, ValueError) as exc:
-            ctx.warn(f"Daemon presence unavailable: {exc}")
+            ctx.warn(ui_message("Daemon presence unavailable: {0}", exc))
         yield
 
 
@@ -4845,7 +5231,7 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
             else:
                 ctx.info("No enabled projects to extract from")
         except AUTO_ERRORS as exc:
-            ctx.error(f"Memory extraction unavailable: {exc}")
+            ctx.error(ui_message("Memory extraction unavailable: {0}", exc))
     if action in {"sync", "daemon"}:
         prior_errors = len(ctx.errors)
         try:
@@ -4853,7 +5239,7 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
             wake = (action == "daemon" and args.native and not args.no_native_wake
                     and not backlog and len(ctx.errors) == prior_errors)
         except AUTO_ERRORS as exc:
-            ctx.error(f"Memory exchange paused: {exc}")
+            ctx.error(ui_message("Memory exchange paused: {0}", exc))
             return
     if action in {"consolidate", "daemon"}:
         try:
@@ -4870,14 +5256,14 @@ def auto_cycle(ctx: Context, args: argparse.Namespace) -> None:
                     raise ValueError("Enable the project and its consolidation policy first")
                 ctx.info("No projects enabled for consolidation")
         except AUTO_ERRORS as exc:
-            ctx.error(f"Memory consolidation unavailable: {exc}")
+            ctx.error(ui_message("Memory consolidation unavailable: {0}", exc))
     # Native processing owns its service process until completion. Finish
     # local indexing and grouping first, outside that process's lifetime.
     if wake:
         try:
             native_wake(ctx, launch=True)
         except AUTO_ERRORS as exc:
-            ctx.error(f"Native consolidation deferred: {exc}")
+            ctx.error(ui_message("Native consolidation deferred: {0}", exc))
 
 
 def command_auto(ctx: Context, args: argparse.Namespace) -> int:
@@ -4934,7 +5320,7 @@ def command_auto(ctx: Context, args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 130
     except AUTO_ERRORS as exc:
-        ctx.error(f"Automatic memory operation refused: {exc}")
+        ctx.error(ui_message("Automatic memory operation refused: {0}", exc))
     return 1 if ctx.errors else 0
 
 
@@ -4967,7 +5353,7 @@ def migrate_link(info: os.stat_result) -> bool:
 
 def migrate_regular(path: Path, info: os.stat_result) -> None:
     if migrate_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"Refusing a linked, multiply linked or special file in memory: {path}")
+        raise ValueError(ui_message("Refusing a linked, multiply linked or special file in memory: {0}", path))
 
 
 def migrate_scan(root: Path) -> MigrationTree:
@@ -4978,7 +5364,7 @@ def migrate_scan(root: Path) -> MigrationTree:
         parent = todo.pop()
         before = parent.lstat()
         if migrate_link(before) or not stat.S_ISDIR(before.st_mode):
-            raise ValueError(f"Expected a real memory directory: {parent}")
+            raise ValueError(ui_message("Expected a real memory directory: {0}", parent))
         with os.scandir(parent) as entries:
             for entry in entries:
                 path = Path(entry.path)
@@ -4986,7 +5372,7 @@ def migrate_scan(root: Path) -> MigrationTree:
                 # Windows DirEntry.stat can return zero for the link count and inode.
                 info = path.lstat()
                 if migrate_link(info) or entry.name.casefold() == ".stfolder":
-                    raise ValueError(f"Nested link or Syncthing root in memory: {path}")
+                    raise ValueError(ui_message("Nested link or Syncthing root in memory: {0}", path))
                 if stat.S_ISDIR(info.st_mode):
                     directories.add(relative)
                     todo.append(path)
@@ -4996,9 +5382,9 @@ def migrate_scan(root: Path) -> MigrationTree:
                     after = path.lstat()
                     if (not os.path.samestat(info, after) or info.st_size != after.st_size
                             or info.st_mtime_ns != after.st_mtime_ns):
-                        raise ValueError(f"Memory changed during inspection: {path}")
+                        raise ValueError(ui_message("Memory changed during inspection: {0}", path))
         if not os.path.samestat(before, parent.lstat()):
-            raise ValueError(f"Memory directory changed during inspection: {parent}")
+            raise ValueError(ui_message("Memory directory changed during inspection: {0}", parent))
     return MigrationTree(root, files, directories)
 
 
@@ -5060,7 +5446,7 @@ def migrate_copy_file(source: Path, target: Path, digest: str) -> None:
         os.fsync(outgoing.fileno())
     shutil.copystat(source, target, follow_symlinks=False)
     if sha256_file(target) != digest:
-        raise ValueError(f"Copied memory file failed verification: {target}")
+        raise ValueError(ui_message("Copied memory file failed verification: {0}", target))
 
 
 def migrate_copy(tree: MigrationTree, destination: Path) -> MigrationTree:
@@ -5109,7 +5495,7 @@ def migrate_git_layout(root: Path, files: dict[str, str]) -> None:
         name = "/" + relative.casefold()
         if name.endswith(("/.git", "/.git/commondir", "/.git/gitdir", "/.git/objects/info/alternates",
                           "/.git/objects/info/http-alternates", "/.git/config.worktree")):
-            raise ValueError(f"External Git storage is unsupported in {root}")
+            raise ValueError(ui_message("External Git storage is unsupported in {0}", root))
         # Some Windows installations add a documentation shortcut beside the
         # stock samples. Neither name can be selected as a Git hook.
         if "/.git/hooks/" in name and not name.endswith((".sample", "/.git/hooks/docs.url")):
@@ -5195,7 +5581,8 @@ def migrate_verify_snapshot(path: Path, files: dict[str, str]) -> dict:
     missing = expected.keys() - actual
     extra = actual - expected.keys()
     if missing or extra:
-        raise ValueError(f"Legacy snapshot file set differs from manifest (missing={len(missing)}, extra={len(extra)})")
+        raise ValueError(ui_message(
+            "Legacy snapshot file set differs from manifest (missing={0}, extra={1})", len(missing), len(extra)))
     if any(migrate_conflict_name(relative) for relative in actual):
         raise ValueError("Legacy snapshot contains conflict files")
     migrate_git_layout(path, files)
@@ -5213,7 +5600,8 @@ def migrate_verify_snapshot(path: Path, files: dict[str, str]) -> dict:
     if bad_size or bad_digest:
         hint = " (includes .git/index)" if ".git/index" in bad_size | bad_digest else ""
         raise ValueError(
-            f"Legacy snapshot integrity mismatch (size={len(bad_size)}, SHA-256={len(bad_digest)}){hint}"
+            ui_message(
+                "Legacy snapshot integrity mismatch (size={0}, SHA-256={1}){2}", len(bad_size), len(bad_digest), hint)
         )
     return manifest
 
@@ -5246,7 +5634,7 @@ def migrate_role(ctx: Context) -> str:
             if when.tzinfo is None:
                 raise ValueError("Writer marker expiration is missing a time zone")
             state = "expired" if when <= dt.datetime.now(dt.timezone.utc) else "active"
-            ctx.info(f"Legacy writer marker state={state} (advisory only)")
+            ctx.info(ui_message("Legacy writer marker state={0} (advisory only)", state))
     except (OSError, ValueError, RecursionError, OverflowError):
         ctx.warn("Could not verify the legacy writer marker")
     return role
@@ -5261,8 +5649,8 @@ def migrate_note_diff(ctx: Context, label: str, active: dict[str, str], other: d
     active_only = local_notes.keys() - other_notes.keys()
     other_only = other_notes.keys() - local_notes.keys()
     different = sum(local_notes[key] != other_notes[key] for key in local_notes.keys() & other_notes.keys())
-    ctx.info(f"Source notes vs {label}: active-only={len(active_only)}, "
-             f"candidate-only={len(other_only)}, changed={different}")
+    ctx.info(ui_message(
+        "Source notes vs {0}: active-only={1}, candidate-only={2}, changed={3}", label, len(active_only), len(other_only), different))
 
 
 def migrate_audit(ctx: Context, active: Path | None, files: dict[str, str]) -> dict[str, Path]:
@@ -5276,13 +5664,13 @@ def migrate_audit(ctx: Context, active: Path | None, files: dict[str, str]) -> d
             found = migrate_inventory(directory)
             manifest = migrate_verify_snapshot(directory, found)
             verified[label] = directory
-            ctx.info(f"Verified legacy snapshot {label}")
+            ctx.info(ui_message("Verified legacy snapshot {0}", label))
             if label != "current" and current_manifest is not None and manifest == current_manifest:
-                ctx.info(f"Snapshot {label} matches the published current manifest")
+                ctx.info(ui_message("Snapshot {0} matches the published current manifest", label))
             if active is not None:
                 migrate_note_diff(ctx, label, files, found)
         except (OSError, ValueError, RecursionError) as exc:
-            ctx.warn(f"Legacy snapshot {label} is unusable. {exc}")
+            ctx.warn(ui_message("Legacy snapshot {0} is unusable. {1}", label, exc))
 
     if path_exists_or_link(current) or is_link_like_path(current):
         try:
@@ -5301,7 +5689,7 @@ def migrate_audit(ctx: Context, active: Path | None, files: dict[str, str]) -> d
                 if MIGRATE_SNAPSHOT_ID.fullmatch(directory.name):
                     inspect(directory.name, directory)
         except (OSError, ValueError) as exc:
-            ctx.warn(f"Legacy snapshot directory is unavailable. {exc}")
+            ctx.warn(ui_message("Legacy snapshot directory is unavailable. {0}", exc))
 
     legacy = ctx.shared_memories_dir
     if (active is not None and active != legacy
@@ -5309,7 +5697,7 @@ def migrate_audit(ctx: Context, active: Path | None, files: dict[str, str]) -> d
         try:
             migrate_note_diff(ctx, "legacy shared memory", files, migrate_inventory(legacy))
         except (OSError, ValueError) as exc:
-            ctx.warn(f"Could not compare the separate legacy shared memory. {exc}")
+            ctx.warn(ui_message("Could not compare the separate legacy shared memory. {0}", exc))
     return verified
 
 
@@ -5507,7 +5895,7 @@ def migrate_fact_selection(ctx: Context, excerpts: list[tuple[str, str]], model_
         refs[key] = ref
     if not evidence:
         return []
-    ctx.plan(f"select legacy facts with gpt-6-luna (low), excerpts={len(evidence)}")
+    ctx.plan(ui_message("select legacy facts with gpt-6-luna (low), excerpts={0}", len(evidence)))
     data = auto_infer(ctx, {"evidence": evidence, "topics": []}, MIGRATE_SELECTION_SCHEMA,
                       MIGRATE_SELECTION_PROMPT, stage="extract", model_home=model_home, protected_roots=protected_roots)
     if data is None:
@@ -5638,7 +6026,7 @@ def migrate_project_plan(ctx: Context, args: argparse.Namespace, db: sqlite3.Con
                 or (args.receive_only and scope != "receive") or (args.all_sessions and scope != "all")
                 or (args.no_consolidation and project in auto_consolidation_projects(db))):
             raise ValueError("Migration preserves an existing project's capture and consolidation settings")
-        ctx.info(f"Keep existing permissions for {project}")
+        ctx.info(ui_message("Keep existing permissions for {0}", project))
         return tuple(existing)[:5], existing["generation"]
     if args.root is None:
         raise ValueError("A new project needs --project NAME --root PATH. The default is receive-only")
@@ -5830,7 +6218,7 @@ def migrate_move(source: Path, destination: Path) -> None:
     notes_safe_path(source.parent)
     notes_safe_path(destination.parent)
     if migrate_lstat(destination) is not None:
-        raise ValueError(f"Refusing to replace an unexpected path: {destination}")
+        raise ValueError(ui_message("Refusing to replace an unexpected path: {0}", destination))
     source.rename(destination)
     migrate_flush(destination.parent)
     if source.parent != destination.parent:
@@ -5890,7 +6278,8 @@ def migrate_restore_plan(ctx: Context, run: Path, info: dict, *, interrupted: bo
     elif not interrupted:
         raise ValueError("The installed memory directory disappeared. Inspect the backup before recovery")
     elif migrate_lstat(run / "reverted") is not None and migrate_scan(run / "reverted").digest != info["after"]:
-        raise ValueError(f"A late edit survived interrupted rollback. Preserve and inspect {run / 'reverted'}")
+        raise ValueError(ui_message(
+            "A late edit survived interrupted rollback. Preserve and inspect {0}", run / 'reverted'))
     if parked and not local:
         moves.append((old, live))
     return moves
@@ -5907,8 +6296,8 @@ def migrate_restore(ctx: Context, phase: str, ref: dict, info: dict) -> None:
     moves = migrate_restore_plan(ctx, run, info, interrupted=interrupted, local=local)
     if local:
         ctx.warn("Legacy link lost its target during migration. Recovering a local directory from verified backup")
-    ctx.plan(f"roll back migration {ref['id']} phase={phase} path_changes={len(moves)} "
-             f"proposals={len(info['exchange']['added'])}")
+    ctx.plan(ui_message(
+        "roll back migration {0} phase={1} path_changes={2} proposals={3}", ref['id'], phase, len(moves), len(info['exchange']['added'])))
     with auto_database(ctx, write=ctx.apply, migrating=True) as db:
         migrate_undo_registration(db, info["exchange"], interrupted=interrupted, apply=ctx.apply)
         if not ctx.apply:
@@ -5942,7 +6331,7 @@ def migrate_restore(ctx: Context, phase: str, ref: dict, info: dict) -> None:
                 migrate_original(ctx, ctx.memories_dir, info, interrupted=interrupted)
     migrate_head(ctx, "ready", info["previous"])
     action = "Recovered locally after interrupted migration" if local else "Rolled back migration"
-    ctx.info(f"{action} {ref['id']}. Independent files retained in {run}")
+    ctx.info(ui_message("{0} {1}. Independent files retained in {2}", action, ref['id'], run))
 
 
 ARCHIVE_MAX_ENTRIES = 16_384
@@ -6551,8 +6940,8 @@ def command_archive_rebuild(ctx: Context, args: argparse.Namespace) -> None:
         preview = backup
     else:
         selected, additions, preview = archive_recover_publication(ctx, run, info, backup, expected)
-    ctx.plan(f"rebuild verified ZIP source={source} from={selected.root.name} "
-             f"files={len(preview.files)} without switching native memory")
+    ctx.plan(ui_message(
+        "rebuild verified ZIP source={0} from={1} files={2} without switching native memory", source, selected.root.name, len(preview.files)))
     if not ctx.apply:
         return
     with notes_lock(migrate_root(ctx), True), contextlib.ExitStack() as stack:
@@ -6674,7 +7063,8 @@ def archive_process(ctx: Context, folder: Path, digest: str, stage: str, batches
                 if not args.use_model:
                     raise ValueError("Choose --use-model or --batch-mode to apply archive import")
                 provider = "codex-exec"
-                ctx.plan(f"archive {stage} {i}/{len(batches)} using {task['model']} ({task['effort']})")
+                ctx.plan(ui_message(
+                    "archive {0} {1}/{2} using {3} ({4})", stage, i, len(batches), task['model'], task['effort']))
                 raw = auto_infer(ctx, task["payload"], task["schema"], task["prompt"],
                                  stage=stage, model_home=args.model_home)
                 if raw is None:
@@ -6684,7 +7074,7 @@ def archive_process(ctx: Context, folder: Path, digest: str, stage: str, batches
             try:
                 accepted = archive_result(task, response, items)
             except (ValueError, TypeError, KeyError) as exc:
-                raise ValueError(f"Archive {stage} batch {i} did not pass validation. {exc}") from None
+                raise ValueError(ui_message("Archive {0} batch {1} did not pass validation. {2}", stage, i, exc)) from None
             cache = {"provider": provider, "response": response,
                      "checksum": notes_hash(archive_json([provider, response]))}
             notes_atomic(archive_batch_path(folder, task, "cache"), archive_json(cache), exclusive=True)
@@ -6692,8 +7082,8 @@ def archive_process(ctx: Context, folder: Path, digest: str, stage: str, batches
         progress.append({"request_id": task["request_id"], "stage": stage, "provider": provider,
                          "model": task["model"], "effort": task["effort"], "count": len(accepted)})
     if pending:
-        ctx.info(f"Archive import pending: {stage} completed={len(progress)} pending={pending}. "
-                 f"Use the private requests and responses directories under {folder}, then repeat --batch-mode --apply")
+        ctx.info(ui_message(
+            "Archive import pending: {0} completed={1} pending={2}. Use the private requests and responses directories under {3}, then repeat --batch-mode --apply", stage, len(progress), pending, folder))
     return rows, progress, pending
 
 
@@ -6914,7 +7304,7 @@ def command_archive_import(ctx: Context, args: argparse.Namespace) -> None:
         with notes_lock(migrate_root(ctx), True):
             index = archive_finish(ctx, folder, ref, tree, docs, facts, grouped, history + group_history)
         archive_describe(ctx, index)
-        ctx.info(f"Verified private review: {folder / 'review.txt'}. Use memories search --archive")
+        ctx.info(ui_message("Verified private review: {0}. Use memories search --archive", folder / 'review.txt'))
 
 
 def command_archive_search(ctx: Context, args: argparse.Namespace) -> None:
@@ -6965,9 +7355,9 @@ def command_archive_queue(ctx: Context, args: argparse.Namespace) -> None:
     with auto_database(ctx, write=ctx.apply) as db:
         if db is None or not db.execute("SELECT 1 FROM projects WHERE project=?", (project,)).fetchone():
             raise ValueError("Enable a local project before queueing an archive draft")
-        ctx.plan(f"queue one archive draft in {project} for manual review only")
+        ctx.plan(ui_message("queue one archive draft in {0} for manual review only", project))
         if ctx.apply:
-            ctx.info(f"Queued for review={migrate_queue(db, project, [proposal])}. No publication")
+            ctx.info(ui_message("Queued for review={0}. No publication", migrate_queue(db, project, [proposal])))
 
 
 def archive_status(ctx: Context, overview: StatusOverview | None = None) -> None:
@@ -7048,8 +7438,8 @@ def archive_status(ctx: Context, overview: StatusOverview | None = None) -> None
         recoverable = len(missing & archived_names)
         if overview is not None:
             overview.archive += f" recoverable={recoverable}/{len(missing)}"
-        ctx.info(f"Legacy memory references: cited={len(cited)} present={len(live_names)} "
-                 f"missing={len(missing)} available_in_archive={recoverable}")
+        ctx.info(ui_message(
+            "Legacy memory references: cited={0} present={1} missing={2} available_in_archive={3}", len(cited), len(live_names), len(missing), recoverable))
         if recoverable and imported is not None:
             ctx.info("Use memories search --archive --summary FILENAME.md for the archived references")
         elif recoverable:
@@ -7060,7 +7450,7 @@ def archive_status(ctx: Context, overview: StatusOverview | None = None) -> None
     except (OSError, ValueError, RecursionError, zipfile.BadZipFile) as exc:
         if overview is not None and imported is None:
             overview.archive = "private_index=unknown"
-        ctx.warn(f"Could not inspect archived rollout summaries: {exc}")
+        ctx.warn(ui_message("Could not inspect archived rollout summaries: {0}", exc))
 
 
 def migrate_request(ctx: Context, args: argparse.Namespace) -> str:
@@ -7097,7 +7487,7 @@ def migrate_direct_notes(source: MigrationTree | None, destination: MigrationTre
                 or (not include_delivered and basename.casefold().startswith("shared-"))):
             continue
         if not archive_member_name(name):
-            raise ValueError(f"Unsafe source-note path: {name}")
+            raise ValueError(ui_message("Unsafe source-note path: {0}", name))
         for candidate in (Path(name), *Path(name).parents):
             if candidate == Path("."):
                 continue
@@ -7105,13 +7495,14 @@ def migrate_direct_notes(source: MigrationTree | None, destination: MigrationTre
             key = unicodedata.normalize("NFC", path.casefold())
             alias = aliases.get(key)
             if alias is not None and (alias != path or (path != name and path in destination_files)):
-                raise ValueError(f"Conflicting source-note path: {path}")
+                raise ValueError(ui_message("Conflicting source-note path: {0}", path))
             aliases[key] = path
         if name in destination_files:
             if destination_files[name] != digest:
-                raise ValueError(f"Different versions of a local source note: {name}. Reconcile them first")
+                raise ValueError(ui_message(
+                    "Different versions of a local source note: {0}. Reconcile them first", name))
         elif name in destination_directories:
-            raise ValueError(f"Source note conflicts with a directory: {name}")
+            raise ValueError(ui_message("Source note conflicts with a directory: {0}", name))
         else:
             additions[name] = digest
     return additions
@@ -7218,7 +7609,8 @@ def migrate_install(ctx: Context, args: argparse.Namespace, run: Path, info: dic
                 try:
                     migrate_restore(ctx, phase, current, receipt)
                 except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as recovery:
-                    ctx.error(f"Recovery incomplete. Keep {run} and run memories migrate --rollback --apply. {recovery}")
+                    ctx.error(ui_message(
+                        "Recovery incomplete. Keep {0} and run memories migrate --rollback --apply. {1}", run, recovery))
         raise
 
 
@@ -7244,13 +7636,15 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
         kind, active = migrate_active(ctx)
         identity = migrate_object(ctx.memories_dir) if active else ""
         role = migrate_role(ctx)
-        ctx.info(f"Legacy memory layout={kind} role={role} files={len(active.files) if active else 0}")
+        ctx.info(ui_message(
+            "Legacy memory layout={0} role={1} files={2}", kind, role, len(active.files) if active else 0))
         if active:
-            ctx.info(f"Active memory source: {active.root}")
+            ctx.info(ui_message("Active memory source: {0}", active.root))
         if receipt and (receipt["request"] == request or (args.source == "active" and not args.project)):
             if kind != "local":
                 raise ValueError("Migrated layout changed externally. Inspect the previous backup before proceeding")
-            ctx.info(f"Migration already complete. No changes or model calls. Previous run: {root / previous['id']}")
+            ctx.info(ui_message(
+                "Migration already complete. No changes or model calls. Previous run: {0}", root / previous['id']))
             return
         options = migrate_audit(ctx, active.root if active else None, active.files if active else {})
         if args.source == "active":
@@ -7261,7 +7655,7 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
             selected = migrate_scan(options[args.source])
             migrate_verify_snapshot(selected.root, selected.files)
         else:
-            raise ValueError(f"Snapshot {args.source} is missing or invalid. No source was substituted")
+            raise ValueError(ui_message("Snapshot {0} is missing or invalid. No source was substituted", args.source))
         migrate_check_tree(selected)
         borrowed = args.source != "active"
         if active and borrowed:
@@ -7281,7 +7675,7 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
         ctx.plan(f"source={args.source} independent_backup={bool(active)} local_switch={swap} "
                  f"archive_extra_notes={len(archive_additions)} installed_extra_notes={len(local_additions)}")
         if active:
-            ctx.plan(f"keep a verified local backup under {root}")
+            ctx.plan(ui_message("keep a verified local backup under {0}", root))
         ctx.plan("archive the selected memory tree before switching")
         if borrowed:
             ctx.plan("keep local generated memory and Git; install only independent source notes from the snapshot")
@@ -7296,18 +7690,19 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
                                   supplemental_root=active.root if active else None,
                                   supplemental_names=frozenset(archive_additions))
             count = len({item["id"] for item in facts})
-            ctx.plan(f"local review candidates up to {min(count, MIGRATE_FACT_LIMIT)} before queue deduplication")
+            ctx.plan(ui_message(
+                "local review candidates up to {0} before queue deduplication", min(count, MIGRATE_FACT_LIMIT)))
             return
         locks.enter_context(notes_lock(root, True))
         if migrate_history(ctx) != (phase, previous, receipt):
             raise ValueError("Migration state changed. Run the preview again")
         run = root / uuid.uuid4().hex
         run.mkdir(mode=0o700)
-        ctx.info(f"Migration workspace: {run}")
+        ctx.info(ui_message("Migration workspace: {0}", run))
         # A renamed junction does not provide an independent rollback copy.
         backup = migrate_copy(active, run / "backup") if active else None
         if backup:
-            ctx.info(f"Verified independent memory backup: {backup.root}")
+            ctx.info(ui_message("Verified independent memory backup: {0}", backup.root))
         with contextlib.ExitStack() as archive_stage:
             if borrowed:
                 temporary = Path(archive_stage.enter_context(tempfile.TemporaryDirectory(prefix=".snapshot-", dir=run)))
@@ -7317,7 +7712,7 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
             else:
                 raise ValueError("Active memory disappeared before archive creation")
             path = archive_save(run, archived, args.source)
-            ctx.info(f"Verified migration archive: {path}")
+            ctx.info(ui_message("Verified migration archive: {0}", path))
             archive_digest = archived.digest
             with notes_lock(auto_root(ctx) / "worker", args.use_model):
                 facts = migrate_facts(ctx, archived.root, archived.files, args.project or "",
@@ -7331,13 +7726,15 @@ def command_migrate(ctx: Context, args: argparse.Namespace) -> None:
                 "archive": archive_digest, "swap": swap, "source": args.source, "object": identity}
         with notes_lock(store, True), notes_lock(auto_root(ctx) / "worker", True):
             migrate_install(ctx, args, run, info, active, selected, staged, values, generation, facts)
-        ctx.info(f"Migration verified. Local memory: {ctx.memories_dir}. No proposals were published")
+        ctx.info(ui_message("Migration verified. Local memory: {0}. No proposals were published", ctx.memories_dir))
         if args.project:
-            ctx.info(f"Queued for review={len(info['exchange']['added'])}. Run memories review and memories sync")
+            ctx.info(ui_message(
+                "Queued for review={0}. Run memories review and memories sync", len(info['exchange']['added'])))
             if args.session or args.all_sessions:
                 ctx.info("For future capture install and trust memories hooks, then start memories daemon --apply")
         else:
-            ctx.info(f"Private drafts: {run / 'review.json'}. Use migrate --project NAME --root PATH to queue for review")
+            ctx.info(ui_message(
+                "Private drafts: {0}. Use migrate --project NAME --root PATH to queue for review", run / 'review.json'))
         ctx.info("Preview a rollback with memories migrate --rollback before newer activity")
 
 
@@ -7354,7 +7751,7 @@ def link_shared_skills(ctx: Context) -> None:
         link_exists = link.exists() or link.is_symlink()
         if link_exists and same_resolved_path(link, target):
             if ctx.verbose:
-                ctx.info(f"Already linked: {link} -> {target}")
+                ctx.info(ui_message("Already linked: {0} -> {1}", link, target))
             continue
 
         if not link_exists:
@@ -7390,29 +7787,30 @@ def command_skills_publish(ctx: Context, args: argparse.Namespace) -> int:
     local = ctx.skills_dir / name
     target = ctx.shared_skills_dir / name
     if path_exists_or_link(local) and same_resolved_path(local, target):
-        ctx.info(f"Skill already published and linked: {local} -> {target}")
+        ctx.info(ui_message("Skill already published and linked: {0} -> {1}", local, target))
         return 0
     if not local.exists() or not local.is_dir():
-        ctx.error(f"Local skill directory is missing: {local}")
+        ctx.error(ui_message("Local skill directory is missing: {0}", local))
         return 1
     if is_link_like_path(local):
-        ctx.error(f"Publish requires a real local skill directory, not a link: {local}")
+        ctx.error(ui_message("Publish requires a real local skill directory, not a link: {0}", local))
         return 1
 
     declared_name = read_skill_frontmatter_name(ctx, local, "Local skill")
     if declared_name is None:
         return 1
     if declared_name != name:
-        ctx.error(f"Skill name mismatch: directory is '{name}' but SKILL.md declares '{declared_name}'.")
+        ctx.error(ui_message(
+            "Skill name mismatch: directory is '{0}' but SKILL.md declares '{1}'.", name, declared_name))
         return 1
 
     target_exists = path_exists_or_link(target)
     if target_exists:
         if is_link_like_path(target) or not target.is_dir():
-            ctx.error(f"Shared skill path is not a replaceable real directory: {target}")
+            ctx.error(ui_message("Shared skill path is not a replaceable real directory: {0}", target))
             return 1
         if not args.force:
-            ctx.error(f"Shared skill already exists: {target}. Re-run with --force to replace it.")
+            ctx.error(ui_message("Shared skill already exists: {0}. Re-run with --force to replace it.", target))
             return 1
 
     if not ensure_dir(ctx, ctx.shared_dir):
@@ -7454,7 +7852,7 @@ def command_skills_publish(ctx: Context, args: argparse.Namespace) -> int:
         rollback_shared_skill_publish(ctx, target, shared_backup)
         return 1
     if ctx.apply and not same_resolved_path(local, target):
-        ctx.error(f"Published skill link verification failed: {local} does not resolve to {target}")
+        ctx.error(ui_message("Published skill link verification failed: {0} does not resolve to {1}", local, target))
         if path_exists_or_link(local):
             remove_path(ctx, local, "failed published skill link")
         if path_exists_or_link(local_backup):
@@ -7556,7 +7954,7 @@ def setup_path(value: Path) -> Path:
     if (path == Path(path.anchor) or path == local_path_identity(Path.home())
             or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in str(path))
             or (is_windows() and any(c in str(path) for c in '"%;!'))):
-        raise ValueError(f"Unsupported installation path: {path}")
+        raise ValueError(ui_message("Unsupported installation path: {0}", path))
     return path
 
 
@@ -7566,7 +7964,7 @@ def setup_paths(prefix: Path, bin_dir: Path, ctx: Context) -> tuple[Path, Path]:
     require_separate_roots(codex, shared)
     for path in (prefix, bin_dir):
         if path.exists() and not path.is_dir():
-            raise ValueError(f"Expected a directory: {path}")
+            raise ValueError(ui_message("Expected a directory: {0}", path))
         if any((p / ".stfolder").exists() for p in (path, *path.parents)):
             raise ValueError("Install the program outside synchronized folders")
         for data in (codex, shared):
@@ -7586,10 +7984,10 @@ def setup_read(path: Path, limit: int = 8 * 1024 * 1024) -> bytes | None:
         return None
     migrate_regular(path, info)
     if info.st_size > limit:
-        raise ValueError(f"Unexpected file size: {path}")
+        raise ValueError(ui_message("Unexpected file size: {0}", path))
     data = path.read_bytes()
     if len(data) != info.st_size:
-        raise ValueError(f"File changed while reading: {path}")
+        raise ValueError(ui_message("File changed while reading: {0}", path))
     return data
 
 
@@ -7618,7 +8016,7 @@ def setup_record(prefix: Path) -> dict | None:
             or not isinstance(record.get("legacy"), dict)
             or any(k not in {cli_launcher_name(name) for name in cli_launcher_names()} or not notes_digest(v)
                    for k, v in record["legacy"].items())):
-        raise ValueError(f"Unknown or damaged installation record: {path}")
+        raise ValueError(ui_message("Unknown or damaged installation record: {0}", path))
     python = Path(record["python"])
     if record["installer"] and python != setup_runtime(Path(record["prefix"]), python.parent.name):
         raise ValueError("Unrecognized embedded interpreter path")
@@ -7744,7 +8142,7 @@ class SetupFiles:
     def activate(self) -> None:
         for path, before, after, mode, new_mode in self.pending:
             if setup_read(path) != before:
-                raise ValueError(f"Concurrent edit detected: {path}")
+                raise ValueError(ui_message("Concurrent edit detected: {0}", path))
             self.done.append((path, before, after, mode))
             setup_write(path, after, new_mode)
         self.pending.clear()
@@ -7755,9 +8153,9 @@ class SetupFiles:
                 if setup_read(path) == after:
                     setup_write(path, before, mode)
                 elif setup_read(path) != before:
-                    self.ctx.warn(f"Preserved concurrent edit during rollback: {path}")
+                    self.ctx.warn(ui_message("Preserved concurrent edit during rollback: {0}", path))
             except (ValueError, OSError) as exc:
-                self.ctx.warn(f"Could not roll back {path}: {exc}")
+                self.ctx.warn(ui_message("Could not roll back {0}: {1}", path, exc))
 
 
 def setup_launch_plan(changes: SetupFiles, record: dict, previous: dict | None, *,
@@ -7772,17 +8170,19 @@ def setup_launch_plan(changes: SetupFiles, record: dict, previous: dict | None, 
         if path.name in legacy:
             saved = setup_read(backup, 65536)
             if saved is None or notes_hash(saved) != legacy[path.name]:
-                raise ValueError(f"Cannot verify prior launcher backup: {backup}")
+                raise ValueError(ui_message("Cannot verify prior launcher backup: {0}", backup))
         if before is not None and before != old.get(path):
             if previous:
-                raise ValueError(f"Preserving independently edited launcher: {path}. Move it aside before continuing.")
+                raise ValueError(ui_message(
+                    "Preserving independently edited launcher: {0}. Move it aside before continuing.", path))
             binding = setup_legacy(path.name, before)
             if not binding:
-                raise ValueError(f"Refusing to replace an unrelated launcher: {path}")
+                raise ValueError(ui_message("Refusing to replace an unrelated launcher: {0}", path))
             if not adopt:
-                raise ValueError(f"Older Codex Shared launcher at {path}. Review and use --adopt-launchers to back it up.")
+                raise ValueError(ui_message(
+                    "Older Codex Shared launcher at {0}. Review and use --adopt-launchers to back it up.", path))
             if setup_read(backup) is not None:
-                raise ValueError(f"Prior backup already exists: {backup}")
+                raise ValueError(ui_message("Prior backup already exists: {0}", backup))
             bindings.append(binding)
             changes.change(backup, None, before)
             legacy[path.name] = notes_hash(before)
@@ -7897,7 +8297,7 @@ def setup_path_entry(changes: SetupFiles, record: dict, *, remove: bool = False)
             record["path_owned"] = True
             record["path_created"] = value is None
             updated = current + (";" if current else "") + str(bin_dir)
-        ctx.plan(f"{'remove' if remove else 'add'} {bin_dir} in Windows user PATH")
+        ctx.plan(ui_message("{0} {1} in Windows user PATH", 'remove' if remove else 'add', bin_dir))
 
         def replace(expected: str | None, new: str | None) -> None:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_PATH_REGISTRY_KEY, 0,
@@ -7923,7 +8323,7 @@ def setup_daemon(ctx: Context, record: dict, action: str, mode: str | None = Non
     daemon_manage(ctx, action, prefix=prefix, python=Path(record["python"]),
                   script=prefix / "app" / SETUP_SCRIPT, mode=mode or record["mode"])
     if len(ctx.errors) > errors:
-        raise ValueError(f"Daemon action failed: {action}")
+        raise ValueError(ui_message("Daemon action failed: {0}", action))
 
 
 def setup_integrations(ctx: Context, args: argparse.Namespace) -> None:
@@ -8469,7 +8869,8 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
         ctx.plan("stop and restart the managed daemon around activation")
     enable_startup = (args.autostart and not enabled) or rebind
     if enable_startup:
-        ctx.plan(f"enable login startup in {record['mode']} mode. No immediate start on new installations.")
+        ctx.plan(ui_message(
+            "enable login startup in {0} mode. No immediate start on new installations.", record['mode']))
     if not ctx.apply:
         if not args.from_installer:
             ctx.info("Preview only. No settings changed. Repeat with --apply to install.")
@@ -8501,7 +8902,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
         try:
             undo_path()
         except (ValueError, OSError) as exc:
-            ctx.warn(f"Could not restore PATH: {exc}")
+            ctx.warn(ui_message("Could not restore PATH: {0}", exc))
         changes.restore()
         if previous:
             if startup_changed and enabled:
@@ -8510,15 +8911,15 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
                 setup_daemon(ctx, previous, "start")
         raise
     quest_register(ctx, record)
-    ctx.info(f"Installed Codex Shared {APP_VERSION} in {prefix}. Commands: {bin_dir}")
+    ctx.info(ui_message("Installed Codex Shared {0} in {1}. Commands: {2}", APP_VERSION, prefix, bin_dir))
     if not is_windows() and record["path"] == "none":
-        ctx.info(f"Check that {bin_dir} is on PATH or use setup --add-to-path.")
+        ctx.info(ui_message("Check that {0} is on PATH or use setup --add-to-path.", bin_dir))
     if stopped:
         try:
             setup_daemon(Context(ctx.codex_dir, ctx.shared_dir, True, ctx.verbose), record, "start")
         except AUTO_ERRORS as exc:
-            ctx.warn(f"Installed {APP_VERSION}, but the worker did not restart: {exc}. "
-                     "Run daemon status and daemon start --apply.")
+            ctx.warn(ui_message(
+                "Installed {0}, but the worker did not restart: {1}. Run daemon status and daemon start --apply.", APP_VERSION, exc))
     if args.from_installer:
         return  # The Windows wizard displays the same doctor report on its final page.
     ctx.info("Local post-install diagnostics")
@@ -8526,7 +8927,7 @@ def setup_program(ctx: Context, args: argparse.Namespace, previous: dict | None)
         result = subprocess.run([str(python), "-I", "-B", "-X", "utf8", str(installed), "doctor"],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
-        ctx.warn(f"Installation completed. Could not run doctor: {exc}")
+        ctx.warn(ui_message("Installation completed. Could not run doctor: {0}", exc))
         return
     ctx.info(result.stdout.decode("utf-8", "replace").replace("\r\n", "\n").rstrip())
     if result.returncode:
@@ -8618,7 +9019,7 @@ def command_lifecycle(ctx: Context, args: argparse.Namespace) -> int:
             setup_paths(prefix, setup_bin(args, setup_record(prefix)), ctx)
             fresh = not (prefix / SETUP_RECORD).exists()
             if fresh and path_exists_or_link(lock):
-                raise ValueError(f"Unrecognized setup lock in an unmanaged directory: {lock}")
+                raise ValueError(ui_message("Unrecognized setup lock in an unmanaged directory: {0}", lock))
             remove_prefix = not prefix.exists()
             prefix.mkdir(mode=0o700, parents=True, exist_ok=True)
         guard = memory_file_lock(lock, "Another installation operation is active", seed_byte=True)
@@ -8641,7 +9042,7 @@ def command_lifecycle(ctx: Context, args: argparse.Namespace) -> int:
             else:
                 setup_daemon_action(ctx, args, record)
     except AUTO_ERRORS as exc:
-        ctx.error(f"Codex Shared {command}: {exc}")
+        ctx.error(ui_message("Codex Shared {0}: {1}", command, exc))
     finally:
         if locked and cleanup and not (prefix / SETUP_RECORD).exists():
             with contextlib.suppress(OSError, ValueError):
@@ -8681,14 +9082,14 @@ def _daemon_read(path: Path, limit: int = 65536) -> bytes | None:
     if info is None:
         return None
     if info.st_size > limit:
-        raise ValueError(f"Daemon control file is too large: {path}")
+        raise ValueError(ui_message("Daemon control file is too large: {0}", path))
     try:
         with path.open("rb") as stream:
             data = stream.read(limit + 1)
     except FileNotFoundError:
         return None
     if len(data) > limit:
-        raise ValueError(f"Daemon control file is too large: {path}")
+        raise ValueError(ui_message("Daemon control file is too large: {0}", path))
     return data
 
 
@@ -8699,9 +9100,9 @@ def _daemon_json(path: Path) -> dict | None:
     try:
         result = json.loads(data)
     except (UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid daemon control file: {path}") from exc
+        raise ValueError(ui_message("Invalid daemon control file: {0}", path)) from exc
     if not isinstance(result, dict):
-        raise ValueError(f"Invalid daemon control file: {path}")
+        raise ValueError(ui_message("Invalid daemon control file: {0}", path))
     return result
 
 
@@ -8734,7 +9135,7 @@ def _daemon_service(prefix: Path, *, create: bool = False) -> Path | None:
     if info is None:
         folder.mkdir(mode=0o700, exist_ok=True)
     elif not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"Daemon state is not a directory: {folder}")
+        raise ValueError(ui_message("Daemon state is not a directory: {0}", folder))
     owner_path = folder / "owner.json"
     owner = {"schema": 1, "prefix": os.path.normcase(str(prefix)), "owner": "codex-shared-daemon"}
     current = _daemon_json(owner_path)
@@ -8749,7 +9150,7 @@ def _daemon_service(prefix: Path, *, create: bool = False) -> Path | None:
             _daemon_write(owner_path, owner, exclusive=True)
             current = _daemon_json(owner_path)
     if current != owner:
-        raise ValueError(f"Refusing daemon state without a valid ownership record: {folder}")
+        raise ValueError(ui_message("Refusing daemon state without a valid ownership record: {0}", folder))
     return folder
 
 
@@ -8809,11 +9210,11 @@ def _daemon_runtime_record(folder: Path, *, process: bool = False) -> dict | Non
     if (set(record) != fields or record["mode"] not in DAEMON_MODES
             or not _daemon_valid_profile(record["profile"]) or not isinstance(record["token"], str)
             or not re.fullmatch(r"[0-9a-f]{32}", record["token"])):
-        raise ValueError(f"Invalid daemon runtime record: {path}")
+        raise ValueError(ui_message("Invalid daemon runtime record: {0}", path))
     if process and (type(record["pid"]) is not int or record["pid"] < 1
                     or record["phase"] not in ("running", "stopped", "failed")
                     or not isinstance(record["error"], str)):
-        raise ValueError(f"Invalid daemon process record: {path}")
+        raise ValueError(ui_message("Invalid daemon process record: {0}", path))
     return record
 
 
@@ -8831,13 +9232,13 @@ def _daemon_start(ctx: Context, folder: Path, python: Path, script: Path, mode: 
         if (process is not None and process["phase"] == "running" and process["mode"] == mode
                 and process["profile"] == _daemon_profile(ctx) and request is not None
                 and request["token"] == process["token"]):
-            ctx.info(f"Managed daemon is already running ({mode}, PID {process['pid']}).")
+            ctx.info(ui_message("Managed daemon is already running ({0}, PID {1}).", mode, process['pid']))
             return
         raise ValueError("Managed daemon is active or stopping. Check daemon status before starting it")
     command = _daemon_command(ctx, python, script, "run", mode)
     request = _daemon_new_request(ctx, folder, mode)
     env = dict(os.environ, **{DAEMON_TOKEN_ENV: request["token"]})
-    ctx.plan(f"Start managed daemon ({mode})")
+    ctx.plan(ui_message("Start managed daemon ({0})", mode))
     try:
         options = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
                    if is_windows() else {"start_new_session": True})
@@ -8848,12 +9249,13 @@ def _daemon_start(ctx: Context, folder: Path, python: Path, script: Path, mode: 
             process = _daemon_runtime_record(folder, process=True)
             if (process is not None and process["token"] == request["token"] and process["pid"] == child.pid
                     and process["phase"] == "running" and _daemon_locked(folder) and child.poll() is None):
-                ctx.info(f"Managed daemon is running ({mode}, PID {child.pid}).")
+                ctx.info(ui_message("Managed daemon is running ({0}, PID {1}).", mode, child.pid))
                 return
             if child.poll() is not None:
-                raise ValueError(f"Managed daemon exited during start ({child.returncode}). See {folder / 'worker.log'}")
+                raise ValueError(ui_message(
+                    "Managed daemon exited during start ({0}). See {1}", child.returncode, folder / 'worker.log'))
             time.sleep(0.05)
-        raise ValueError(f"Managed daemon did not acknowledge startup. See {folder / 'worker.log'}")
+        raise ValueError(ui_message("Managed daemon did not acknowledge startup. See {0}", folder / 'worker.log'))
     except (OSError, ValueError, KeyboardInterrupt):
         if _daemon_runtime_record(folder) == request:
             _daemon_retry_sharing((folder / "request.json").unlink)
@@ -8995,7 +9397,7 @@ def _daemon_windows_startup() -> Path:
     try:
         code = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(result))
         if code or not result.value:
-            raise ValueError(f"Cannot locate the Windows user Startup folder (0x{code & 0xffffffff:08x})")
+            raise ValueError(ui_message("Cannot locate the Windows user Startup folder (0x{0:08x})", code & 0xffffffff))
         return Path(result.value)
     finally:
         if result:
@@ -9061,7 +9463,7 @@ def _daemon_startup_target(prefix: Path) -> tuple[str, Path]:
         return "shell", Path.home() / ".bashrc"
     if shell in ("sh", "dash", "ksh", "ash"):
         return "shell", Path.home() / ".profile"
-    raise ValueError(f"No autostart entry is supported for shell {shell!r} without a systemd user session")
+    raise ValueError(ui_message("No autostart entry is supported for shell {0!r} without a systemd user session", shell))
 
 
 def _daemon_startup_data(folder: Path, backend: str, command: list[str]) -> bytes:
@@ -9105,12 +9507,12 @@ def _daemon_startup(folder: Path) -> dict | None:
             or not os.path.isabs(receipt["path"]) or not isinstance(receipt["data"], str)
             or receipt["mode"] not in DAEMON_MODES or type(receipt["created"]) is not bool
             or not _daemon_valid_profile(receipt["profile"])):
-        raise ValueError(f"Invalid daemon autostart record: {folder / 'startup.json'}")
+        raise ValueError(ui_message("Invalid daemon autostart record: {0}", folder / 'startup.json'))
     path = Path(receipt["path"])
     backend = receipt["backend"]
     accepted = {".bashrc", ".zshrc", ".profile"} if backend == "shell" else {filenames[backend]}
     if path.name not in accepted:
-        raise ValueError(f"Unexpected daemon autostart path: {path}")
+        raise ValueError(ui_message("Unexpected daemon autostart path: {0}", path))
     try:
         data = base64.b64decode(receipt["data"], validate=True)
     except ValueError as exc:
@@ -9127,7 +9529,7 @@ def _daemon_systemd_link(target: Path) -> tuple[Path, bool]:
     if info is None:
         return link, False
     if not stat.S_ISLNK(info.st_mode) or os.readlink(link) != str(target):
-        raise ValueError(f"Refusing to change an unrelated systemd enablement: {link}")
+        raise ValueError(ui_message("Refusing to change an unrelated systemd enablement: {0}", link))
     return link, True
 
 
@@ -9141,10 +9543,10 @@ def _daemon_startup_present(receipt: dict) -> bool:
         if actual.count(expected) == 1:
             return True
         if expected.splitlines()[1] in actual:
-            raise ValueError(f"Managed shell autostart block was edited: {path}")
+            raise ValueError(ui_message("Managed shell autostart block was edited: {0}", path))
         return False
     if actual is not None and actual != expected:
-        raise ValueError(f"Refusing to change an unrelated or edited autostart entry: {path}")
+        raise ValueError(ui_message("Refusing to change an unrelated or edited autostart entry: {0}", path))
     if receipt["backend"] == "systemd":
         _, linked = _daemon_systemd_link(path)
         return actual is not None and linked
@@ -9159,7 +9561,7 @@ def daemon_autostart(prefix: Path) -> bool:
 
 def _daemon_update_profile(path: Path, old: bytes | None, new: bytes | None) -> None:
     if _daemon_read(path, 1024 * 1024) != old:
-        raise ValueError(f"Shell startup file changed during daemon setup: {path}")
+        raise ValueError(ui_message("Shell startup file changed during daemon setup: {0}", path))
     if new is None:
         path.unlink()
     elif old is None:
@@ -9167,9 +9569,9 @@ def _daemon_update_profile(path: Path, old: bytes | None, new: bytes | None) -> 
     else:
         info = _daemon_file(path)
         if info is None:
-            raise ValueError(f"Shell startup file disappeared: {path}")
+            raise ValueError(ui_message("Shell startup file disappeared: {0}", path))
         if not is_windows() and info.st_uid != os.getuid():
-            raise ValueError(f"Shell startup file belongs to another user: {path}")
+            raise ValueError(ui_message("Shell startup file belongs to another user: {0}", path))
         fd, name = tempfile.mkstemp(prefix=".codex-shared-profile-", dir=path.parent)
         stage = Path(name)
         try:
@@ -9179,7 +9581,7 @@ def _daemon_update_profile(path: Path, old: bytes | None, new: bytes | None) -> 
                 os.fsync(stream.fileno())
             stage.chmod(stat.S_IMODE(info.st_mode))
             if _daemon_read(path, 1024 * 1024) != old:
-                raise ValueError(f"Shell startup file changed during daemon setup: {path}")
+                raise ValueError(ui_message("Shell startup file changed during daemon setup: {0}", path))
             os.replace(stage, path)
         finally:
             stage.unlink(missing_ok=True)
@@ -9193,10 +9595,10 @@ def _daemon_enable(ctx: Context, folder: Path, python: Path, script: Path, mode:
         target = setup_local_path(target)
         if (any(target.is_relative_to(setup_local_path(path)) for path in (ctx.codex_dir, ctx.shared_dir))
                 or any((parent / ".stfolder").exists() for parent in target.parents)):
-            raise ValueError(f"Daemon autostart must be outside Codex and synchronized folders: {target}")
+            raise ValueError(ui_message("Daemon autostart must be outside Codex and synchronized folders: {0}", target))
         current = _daemon_read(target, 1024 * 1024)
         if current is not None and backend != "shell":
-            raise ValueError(f"Refusing to overwrite an existing autostart entry: {target}")
+            raise ValueError(ui_message("Refusing to overwrite an existing autostart entry: {0}", target))
         data = _daemon_startup_data(folder, backend, command)
         receipt = {"backend": backend, "path": target, "data": data, "mode": mode,
                    "profile": _daemon_profile(ctx), "created": current is None}
@@ -9208,9 +9610,9 @@ def _daemon_enable(ctx: Context, folder: Path, python: Path, script: Path, mode:
     target = receipt["path"]
     backend = receipt["backend"]
     if _daemon_startup_present(receipt):
-        ctx.info(f"Managed daemon autostart is already enabled ({backend}, {mode}).")
+        ctx.info(ui_message("Managed daemon autostart is already enabled ({0}, {1}).", backend, mode))
         return
-    ctx.plan(f"Enable managed daemon autostart ({backend}, {mode}) at {target}")
+    ctx.plan(ui_message("Enable managed daemon autostart ({0}, {1}) at {2}", backend, mode, target))
     if backend == "shell":
         before = _daemon_read(target, 1024 * 1024)
         _daemon_update_profile(target, before, (before or b"") + receipt["data"])
@@ -9233,7 +9635,7 @@ def _daemon_disable(ctx: Context, folder: Path) -> None:
     target = receipt["path"]
     backend = receipt["backend"]
     present = _daemon_startup_present(receipt)
-    ctx.plan(f"Disable managed daemon autostart ({backend}) at {target}")
+    ctx.plan(ui_message("Disable managed daemon autostart ({0}) at {1}", backend, target))
     if backend == "systemd":
         link, exists = _daemon_systemd_link(target)
         if exists:
@@ -9241,7 +9643,7 @@ def _daemon_disable(ctx: Context, folder: Path) -> None:
     if backend == "shell" and present:
         before = _daemon_read(target, 1024 * 1024)
         if before is None or before.count(receipt["data"]) != 1:
-            raise ValueError(f"Managed shell autostart block changed: {target}")
+            raise ValueError(ui_message("Managed shell autostart block changed: {0}", target))
         preceding, _, following = before.partition(receipt["data"])
         separator = b"\n" if preceding and following and not preceding.endswith(b"\n") else b""
         remaining = preceding + separator + following
@@ -9284,7 +9686,7 @@ def _daemon_status(ctx: Context, folder: Path | None) -> None:
 def daemon_manage(ctx: Context, action: str, *, prefix: Path, python: Path, script: Path, mode: str) -> None:
     try:
         if mode not in DAEMON_MODES:
-            raise ValueError(f"Unknown daemon mode: {mode}")
+            raise ValueError(ui_message("Unknown daemon mode: {0}", mode))
         if action in ("run", "login"):
             if not ctx.apply:
                 raise ValueError("The installed worker requires --apply")
@@ -9293,14 +9695,14 @@ def daemon_manage(ctx: Context, action: str, *, prefix: Path, python: Path, scri
                 _daemon_run(ctx, folder, mode, login=action == "login")
             return
         if action not in ("status", "start", "stop", "restart", "enable", "disable"):
-            raise ValueError(f"Unknown daemon action: {action}")
+            raise ValueError(ui_message("Unknown daemon action: {0}", action))
         folder = _daemon_service(prefix)
         if action == "status":
             _daemon_status(ctx, folder)
             return
         if not ctx.apply:
             suffix = f" ({mode})" if action in ("start", "restart", "enable") else ""
-            ctx.plan(f"{action.capitalize()} managed daemon{suffix}")
+            ctx.plan(ui_message("{0} managed daemon{1}", action.capitalize(), suffix))
             return
         if folder is None:
             if action in ("stop", "disable"):
@@ -9318,7 +9720,7 @@ def daemon_manage(ctx: Context, action: str, *, prefix: Path, python: Path, scri
             if action == "disable":
                 _daemon_disable(ctx, folder)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        ctx.error(f"Daemon operation refused: {exc}")
+        ctx.error(ui_message("Daemon operation refused: {0}", exc))
 
 
 def daemon_cleanup(ctx: Context, prefix: Path) -> None:
@@ -9329,7 +9731,7 @@ def daemon_cleanup(ctx: Context, prefix: Path) -> None:
             return
         if _daemon_locked(folder):
             raise ValueError("The managed daemon is active. Stop it before uninstalling")
-        ctx.plan(f"Remove managed daemon state at {folder}")
+        ctx.plan(ui_message("Remove managed daemon state at {0}", folder))
         if not ctx.apply:
             return
         with memory_file_lock(folder / "manager.lock", "Another daemon control operation is active", seed_byte=True):
@@ -9346,12 +9748,12 @@ def daemon_cleanup(ctx: Context, prefix: Path) -> None:
         (folder / "manager.lock").unlink()
         other_files = [path for path in folder.iterdir() if path.name != "owner.json"]
         if other_files:
-            ctx.warn(f"Leaving unrecognized contents in {folder}")
+            ctx.warn(ui_message("Leaving unrecognized contents in {0}", folder))
         else:
             (folder / "owner.json").unlink()
             folder.rmdir()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        ctx.error(f"Daemon cleanup refused: {exc}")
+        ctx.error(ui_message("Daemon cleanup refused: {0}", exc))
 
 
 UPDATE_REPOSITORY = "RealIlya/codex-shared-onboard"
@@ -9405,7 +9807,7 @@ def update_release(windows: bool) -> tuple[str, dict[str, dict]] | None:
         if matches:
             url = f"https://github.com/{UPDATE_REPOSITORY}/releases/download/v{version}/{name}"
             if len(matches) != 1 or matches[0].get("browser_download_url") != url:
-                raise ValueError(f"Ambiguous or unexpected download for {name}")
+                raise ValueError(ui_message("Ambiguous or unexpected download for {0}", name))
             assets[name] = matches[0]
     return version, assets
 
@@ -9419,7 +9821,7 @@ def update_checksum(data: bytes, name: str) -> str:
         if match[2] == name:
             matches.append(match[1])
     if len(matches) != 1:
-        raise ValueError(f"Expected exactly one SHA256SUMS entry for {name}")
+        raise ValueError(ui_message("Expected exactly one SHA256SUMS entry for {0}", name))
     return matches[0]
 
 
@@ -9481,14 +9883,15 @@ def update_apply(ctx: Context, record: dict, data: bytes, version: str) -> None:
             if log.is_file():
                 with tempfile.NamedTemporaryFile(prefix="codex-shared-update-", suffix=".log", delete=False) as saved:
                     saved.write(log.read_bytes())
-                ctx.warn(f"Windows installer log: {saved.name}")
-            raise ValueError(f"Update process exited with code {result.returncode}. Run doctor before retrying.")
+                ctx.warn(ui_message("Windows installer log: {0}", saved.name))
+            raise ValueError(ui_message(
+                "Update process exited with code {0}. Run doctor before retrying.", result.returncode))
     installed = setup_record(prefix)
     script = setup_read(prefix / "app" / SETUP_SCRIPT)
     if (not installed or installed["version"] != version or not script
             or notes_hash(script) != installed["script_sha256"]):
         raise ValueError("Could not confirm the installed version after the update")
-    ctx.info(f"Updated Codex Shared to {version}.")
+    ctx.info(ui_message("Updated Codex Shared to {0}.", version))
     if running and not daemon_running(prefix):
         ctx.warn("The previous worker is no longer running. Check daemon status and run daemon start --apply.")
 
@@ -9506,7 +9909,7 @@ def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None
         pattern = re.escape(update_asset_name("VERSION", windows)).replace("VERSION", "(.*)")
         match = re.fullmatch(pattern, name)
         if not match:
-            raise ValueError(f"Expected {update_asset_name('X.Y.Z', windows)}")
+            raise ValueError(ui_message("Expected {0}", update_asset_name('X.Y.Z', windows)))
         version = match[1]
         setup_version(version)
         if args.sha256 is None:
@@ -9518,8 +9921,8 @@ def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None
             digest = args.sha256
         data = setup_read(package, limit)
         if not data or notes_hash(data) != digest:
-            raise ValueError(f"Missing file or SHA-256 mismatch for {name}")
-        ctx.info(f"Verified SHA-256 for {name}")
+            raise ValueError(ui_message("Missing file or SHA-256 mismatch for {0}", name))
+        ctx.info(ui_message("Verified SHA-256 for {0}", name))
     else:
         release = update_release(windows)
         if release is None:
@@ -9532,8 +9935,8 @@ def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None
         ctx.info("No newer version. Downgrades are disabled.")
         return
     if not package and (name not in assets or "SHA256SUMS" not in assets):
-        raise ValueError(f"Release v{version} is incomplete. Expected {name} and SHA256SUMS")
-    ctx.plan(f"update {record['prefix']} to {version} using {name}")
+        raise ValueError(ui_message("Release v{0} is incomplete. Expected {1} and SHA256SUMS", version, name))
+    ctx.plan(ui_message("update {0} to {1} using {2}", record['prefix'], version, name))
     if not ctx.apply:
         ctx.info("Use update --apply to install this release. Keep --from and --sha256 for offline updates.")
         return
@@ -9541,22 +9944,1135 @@ def command_update(ctx: Context, args: argparse.Namespace, record: dict) -> None
         def fetch(key: str, size: int) -> bytes:
             blob = update_download(assets[key]["browser_download_url"], size)
             if assets[key].get("digest") not in (None, "sha256:" + notes_hash(blob)):
-                raise ValueError(f"GitHub asset digest mismatch for {key}")
+                raise ValueError(ui_message("GitHub asset digest mismatch for {0}", key))
             return blob
 
         digest = update_checksum(fetch("SHA256SUMS", 65536), name)
         data = fetch(name, limit)
         if notes_hash(data) != digest:
-            raise ValueError(f"SHA-256 mismatch for {name}")
+            raise ValueError(ui_message("SHA-256 mismatch for {0}", name))
     update_apply(ctx, record, data, version)
+
+
+# Local, explicit management requests. No command here starts a worker,
+# synchronizes a profile or changes the Codex trust decision.
+class ManageError(ValueError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def manage_revision(ctx: Context, *parts: object) -> str:
+    return notes_hash(notes_bytes(["management-v1", str(ctx.codex_dir.absolute()),
+                                   str(ctx.shared_dir.absolute()), *parts]))[:32]
+
+
+def manage_match(args: argparse.Namespace, revision: str) -> None:
+    if not re.fullmatch("[0-9a-f]{32}", args.if_match or ""):
+        raise ManageError("invalid_request")
+    if args.if_match != revision:
+        raise ManageError("stale")
+
+
+class ManageOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("Repeated management option")
+        setattr(namespace, self.dest, values)
+
+
+class ManageParser(CliParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **{**kwargs, "allow_abbrev": False})
+
+    def error(self, message: str) -> None:
+        # argparse diagnostics can include arbitrary user input.
+        self.exit(2, "Invalid management request.\n")
+
+
+def add_manage_parsers(commands: argparse._SubParsersAction) -> None:
+    manage = commands.add_parser("manage", help="Manage local Shared settings and review proposals using JSON.")
+    areas = manage.add_subparsers(dest="area", required=True, parser_class=ManageParser)
+
+    def request(group, action: str, *, write: bool = False) -> argparse.ArgumentParser:
+        item = group.add_parser(action)
+        item.add_argument("--json", action="store_true", required=True)
+        if write:
+            item.add_argument("--if-match", required=True, action=ManageOption)
+            item.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
+        return item
+
+    hooks = areas.add_parser("hooks").add_subparsers(dest="op", required=True)
+    request(hooks, "list")
+    for action in ("install", "remove"):
+        request(hooks, action, write=True)
+    project = areas.add_parser("project").add_subparsers(dest="op", required=True)
+    request(project, "show").add_argument("project")
+    change = request(project, "update", write=True)
+    change.add_argument("project")
+    change.add_argument("--capture", choices=("receive", "all"), action=ManageOption)
+    change.add_argument("--consolidation", choices=("on", "off"), action=ManageOption)
+    change.add_argument("--review-only", action="store_true")
+    change.add_argument("--discard-turns", action="store_true")
+    disable = request(project, "disable", write=True)
+    disable.add_argument("project")
+    disable.add_argument("--confirm-delete", action="store_true")
+    review = areas.add_parser("review").add_subparsers(dest="op", required=True)
+    listing = request(review, "list")
+    listing.add_argument("--project", action=ManageOption)
+    listing.add_argument("--offset", type=int, default=0)
+    for action in ("detail", "approve", "reject"):
+        item = request(review, action, write=action != "detail")
+        item.add_argument("id")
+        if action == "approve":
+            item.add_argument("--topic", action=ManageOption)
+    rules = areas.add_parser("rules").add_subparsers(dest="op", required=True)
+    request(rules, "list")
+    for action in ("preview", "publish", "resolve"):
+        item = request(rules, action, write=action != "preview")
+        item.add_argument("--file", required=True, action=ManageOption)
+        if action != "publish":
+            item.add_argument("--peer", required=action == "resolve", action=ManageOption)
+        if action == "resolve":
+            item.add_argument("--choose", choices=("peer", "merge"), required=True, action=ManageOption)
+
+
+def command_manage(args: argparse.Namespace) -> int:
+    try:
+        if args.apply and not hasattr(args, "if_match"):
+            raise ManageError("invalid_request")
+        ctx = setup_context(args)
+        handler = {"hooks": manage_hooks, "project": manage_project, "review": manage_review,
+                   "rules": manage_rules}[args.area]
+        # Legacy helpers may print human plans and private diagnostic details.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            payload = handler(ctx, args)
+        response = {"schema": 1, "ok": True, **payload}
+    except ManageError as exc:
+        code = exc.code if exc.code in ("invalid_request", "stale", "not_found", "conflict", "blocked") else "unavailable"
+        response = {"schema": 1, "ok": False, "error": code}
+    except (*AUTO_ERRORS, RuntimeError, TypeError, IndexError, KeyError, OverflowError):
+        response = {"schema": 1, "ok": False, "error": "unavailable"}
+    print(json.dumps(response, ensure_ascii=True, separators=(",", ":")))
+    return 0 if response["ok"] else 1
+
+
+def _manage_hooks_read(path: Path) -> bytes | None:
+    try:
+        return setup_read(path, NOTE_JSON_LIMIT)
+    except ValueError as exc:
+        raise ManageError("blocked") from exc
+    except OSError as exc:
+        raise ManageError("unavailable") from exc
+
+
+def _manage_hooks_events(document: dict, commands: tuple[str, str]) -> list[str]:
+    return [event for event in AUTO_MEMORY_HOOK_EVENTS
+            if any(_hook_owned(handler, *commands) for group in document["hooks"].get(event, [])
+                   for handler in group["hooks"])]
+
+
+def manage_hooks(ctx: Context, args: argparse.Namespace) -> dict:
+    """Inspect or change only this profile's existing Shared hook registrations."""
+    op = args.op
+    if op not in ("list", "install", "remove"):
+        raise ManageError("invalid_request")
+    try:
+        profile = Path(os.path.abspath(ctx.codex_dir))
+        quest_require_local(profile)
+        path = notes_safe_path(profile / "hooks.json")
+        if op == "install" and any(Path(p).resolve().is_relative_to(ctx.shared_dir.resolve())
+                                    for p in (sys.executable, __file__)):
+            raise ValueError("Install the hook script and Python outside the shared folder")
+        commands = _auto_memory_commands(ctx)
+        store = auto_root(ctx) if op != "list" else profile / "shared-memory-notes" / "automation"
+        lock = store / "setup"
+        folder = rules_path(lock / "hook-staging")
+    except (ValueError, RuntimeError) as exc:
+        raise ManageError("blocked") from exc
+    except OSError as exc:
+        raise ManageError("unavailable") from exc
+
+    def check_recovery() -> None:
+        # A crash or a second editor save during rollback can leave the last
+        # version here. Never present a clean result or overwrite that version.
+        if folder.exists() and any(folder.iterdir()):
+            raise ManageError("conflict")
+
+    check_recovery()
+    # Exact bytes include unowned entries and formatting. The command pair binds
+    # ownership to this launcher and profile without returning either path.
+    def revision(raw: bytes | None) -> str:
+        return manage_revision(ctx, "hooks", str(path), list(commands), None if raw is None else notes_hash(raw))
+
+    before = _manage_hooks_read(path)
+    current_revision = revision(before)
+    if op != "list":
+        manage_match(args, current_revision)
+
+    def recheck() -> None:
+        if _manage_hooks_read(path) != before:
+            raise ManageError("stale")
+
+    try:
+        # Parse exactly the approved bytes, even if an editor briefly installs
+        # a different file and restores the original before the next check.
+        document = auto_hook_document(path, *commands, raw=before) if before is not None else None
+    except (ValueError, RecursionError) as exc:
+        recheck()
+        raise ManageError("conflict") from exc
+    except OSError as exc:
+        recheck()
+        raise ManageError("unavailable") from exc
+    recheck()
+    document = document if document is not None else {"hooks": {}}
+    result = {"revision": current_revision, "events": _manage_hooks_events(document, commands), "trust": "unknown"}
+    if op == "list":
+        return result
+
+    empty_events = [event for event in AUTO_MEMORY_HOOK_EVENTS if document["hooks"].get(event) == []]
+    original = notes_bytes(document)
+    if edit_auto_hooks(document, *commands, install=op == "install") and op == "remove":
+        # Legacy removal prunes empty event arrays as well as owned handlers.
+        for event in empty_events:
+            document["hooks"][event] = []
+    after = notes_bytes(document)
+    result.update(events=_manage_hooks_events(document, commands), applied=ctx.apply)
+    if len(after) > NOTE_JSON_LIMIT:
+        raise ManageError("blocked")
+    if not ctx.apply or after == original:
+        return result
+
+    # Keep the legacy profile lock and exact backup. An editor need not hold
+    # this lock, so also inspect the file actually displaced at commit.
+    with contextlib.ExitStack() as active:
+        try:
+            active.enter_context(notes_lock(lock, True))
+        except (OSError, ValueError) as exc:
+            raise ManageError("blocked") from exc
+        recheck()
+        try:
+            if any(path_exists_or_link(p / ".stfolder") for p in (lock, folder)):
+                raise ManageError("blocked")
+            quest_private_directory(folder, create=True)
+            check_recovery()
+            staged = folder / (uuid.uuid4().hex + ".new")
+            saved = staged.with_suffix(".old") if is_windows() else staged
+            aborted = staged.with_suffix(".aborted")
+
+            def discard_proposal() -> None:
+                # On Linux a swap leaves the displaced file at the staging
+                # name. Only discard our own exact, uncommitted output.
+                for candidate in (staged, aborted):
+                    with contextlib.suppress(ManageError, OSError):
+                        if _manage_hooks_read(candidate) == after:
+                            candidate.unlink()
+
+            notes_atomic(staged, after, exclusive=True)
+            active.callback(discard_proposal)
+            if _manage_hooks_read(staged) != after:
+                raise ManageError("stale")
+            recheck()
+            try:
+                rules_swap(staged, path, saved if before is not None else None)
+            except OSError:
+                recheck()  # A late exclusive create or removal is stale.
+                raise
+            if before is not None:
+                try:
+                    if _manage_hooks_read(saved) != before:
+                        raise ManageError("stale")
+                    # Keep the actual file as the backup. On Linux an editor
+                    # can still hold and save through its original descriptor.
+                    rules_swap(saved, notes_safe_path(next_backup_path(path)), None)
+                except (ManageError, OSError, ValueError):
+                    if _manage_hooks_read(path) == after:
+                        rules_swap(saved, path, aborted)
+                    raise
+            if _manage_hooks_read(path) != after:
+                raise ManageError("stale")
+        except ManageError:
+            raise
+        except ValueError as exc:
+            recheck()
+            raise ManageError("blocked") from exc
+        except OSError as exc:
+            raise ManageError("unavailable") from exc
+    result["revision"] = revision(after)
+    return result
+
+
+def manage_project_view(ctx: Context, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """Bind a destructive preview to every affected row, including same-count replacements."""
+    name = row["project"]
+    tables = ("turns", "candidates", "knowledge", "muted", "disputed_sources",
+              "consolidation_projects", "consolidation_batches", "knowledge_search", "candidate_search")
+    present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    effects = hashlib.sha256()
+    counts = dict(turns=0, review=0, ready=0, indexed=0, muted=0, batches=0)
+    for table in tables:
+        if table not in present:
+            continue
+        query = f"SELECT * FROM {table} WHERE project=? ORDER BY rowid"
+        if table == "candidate_search":
+            query = ("SELECT * FROM candidate_search WHERE id IN "
+                     "(SELECT id FROM candidates WHERE project=?) ORDER BY id")
+        for record in db.execute(query, (name,)):
+            effects.update(notes_bytes([table, list(record)]))
+            if table == "turns":
+                counts["turns"] += int(record["prompt"] is not None or record["answer"] is not None)
+            elif table == "candidates":
+                counts[record["state"]] += 1
+            elif table == "knowledge":
+                counts["indexed"] += 1
+            elif table == "muted":
+                counts["muted"] += 1
+            elif table == "consolidation_batches":
+                counts["batches"] += 1
+    return {"revision": manage_revision(ctx, "project", list(row), effects.hexdigest()),
+            "project": auto_project_summary(row, auto_consolidation_projects(db)), "counts": counts}
+
+
+def manage_capture_root(ctx: Context, db: sqlite3.Connection, row: sqlite3.Row) -> None:
+    # A change granting access must not reactivate an unverified legacy alias.
+    path = Path(row["root"])
+    try:
+        long, short = auto_project_spellings(auto_registration_root(ctx, path))
+        if not auto_project_authorized(path, long):
+            raise ManageError("blocked")
+        for other in db.execute("SELECT root FROM projects WHERE project<>?", (row["project"],)):
+            if auto_project_overlap(long, short, Path(other["root"])):
+                raise ManageError("conflict")
+    except ManageError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ManageError("blocked") from exc
+
+
+def manage_project(ctx: Context, args: argparse.Namespace) -> dict:
+    name = args.project
+    if not notes_slug(name):
+        raise ManageError("invalid_request")
+    with auto_database(ctx, write=ctx.apply, timeout=5 if ctx.apply else 1) as db:
+        row = db.execute("SELECT * FROM projects WHERE project=?", (name,)).fetchone() if db else None
+        if row is None:
+            raise ManageError("not_found" if args.op == "show" else "stale")
+        result = manage_project_view(ctx, db, row)
+        if args.op == "show":
+            return result
+        manage_match(args, result["revision"])
+        if args.op == "disable":
+            if not args.confirm_delete:
+                raise ManageError("blocked")
+            if ctx.apply:
+                db.execute("DELETE FROM projects WHERE project=?", (name,))
+            return {"project": name, "counts": result["counts"], "applied": ctx.apply}
+
+        policy = result["project"]
+        if (not (args.capture or args.consolidation or args.review_only)
+                or args.discard_turns and args.capture != "receive"):
+            raise ManageError("invalid_request")
+        if args.capture == "all" and policy["capture"] != "all":
+            if not policy["review_only"] and not args.review_only:
+                raise ManageError("blocked")
+            manage_capture_root(ctx, db, row)
+        if args.capture == "receive":
+            if (result["counts"]["turns"] and not args.discard_turns
+                    or not policy["review_only"] and not args.review_only):
+                raise ManageError("blocked")
+            if ctx.apply and args.discard_turns:
+                # Retain only short-lived deduplication markers, no prompts or answers.
+                db.execute("UPDATE turns SET prompt=NULL,answer=NULL WHERE project=?", (name,))
+        sessions = json.dumps(args.capture) if args.capture else row["sessions"]
+        automatic = "[]" if args.review_only else row["automatic"]
+        if ctx.apply and (sessions != row["sessions"] or automatic != row["automatic"] or args.discard_turns):
+            # Invalidate the model admission token and any in-flight results in the
+            # same transaction as the policy and queue change.
+            db.execute("UPDATE projects SET sessions=?,automatic=?,generation=? WHERE project=?",
+                       (sessions, automatic, uuid.uuid4().hex, name))
+            if args.review_only:
+                db.execute("UPDATE candidates SET state='review',reason='needs-approval' "
+                           "WHERE project=? AND state='ready' AND reason='confirmed'", (name,))
+        if args.consolidation:
+            enabled = args.consolidation == "on"
+            if ctx.apply and enabled != policy["consolidation"]:
+                auto_set_consolidation(ctx, db, name, enabled)
+            policy["consolidation"] = enabled
+        if args.capture:
+            policy["capture"] = args.capture
+        if args.review_only:
+            policy["review_only"] = True
+        if ctx.apply:
+            updated = db.execute("SELECT * FROM projects WHERE project=?", (name,)).fetchone()
+            result = manage_project_view(ctx, db, updated)
+            if result["project"] != policy or (args.discard_turns and result["counts"]["turns"]):
+                raise ManageError("unavailable")
+        return {**result, "applied": ctx.apply}
+
+
+MANAGE_REVIEW_PAGE = 50
+MANAGE_REVIEW_REASONS = frozenset({
+    "needs-approval", "scope", "evidence", "conflict", "newer-context", "multiple-owners",
+    "suppressed", "unsafe", "foreign-owner", "unpublished-local-revision", "changed-history", "legacy-import",
+})
+MANAGE_REVIEW_FIELDS = AUTO_CANDIDATE_SCHEMA["properties"]["candidates"]["items"]["properties"]
+
+
+def manage_review_item(row: sqlite3.Row) -> dict:
+    if (not notes_digest(row["id"]) or not notes_slug(row["project"]) or not notes_slug(row["topic"])
+            or row["kind"] not in MANAGE_REVIEW_FIELDS["kind"]["enum"]
+            or row["action"] not in MANAGE_REVIEW_FIELDS["change"]["enum"]):
+        raise ManageError("unavailable")
+    return {
+        "id": row["id"][:32], "project": row["project"], "topic": row["topic"],
+        "kind": row["kind"], "action": row["action"],
+        "reason": row["reason"] if row["reason"] in MANAGE_REVIEW_REASONS else "other",
+    }
+
+
+def manage_review_queue(db: sqlite3.Connection | None, project: str | None, offset: int) -> dict:
+    if (project is not None and not notes_slug(project)) or not 0 <= offset <= (1 << 63) - 1:
+        raise ManageError("invalid_request")
+    items: list[dict] = []
+    total = 0
+    if db is not None:
+        where = "WHERE state='review'"
+        params = ()
+        if project is not None:
+            where += " AND project=?"
+            params = (project,)
+        total = db.execute(f"SELECT count(*) FROM candidates {where}", params).fetchone()[0]
+        items = [manage_review_item(row) for row in db.execute(
+            "SELECT id,project,topic,kind,action,reason FROM candidates "
+            f"{where} ORDER BY created,id LIMIT ? OFFSET ?", (*params, MANAGE_REVIEW_PAGE, offset),
+        )]
+    next_offset = offset + len(items)
+    return {"items": items, "total": total, "next_offset": next_offset if next_offset < total else None}
+
+
+def manage_review_find(db: sqlite3.Connection | None, handle: str, op: str) -> sqlite3.Row:
+    if not re.fullmatch(r"[0-9a-f]{32}", handle or ""):
+        raise ManageError("invalid_request")
+    rows = db.execute("SELECT * FROM candidates WHERE id BETWEEN ? AND ? LIMIT 2",
+                      (handle + "0" * 32, handle + "f" * 32)).fetchall() if db is not None else []
+    if len(rows) > 1:
+        raise ManageError("conflict")
+    if not rows or rows[0]["state"] != "review":
+        raise ManageError("not_found" if op == "detail" else "stale")
+    return rows[0]
+
+
+def manage_review_topic(db: sqlite3.Connection, project: str, topic: str, identity: str | None,
+                        version: int) -> tuple[dict, str | None, str | None]:
+    key = (project, topic)
+    muted = db.execute("SELECT 1 FROM muted WHERE project=? AND topic=?", key).fetchone() is not None
+    disputed = version >= 2 and db.execute(
+        "SELECT 1 FROM disputed_sources WHERE project=? AND topic=?", key,
+    ).fetchone() is not None
+    note = db.execute("SELECT origin,revision,digest,body FROM knowledge WHERE project=? AND topic=?", key).fetchone()
+    details = {"muted": muted, "disputed": disputed, "note": dict(note) if note else None}
+    if muted or disputed:
+        return details, None, "conflict" if disputed else "blocked"
+    if note is None:
+        return details, None, None
+    # Automatic review can replace a current note only when it can display a
+    # safe comparison. Legacy/manual notes can contain arbitrary long bodies.
+    current = note["body"] if auto_clean(note["body"], AUTO_FACT_MAX_LENGTH) else None
+    return details, current, "blocked" if current is None or note["origin"] != identity else None
+
+
+def manage_review(ctx: Context, args: argparse.Namespace) -> dict:
+    """Private review previews and explicit local queue transitions."""
+    with auto_database(ctx, write=ctx.apply and args.op in {"approve", "reject"}) as db:
+        if args.op == "list":
+            return manage_review_queue(db, args.project, args.offset)
+
+        row = manage_review_find(db, args.id, args.op)
+        item = manage_review_item(row)
+        project, source = row["project"], row["topic"]
+        generation = db.execute("SELECT generation FROM projects WHERE project=?", (project,)).fetchone()
+        if generation is None:
+            raise ManageError("unavailable")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        identity = notes_identity(notes_roots(ctx)[0])
+        original, current, blocked = manage_review_topic(db, project, source, identity, version)
+        safe_fact = row["reason"] != "unsafe" and auto_clean(row["fact"], AUTO_FACT_MAX_LENGTH)
+        if (not safe_fact or row["action"] == "withdraw"
+                or row["reason"] in {"suppressed", "foreign-owner", "unpublished-local-revision"}):
+            blocked = blocked or "blocked"
+        if row["reason"] == "multiple-owners":
+            blocked = "conflict"
+        detail_rev = manage_revision(ctx, "review-detail", dict(row), generation[0], identity, original)
+        if args.op == "detail":
+            hidden = original["muted"] or original["disputed"] or row["reason"] in {"suppressed", "multiple-owners"}
+            return {"item": item, "revision": detail_rev, "fact": row["fact"] if safe_fact and not hidden else "",
+                    "current": None if hidden else current, "can_approve": blocked is None}
+        if args.op == "reject":
+            manage_match(args, detail_rev)
+            if ctx.apply:
+                db.execute("DELETE FROM candidates WHERE id=?", (row["id"],))
+            return {"id": item["id"], "state": "rejected", "applied": ctx.apply}
+
+        topic = source if args.topic is None else args.topic
+        if not notes_slug(topic) or topic == "unknown":
+            raise ManageError("invalid_request")
+        target, target_blocked = original, blocked
+        if topic != source:
+            target, current, target_blocked = manage_review_topic(db, project, topic, identity, version)
+        others = [dict(candidate) for candidate in db.execute(
+            "SELECT * FROM candidates WHERE project=? AND topic=? AND id<>? ORDER BY id", (project, topic, row["id"]),
+        )]
+        preview_rev = manage_revision(ctx, "review-approve", detail_rev, args.topic, topic, target, others)
+        manage_match(args, preview_rev if ctx.apply else detail_rev)
+        if blocked or target_blocked:
+            raise ManageError(blocked or target_blocked)
+
+        if ctx.apply:
+            expected = target["note"]["digest"] if target["note"] is not None else ""
+            db.execute("UPDATE candidates SET state='review',reason='conflict' WHERE project=? AND topic=? AND id<>?",
+                       (project, topic, row["id"]))
+            db.execute("UPDATE candidates SET topic=?,expected=?,state='ready',reason='approved' WHERE id=?",
+                       (topic, expected, row["id"]))
+        return {"id": item["id"], "state": "ready", "applied": ctx.apply, "topic": topic, "current": current,
+                "conflicting_ready": sum(candidate["state"] == "ready" for candidate in others), "revision": preview_rev}
+
+
+_RULES_ROLE_FIELD = "developer_instructions"
+
+
+def _rules_role_string_end(source: str, start: int) -> int:
+    quote = source[start]
+    delimiter = quote * 3 if source.startswith(quote * 3, start) else quote
+    position = start + len(delimiter)
+    while position < len(source):
+        if quote == '"' and source[position] == "\\":
+            position += 2
+            continue
+        if source.startswith(delimiter, position):
+            end = position + len(delimiter)
+            if len(delimiter) == 3:
+                # TOML permits up to two literal quotes immediately before the closing delimiter.
+                while end < position + 5 and source.startswith(quote, end):
+                    end += 1
+            return end
+        position += 1
+    raise ManageError("blocked")
+
+
+def _rules_role_span(source: str, loads: Callable) -> tuple[int, int]:
+    # The document was parsed first. Scan its original spelling, including CRLF,
+    # to find the string token without treating table fields or embedded text as keys.
+    position = statement = depth = 0
+    in_value = False
+    while position < len(source):
+        char = source[position]
+        if char in "\"'":
+            position = _rules_role_string_end(source, position)
+            continue
+        if char == "#":
+            position = source.find("\n", position)
+            if position < 0:
+                break
+            continue
+        if char == "[" and not in_value:
+            break
+        if char == "=" and not in_value:
+            key = source[statement:position].strip(" \t")
+            quoted_key = key.startswith(("'", '"'))
+            if key == _RULES_ROLE_FIELD or (
+                quoted_key and loads(key + ' = ""') == {_RULES_ROLE_FIELD: ""}
+            ):
+                start = position + 1
+                while start < len(source) and source[start] in " \t":
+                    start += 1
+                if start < len(source) and source[start] in "\"'":
+                    return start, _rules_role_string_end(source, start)
+                break
+            in_value = True
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "\n" and depth == 0:
+            in_value = False
+            statement = position + 1
+        position += 1
+    raise ManageError("blocked")
+
+
+def _rules_role_document(raw: bytes) -> tuple[str, dict, tuple[int, int]]:
+    try:
+        import tomllib
+
+        source = raw.decode("utf-8")
+        # Compare all parsed fields on replacement, including NaN values whose
+        # float representation would compare unequal even to an unchanged value.
+        parsed = tomllib.loads(source, parse_float=lambda token: (token,))
+        if isinstance(parsed.get(_RULES_ROLE_FIELD), str):
+            return source, parsed, _rules_role_span(source, tomllib.loads)
+    except (ImportError, ValueError, OverflowError, RecursionError):
+        pass
+    raise ManageError("blocked")
+
+
+def rules_role_text(raw: bytes) -> str:
+    _, parsed, _ = _rules_role_document(raw)
+    return parsed[_RULES_ROLE_FIELD]
+
+
+def rules_role_replace(raw: bytes, text: str) -> bytes:
+    source, parsed, (start, end) = _rules_role_document(raw)
+    if not isinstance(text, str):
+        raise ManageError("blocked")
+    if text == parsed[_RULES_ROLE_FIELD]:
+        return raw
+
+    try:
+        # JSON's basic string escapes are also TOML escapes. TOML additionally
+        # requires DEL to be escaped and disallows surrogate code points.
+        replacement = json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f")
+        new_raw = (source[:start] + replacement + source[end:]).encode("utf-8")
+    except UnicodeError:
+        new_raw = None
+    if new_raw is None:
+        raise ManageError("blocked")
+
+    _, rewritten, _ = _rules_role_document(new_raw)
+    parsed[_RULES_ROLE_FIELD] = text
+    if parsed != rewritten:
+        raise ManageError("blocked")
+    return new_raw
+
+
+def rules_merge(base: str | None, local: str, peer: str) -> str | None:
+    """Merge disjoint line edits against a verified common base, or return None."""
+    if base is None or not all(isinstance(s, str) for s in (base, local, peer)):
+        return None
+    try:
+        if any(len(s.encode("utf-8")) > 32768 for s in (base, local, peer)):
+            return None
+    except UnicodeEncodeError:
+        return None
+    if local == peer:
+        return local
+    if local == base:
+        return peer
+    if peer == base:
+        return local
+
+    original = base.splitlines(keepends=True)
+    left = local.splitlines(keepends=True)
+    right = peer.splitlines(keepends=True)
+    # Bound quadratic alignment work; large edits can still be resolved manually.
+    if max(map(len, (original, left, right))) > 512:
+        return None
+    local_edits = rules_merge_edits(original, left)
+    peer_edits = rules_merge_edits(original, right)
+    if local_edits is None or peer_edits is None:
+        return None
+    edits = list(local_edits)
+    for edit in peer_edits:
+        if edit in edits:
+            continue
+        a, b, _ = edit
+        for c, d, _ in local_edits:
+            # Insertions at a replacement boundary are intentionally ambiguous.
+            if (a == b and c <= a <= d or c == d and a <= c <= b
+                    or a < d and c < b):
+                return None
+        edits.append(edit)
+    result = []
+    pos = 0
+    for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1])):
+        result.extend(original[pos:start])
+        result.extend(replacement)
+        pos = end
+    result.extend(original[pos:])
+    merged = "".join(result)
+    return merged if len(merged.encode("utf-8")) <= 32768 else None
+
+
+def rules_merge_edits(base: list[str], changed: list[str]) -> list[tuple[int, int, tuple[str, ...]]] | None:
+    """Return edits only when the optimal line alignment is unique."""
+    from array import array
+
+    n, m = len(base), len(changed)
+    prefix = [array("H", [0]) * (m + 1) for _ in range(n + 1)]
+    for i in range(n):
+        prev, row = prefix[i], prefix[i + 1]
+        for j in range(m):
+            row[j + 1] = prev[j] + 1 if base[i] == changed[j] else max(prev[j + 1], row[j])
+    length = prefix[n][m]
+    matches = []
+    suffix = array("H", [0]) * (m + 1)
+    for i in range(n - 1, -1, -1):
+        row = array("H", [0]) * (m + 1)
+        for j in range(m - 1, -1, -1):
+            if base[i] == changed[j]:
+                if prefix[i][j] + 1 + suffix[j + 1] == length:
+                    matches.append((i, j))
+                    # More possible matching pairs than an LCS means ambiguity.
+                    if len(matches) > length:
+                        return None
+                row[j] = suffix[j + 1] + 1
+            else:
+                row[j] = max(suffix[j], row[j + 1])
+        suffix = row
+    matches.reverse()
+    edits = []
+    i = j = 0
+    for x, y in [*matches, (n, m)]:
+        if i != x or j != y:
+            edits.append((i, x, tuple(changed[j:y])))
+        i, j = x + 1, y + 1
+    return edits
+
+
+RULES_LIMIT = 32 * 1024
+RULES_ROLE = re.compile(r"agents/([a-z0-9][a-z0-9_-]{0,63})\.toml")
+RULES_DEVICE = re.compile(r"[0-9a-f]{32}")
+RULES_PRIVATE = re.compile(
+    r"(?im)-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}"
+    r"|\bbearer\s+[a-z0-9._~+/=-]{8,}|://[^/\s:@]+:[^/\s@]+@"
+    r"|(?<![\w-])[\"']?(?:[\w-]*_)?(?:api[_-]?key|token|password|secret|credentials|пароль|токен)"
+    r"[\"']?\s*[:=]\s*\S|^\s*(?:sandbox_mode|approval_policy|permissions|model(?:_verbosity|_reasoning_effort)?)\s*="
+    r"|^\s*\[(?:mcp_servers|sandbox_workspace_write|permissions|hooks)(?:\.|\])"
+)
+
+
+def rules_key(file: str) -> str:
+    if file == "AGENTS.md":
+        return "global.json"
+    match = RULES_ROLE.fullmatch(file)
+    if not match:
+        raise ManageError("invalid_request")
+    return "role-" + match[1] + ".json"
+
+
+def rules_text(text: str) -> str:
+    if (not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > RULES_LIMIT
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text)
+            or RULES_PRIVATE.search(text)):
+        raise ManageError("blocked")
+    return text
+
+
+def rules_path(path: Path) -> Path:
+    path = Path(os.path.abspath(path))
+    quest_require_local(path)
+    return notes_safe_path(path)
+
+
+def rules_entries(folder: Path, maximum: int) -> list[Path]:
+    """List only the explicitly managed directory. Never follow links or recurse."""
+    rules_path(folder)
+    if migrate_lstat(folder) is None:
+        return []
+    result = []
+    for path in folder.iterdir():
+        if len(result) >= maximum:
+            raise ManageError("blocked")
+        result.append(path)
+    return result
+
+
+def rules_index(profile: Path, exchange: Path, device: str | None) -> dict:
+    files = set()
+    peers = []
+    if migrate_lstat(rules_path(profile / "AGENTS.md")) is not None:
+        files.add("AGENTS.md")
+    for path in rules_entries(profile / "agents", 512):
+        if RULES_ROLE.fullmatch("agents/" + path.name):
+            files.add("agents/" + path.name)
+    for folder in rules_entries(exchange, 128):
+        if not RULES_DEVICE.fullmatch(folder.name):
+            if "sync-conflict" in folder.name or RULES_DEVICE.fullmatch(folder.name.lower()):
+                raise ManageError("conflict")
+            continue
+        published = False
+        for item in rules_entries(folder, 512):
+            if "sync-conflict" in item.name:
+                raise ManageError("conflict")
+            if item.name == "global.json":
+                files.add("AGENTS.md")
+            elif match := re.fullmatch(r"role-([a-z0-9][a-z0-9_-]{0,63})\.json", item.name):
+                files.add("agents/" + match[1] + ".toml")
+            elif re.fullmatch(r"(?:global|role-[a-z0-9][a-z0-9_-]{0,63})\.json", item.name.lower()):
+                raise ManageError("conflict")
+            else:
+                continue
+            published = True
+        if published and folder.name != device:
+            peers.append(folder.name)
+    if len(files) > 512:
+        raise ManageError("blocked")
+    return {"local": device, "peers": sorted(peers), "files": sorted(files)}
+
+
+def rules_json(raw: bytes) -> dict:
+    def unique(pairs: list) -> dict:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ManageError("conflict")
+        return obj
+
+    item = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(item, dict):
+        raise ManageError("conflict")
+    return item
+
+
+def rules_state(raw: bytes | None) -> dict:
+    if raw is None:
+        return {"schema": 1, "device": None, "files": {}}
+    state = rules_json(raw)
+    if (set(state) != {"schema", "device", "files"} or type(state["schema"]) is not int or state["schema"] != 1
+            or state["device"] is not None and not RULES_DEVICE.fullmatch(state["device"])
+            or not isinstance(state["files"], dict)):
+        raise ManageError("blocked")
+    for file, item in state["files"].items():
+        rules_key(file)
+        if (set(item) != {"published", "accepted"}
+                or any(value is not None and not notes_digest(value) for value in item.values())):
+            raise ManageError("blocked")
+    return state
+
+
+def rules_snapshot(device: str, file: str, previous: str | None, source: str | None, text: str) -> dict:
+    key = notes_hash(notes_bytes(["rules-v1", device, file, previous, source, text]))
+    return {"id": key, "previous": previous, "source": source, "text": text}
+
+
+def rules_history(raw: bytes | None, device: str | None, file: str) -> list[dict]:
+    if raw is None:
+        return []
+    doc = rules_json(raw)
+    if (set(doc) != {"schema", "device", "file", "history"} or type(doc["schema"]) is not int or doc["schema"] != 1
+            or doc["device"] != device or doc["file"] != file or not isinstance(doc["history"], list)
+            or not 1 <= len(doc["history"]) <= 128):
+        raise ManageError("conflict")
+    previous = None
+    for node in doc["history"]:
+        if (not isinstance(node, dict) or set(node) != {"id", "previous", "source", "text"}
+                or node["source"] is not None and not notes_digest(node["source"])
+                or node != rules_snapshot(device, file, previous, node["source"], rules_text(node["text"]))):
+            raise ManageError("conflict")
+        previous = node["id"]
+    return doc["history"]
+
+
+def rules_common(own: list[dict], remote: list[dict], accepted: str | None) -> str | None:
+    """Only a unique, verifiable common ancestor permits a three-way preview."""
+    nodes = {node["id"]: node for node in own + remote}
+
+    def ancestors(heads: list[str]) -> set[str]:
+        seen = set()
+        while heads:
+            key = heads.pop()
+            if key in seen:
+                continue
+            node = nodes[key]
+            seen.add(key)
+            heads.extend(p for p in (node["previous"], node["source"]) if p)
+        return seen
+
+    if not remote:
+        return None
+    local_heads = [own[-1]["id"]] if own else []
+    if accepted:
+        local_heads.append(accepted)
+    try:
+        common = ancestors(local_heads) & ancestors([remote[-1]["id"]])
+    except KeyError:
+        return None  # Missing history or a third device is a manual decision.
+    parents = {nodes[key][field] for key in common for field in ("previous", "source")}
+    newest = common - parents
+    return nodes[newest.pop()]["text"] if len(newest) == 1 else None
+
+
+def rules_local(profile: Path, file: str) -> tuple[bytes | None, str | None, bool]:
+    path = rules_path(profile / file)
+    raw = setup_read(path, 256 * 1024)
+    role = file != "AGENTS.md"
+    if raw is None:
+        return None, None, not role
+    if role:
+        try:
+            return raw, rules_text(rules_role_text(raw)), True
+        except ManageError:
+            return raw, None, False  # Missing/ambiguous instructions never imply new permissions.
+    return raw, rules_text(raw.decode("utf-8")), True
+
+
+def rules_bytes(value: bytes | None) -> str | None:
+    return notes_hash(value) if value is not None else None
+
+
+def rules_swap(staged: Path, target: Path, displaced: Path | None) -> None:
+    """Atomic exclusive create or replacement retaining the actual displaced file."""
+    import ctypes
+
+    for path in (staged, target, displaced):
+        if path is not None:
+            rules_path(path)
+    if is_windows():
+        if displaced is None:
+            os.rename(staged, target)  # Windows refuses an existing destination.
+        elif not ctypes.windll.kernel32.ReplaceFileW(str(target), str(staged), str(displaced), 0, None, None):
+            raise ctypes.WinError()
+    elif sys.platform.startswith("linux"):
+        # No fallback to check-then-overwrite. RENAME_NOREPLACE=1, RENAME_EXCHANGE=2.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is None:
+            raise ManageError("blocked")
+        if rename(-100, os.fsencode(staged), -100, os.fsencode(target), 2 if displaced else 1):
+            raise OSError(ctypes.get_errno(), "Could not commit instruction file")
+    else:
+        raise ManageError("blocked")
+
+
+def rules_slot(private: Path, file: str, token: str, create: bool = False) -> Path:
+    if not RULES_DEVICE.fullmatch(token):
+        raise ManageError("blocked")
+    folder = private
+    for part in ("backups", rules_key(file), token):
+        folder = rules_path(folder / part)
+        quest_private_directory(folder, create=create)
+    return folder
+
+
+def rules_receipt(profile: Path, exchange: Path, private: Path, apply: bool) -> bytes | None:
+    """Resolve interrupted commits by exact fingerprints, never by trusting a peer tip."""
+    receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
+    prior, raw = setup_read(receipt), setup_read(pending)
+    if raw is None:
+        return prior
+    intent = rules_json(raw)
+    if (set(intent) != {"file", "publish", "slot", "prior", "before", "after", "next"}
+            or type(intent["publish"]) is not bool or not notes_digest(intent["after"])
+            or any(intent[k] is not None and not notes_digest(intent[k]) for k in ("prior", "before"))):
+        raise ManageError("conflict")
+    file = intent["file"]
+    slot = rules_slot(private, file, intent["slot"])
+    updated = notes_bytes(intent["next"])
+    state = rules_state(updated)
+    target = exchange / state["device"] / rules_key(file) if intent["publish"] else profile / file
+    if prior != updated:
+        if rules_bytes(prior) != intent["prior"]:
+            raise ManageError("conflict")
+        actual = rules_bytes(setup_read(rules_path(target)))
+        if actual == intent["after"]:
+            saved = slot / ("displaced" if is_windows() else "staged")
+            if (intent["before"] is None and setup_read(slot / "staged") is not None
+                    or intent["before"] is not None and rules_bytes(setup_read(saved)) != intent["before"]):
+                raise ManageError("conflict")
+            if not apply:
+                return updated
+
+            def verify() -> None:
+                if (setup_read(receipt) != prior or setup_read(pending) != raw
+                        or rules_bytes(setup_read(target)) != actual):
+                    raise ManageError("stale")
+
+            notes_atomic(receipt, updated, exclusive=prior is None, before_replace=verify)
+            prior = updated
+        elif actual != intent["before"]:
+            raise ManageError("conflict")
+    if apply:
+        if setup_read(pending) != raw or setup_read(receipt) != prior:
+            raise ManageError("stale")
+        pending.unlink()
+    return prior
+
+
+def rules_replace(path: Path, before: bytes | None, after: bytes, check: Callable[[], None],
+                  private: Path, prior: bytes | None, state: dict, file: str, publish: bool) -> None:
+    """Stage outside the exchange and journal the exact approved transition before swapping."""
+    receipt, pending = rules_path(private / "state.json"), rules_path(private / "pending.json")
+    updated = notes_bytes(state)
+    if max(len(updated), len(after)) > NOTE_JSON_LIMIT:
+        raise ManageError("blocked")
+    check()
+    if before == after:
+        notes_atomic(receipt, updated, exclusive=prior is None, before_replace=check)
+        return
+    slot = rules_slot(private, file, uuid.uuid4().hex, create=True)
+    staged = slot / "staged"
+    saved = slot / "displaced" if is_windows() else staged
+    ancestor = rules_path(path.parent)
+    while not ancestor.exists() and ancestor.parent != ancestor:
+        ancestor = ancestor.parent
+    if slot.stat().st_dev != ancestor.stat().st_dev:
+        raise ManageError("blocked")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if before is not None and not publish:
+        notes_atomic(slot / "original.bak", before, exclusive=True)
+    notes_atomic(staged, after, exclusive=True)
+    intent = notes_bytes({"file": file, "publish": publish, "slot": slot.name, "prior": rules_bytes(prior),
+                          "before": rules_bytes(before), "after": rules_bytes(after), "next": state})
+    notes_atomic(pending, intent, exclusive=True, before_replace=check)
+
+    def verify() -> None:
+        if (setup_read(path) != after or setup_read(receipt) != prior or setup_read(pending) != intent
+                or before is not None and setup_read(saved) != before):
+            raise ManageError("stale")
+
+    swapped = False
+    try:
+        check()
+        if setup_read(staged) != after or setup_read(pending) != intent:
+            raise ManageError("stale")
+        rules_swap(staged, path, saved if before is not None else None)
+        swapped = True
+        verify()
+        notes_atomic(receipt, updated, exclusive=prior is None, before_replace=verify)
+    except Exception:
+        # Restore the *actual* displaced bytes, including any last-moment editor
+        # save. A later writer retains its file. A race during rollback is kept
+        # privately too. An abrupt exit leaves the intent for rules_receipt.
+        if swapped and setup_read(path) == after:
+            if before is not None:
+                rules_swap(saved, path, slot / "aborted")
+            else:
+                rules_swap(path, slot / "aborted", None)
+                if setup_read(slot / "aborted") != after:
+                    rules_swap(slot / "aborted", path, None)
+        if setup_read(pending) == intent:
+            pending.unlink()
+        raise
+    if setup_read(pending) == intent:
+        pending.unlink()
+    if publish and before is not None and setup_read(saved) == before:
+        saved.unlink()
+
+
+def rules_request(ctx: Context, args: argparse.Namespace, profile: Path, private: Path, exchange: Path) -> dict:
+    state_path = private / "state.json"
+    prior = rules_receipt(profile, exchange, private, ctx.apply)
+    state = rules_state(prior)
+    device = state["device"]
+    index = rules_index(profile, exchange, device)
+    if args.op == "list":
+        return index
+
+    file = args.file
+    key = rules_key(file)
+    peer = getattr(args, "peer", None)
+    if peer is not None and (not RULES_DEVICE.fullmatch(peer) or peer == device):
+        raise ManageError("invalid_request")
+    if peer is not None and peer not in index["peers"]:
+        raise ManageError("not_found" if args.op == "preview" else "stale")
+    local_path = profile / file
+    if (is_windows() and local_path.is_reserved()
+            or file != "AGENTS.md" and local_path.name.casefold() in {
+                p.name.casefold() for p in rules_entries(profile / "agents", 512) if p.name != local_path.name}):
+        raise ManageError("blocked")
+    raw, local, writable = rules_local(profile, file)
+    entry = state["files"].setdefault(file, {"published": None, "accepted": None})
+    own_path = rules_path(exchange / device / key) if device else None
+    peer_path = rules_path(exchange / peer / key) if peer else None
+    own_raw = setup_read(own_path) if own_path else None
+    peer_raw = setup_read(peer_path) if peer_path else None
+    revision = manage_revision(ctx, "rules", file, peer, rules_bytes(raw), rules_bytes(prior),
+                               rules_bytes(own_raw), rules_bytes(peer_raw))
+    if args.op != "preview":
+        manage_match(args, revision)
+    own = rules_history(own_raw, device, file)
+    history = rules_history(peer_raw, peer, file)
+    if (own[-1]["id"] if own else None) != entry["published"]:
+        raise ManageError("conflict")
+
+    choices = []
+    remote = history[-1]["text"] if history else None
+    base = rules_common(own, history, entry["accepted"])
+    merged = None
+    conflict = False
+    unchanged = bool(own and own[-1]["text"] == local and own[-1]["source"] == entry["accepted"])
+    if peer is None:
+        if writable and local is not None and (unchanged or len(own) < 128):
+            choices.append("publish")
+    elif remote is not None:
+        if writable:
+            choices.append("peer")
+        if local is not None and local != remote:
+            merged = rules_merge(base, local, remote)
+            conflict = merged is None
+            if merged is not None:
+                try:
+                    rules_text(merged)
+                except ManageError:
+                    merged, conflict = None, True
+                else:
+                    choices.append("merge")
+    if args.op == "preview":
+        return {"file": file, "peer": peer, "revision": revision, "local": local, "remote": remote,
+                "base": base, "merged": merged, "conflict": conflict, "choices": choices}
+
+    choice = "publish" if args.op == "publish" else args.choose
+    if choice not in choices:
+        raise ManageError("blocked")
+    response = {"file": file, "peer": peer, "choice": choice, "applied": ctx.apply}
+    if not ctx.apply or (choice == "publish" and unchanged):
+        return response
+    if choice == "publish":
+        if not device:
+            device = state["device"] = uuid.uuid4().hex
+        destination = rules_path(exchange / device / key)
+        before = own_raw
+        snapshot = rules_snapshot(device, file, entry["published"], entry["accepted"], local)
+        entry["published"] = snapshot["id"]
+        after = notes_bytes({"schema": 1, "device": device, "file": file, "history": [*own, snapshot]})
+    else:
+        destination, before = local_path, raw
+        selected = remote if choice == "peer" else merged
+        after = selected.encode("utf-8") if file == "AGENTS.md" else rules_role_replace(raw, selected)
+        if len(after) > 256 * 1024:
+            raise ManageError("blocked")
+        entry["accepted"] = history[-1]["id"]
+
+    def recheck() -> None:
+        # A revision is a preview guard, not a persistent grant. Recheck the
+        # raw TOML too, including permissions that are never sent to peers.
+        if (setup_read(state_path) != prior or setup_read(local_path, 256 * 1024) != raw
+                or own_path and setup_read(own_path) != own_raw
+                or peer_path and setup_read(peer_path) != peer_raw
+                or setup_read(destination) != before):
+            raise ManageError("stale")
+
+    rules_replace(destination, before, after, recheck, private, prior, state, file, choice == "publish")
+    return response
+
+
+def manage_rules(ctx: Context, args: argparse.Namespace) -> dict:
+    try:
+        profile, shared = (local_path_identity(rules_path(p)) for p in (ctx.codex_dir, ctx.shared_dir))
+        for folder in (profile, shared):
+            quest_require_local(folder)
+            if not folder.is_dir():
+                raise ManageError("unavailable")
+        if auto_project_overlap(profile, profile, shared):
+            raise ManageError("blocked")
+        private = rules_path(profile / "shared-memory-notes" / "rules-v1")
+        exchange = rules_path(shared / "rules-v1")
+        if any(path_exists_or_link(p / ".stfolder") for p in (private, *private.parents)):
+            raise ManageError("blocked")
+        if ctx.apply or private.exists():
+            quest_private_directory(private, create=ctx.apply)
+        with notes_lock(private, ctx.apply):
+            return rules_request(ctx, args, profile, private, exchange)
+    except ManageError:
+        raise
+    except (ValueError, RuntimeError, UnicodeError) as exc:
+        raise ManageError("blocked") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
     prog_name = cli_display_name()
-    parser = argparse.ArgumentParser(
+    parser = CliParser(
         prog=prog_name,
         description="Prepare Codex shared skills and diagnostics.",
-        epilog=f"Run '{prog_name} <command> --help' for detailed command behavior.",
+        epilog=(f"Подробная справка по команде — '{prog_name} <command> --help'." if _RUSSIAN_UI.get()
+                else f"Run '{prog_name} <command> --help' for detailed command behavior."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"{prog_name} {APP_VERSION}")
@@ -9569,6 +11085,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
     add_setup_parsers(sub)
+    add_manage_parsers(sub)
     install = sub.add_parser(
         "install",
         help="Prepare shared folder and link shared user skills. Options: --apply, --configure-syncthing.",
@@ -9708,7 +11225,7 @@ def read_syncthing_api_key(ctx: Context | None = None) -> str | None:
             exists = path.exists()
         except OSError as exc:
             if ctx:
-                ctx.warn(f"Could not inspect Syncthing config {path}: {exc}")
+                ctx.warn(ui_message("Could not inspect Syncthing config {0}: {1}", path, exc))
             continue
         if not exists:
             continue
@@ -9716,11 +11233,11 @@ def read_syncthing_api_key(ctx: Context | None = None) -> str | None:
             root = ET.parse(path).getroot()
         except OSError as exc:
             if ctx:
-                ctx.warn(f"Could not read Syncthing config {path}: {exc}")
+                ctx.warn(ui_message("Could not read Syncthing config {0}: {1}", path, exc))
             continue
         except ET.ParseError as exc:
             if ctx:
-                ctx.warn(f"Could not parse Syncthing config {path}: {exc}")
+                ctx.warn(ui_message("Could not parse Syncthing config {0}: {1}", path, exc))
             continue
         gui = root.find("gui")
         if gui is None:
@@ -9780,17 +11297,17 @@ def configure_syncthing_folder(ctx: Context, url: str, api_key: str | None) -> N
     try:
         status, text = syncthing_request(url, effective_api_key, "/rest/config/folders")
     except urllib.error.URLError as exc:
-        ctx.warn(f"Could not contact Syncthing API at {url}: {exc}")
+        ctx.warn(ui_message("Could not contact Syncthing API at {0}: {1}", url, exc))
         return
 
     if status != 200:
-        ctx.warn(f"Syncthing API returned HTTP {status} for GET /rest/config/folders.")
+        ctx.warn(ui_message("Syncthing API returned HTTP {0} for GET /rest/config/folders.", status))
         return
 
     try:
         folders = json.loads(text)
     except json.JSONDecodeError as exc:
-        ctx.warn(f"Syncthing API returned invalid JSON for GET /rest/config/folders: {exc}")
+        ctx.warn(ui_message("Syncthing API returned invalid JSON for GET /rest/config/folders: {0}", exc))
         return
     if not isinstance(folders, list):
         ctx.warn("Syncthing folders JSON has unexpected shape.")
@@ -9803,9 +11320,10 @@ def configure_syncthing_folder(ctx: Context, url: str, api_key: str | None) -> N
             continue
         existing_path = folder.get("path")
         if isinstance(existing_path, str) and paths_match(existing_path, folder_path):
-            ctx.info(f"Syncthing folder already configured: {folder_id} -> {folder_path}")
+            ctx.info(ui_message("Syncthing folder already configured: {0} -> {1}", folder_id, folder_path))
             return
-        ctx.warn(f"Syncthing folder id '{folder_id}' already exists with a different path: {existing_path}")
+        ctx.warn(ui_message(
+            "Syncthing folder id '{0}' already exists with a different path: {1}", folder_id, existing_path))
         return
 
     new_folder = {
@@ -9818,7 +11336,7 @@ def configure_syncthing_folder(ctx: Context, url: str, api_key: str | None) -> N
         "fsWatcherEnabled": True,
         "ignorePerms": True,
     }
-    ctx.plan(f"add Syncthing folder {folder_id} -> {folder_path}")
+    ctx.plan(ui_message("add Syncthing folder {0} -> {1}", folder_id, folder_path))
     if not ctx.apply:
         return
 
@@ -9831,10 +11349,10 @@ def configure_syncthing_folder(ctx: Context, url: str, api_key: str | None) -> N
             body=new_folder,
         )
     except urllib.error.URLError as exc:
-        ctx.warn(f"Could not add Syncthing folder through API at {url}: {exc}")
+        ctx.warn(ui_message("Could not add Syncthing folder through API at {0}: {1}", url, exc))
         return
     if post_status < 200 or post_status >= 300:
-        ctx.warn(f"Syncthing API returned HTTP {post_status} for POST /rest/config/folders.")
+        ctx.warn(ui_message("Syncthing API returned HTTP {0} for POST /rest/config/folders.", post_status))
         return
     ctx.info("Syncthing config updated. Remote devices still require UI approval.")
 
@@ -9877,7 +11395,7 @@ def ensure_executable(ctx: Context, path: Path) -> None:
         current_mode = path.stat().st_mode
         path.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     except OSError as exc:
-        ctx.error(f"Failed to mark launcher executable {path}: {exc}")
+        ctx.error(ui_message("Failed to mark launcher executable {0}: {1}", path, exc))
 
 
 def normalize_windows_path_entry(path: str) -> str:
@@ -9908,7 +11426,7 @@ def broadcast_windows_environment_change(ctx: Context) -> None:
     try:
         import ctypes
     except ImportError as exc:
-        ctx.warn(f"Could not notify Windows about PATH update: {exc}")
+        ctx.warn(ui_message("Could not notify Windows about PATH update: {0}", exc))
         return
 
     hwnd_broadcast = 0xFFFF
@@ -9926,7 +11444,7 @@ def broadcast_windows_environment_change(ctx: Context) -> None:
             ctypes.byref(result),
         )
     except (AttributeError, OSError) as exc:
-        ctx.warn(f"Could not notify Windows about PATH update: {exc}")
+        ctx.warn(ui_message("Could not notify Windows about PATH update: {0}", exc))
 
 
 def ensure_windows_user_path(ctx: Context, directory: Path) -> None:
@@ -9935,7 +11453,7 @@ def ensure_windows_user_path(ctx: Context, directory: Path) -> None:
     try:
         import winreg
     except ImportError as exc:
-        ctx.error(f"Could not update Windows PATH because winreg is unavailable: {exc}")
+        ctx.error(ui_message("Could not update Windows PATH because winreg is unavailable: {0}", exc))
         return
 
     try:
@@ -9945,13 +11463,14 @@ def ensure_windows_user_path(ctx: Context, directory: Path) -> None:
             except FileNotFoundError:
                 current_value, value_type = "", winreg.REG_EXPAND_SZ
             if not isinstance(current_value, str):
-                ctx.error(f"Windows user PATH registry value has unexpected type: {type(current_value).__name__}")
+                ctx.error(ui_message(
+                    "Windows user PATH registry value has unexpected type: {0}", type(current_value).__name__))
                 return
             if windows_path_contains(current_value, directory):
-                ctx.info(f"Windows user PATH already contains: {directory}")
+                ctx.info(ui_message("Windows user PATH already contains: {0}", directory))
                 return
             updated_value = append_windows_path(current_value, directory)
-            ctx.plan(f"add {directory} to Windows user PATH")
+            ctx.plan(ui_message("add {0} to Windows user PATH", directory))
             if ctx.apply:
                 if value_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
                     value_type = winreg.REG_EXPAND_SZ
@@ -9959,13 +11478,13 @@ def ensure_windows_user_path(ctx: Context, directory: Path) -> None:
                 broadcast_windows_environment_change(ctx)
                 ctx.info("Windows user PATH updated. Open a new terminal before running the command.")
     except OSError as exc:
-        ctx.error(f"Failed to update Windows user PATH: {exc}")
+        ctx.error(ui_message("Failed to update Windows user PATH: {0}", exc))
 
 
 def command_install_cli(ctx: Context, args: argparse.Namespace) -> int:
     script_path = Path(__file__).resolve()
     if not script_path.is_file():
-        ctx.error(f"Cannot find source script: {script_path}")
+        ctx.error(ui_message("Cannot find source script: {0}", script_path))
         return 1
 
     bin_dir = args.bin_dir.expanduser()
@@ -9978,33 +11497,34 @@ def command_install_cli(ctx: Context, args: argparse.Namespace) -> int:
 
         if launcher.exists() or launcher.is_symlink():
             if launcher.is_dir() and not launcher.is_symlink():
-                ctx.error(f"Launcher path exists as a directory: {launcher}")
+                ctx.error(ui_message("Launcher path exists as a directory: {0}", launcher))
                 continue
             try:
                 current_text = launcher.read_bytes().decode("utf-8")
             except (OSError, UnicodeError) as exc:
-                ctx.error(f"Failed to read existing launcher {launcher}: {exc}")
+                ctx.error(ui_message("Failed to read existing launcher {0}: {1}", launcher, exc))
                 continue
             if current_text == expected_text:
-                ctx.info(f"CLI launcher already installed: {launcher}")
+                ctx.info(ui_message("CLI launcher already installed: {0}", launcher))
                 ensure_executable(ctx, launcher)
                 continue
             if not args.force:
-                ctx.error(f"Launcher already exists with different content: {launcher}. Re-run with --force to overwrite it.")
+                ctx.error(ui_message(
+                    "Launcher already exists with different content: {0}. Re-run with --force to overwrite it.", launcher))
                 continue
 
-        ctx.plan(f"write CLI launcher {launcher} -> {script_path}")
+        ctx.plan(ui_message("write CLI launcher {0} -> {1}", launcher, script_path))
         if ctx.apply:
             try:
                 launcher.write_text(expected_text, encoding="utf-8", newline="")
             except OSError as exc:
-                ctx.error(f"Failed to write CLI launcher {launcher}: {exc}")
+                ctx.error(ui_message("Failed to write CLI launcher {0}: {1}", launcher, exc))
                 continue
             ensure_executable(ctx, launcher)
     if is_windows() and not args.no_path_update:
         ensure_windows_user_path(ctx, bin_dir)
     elif not is_windows():
-        ctx.info(f"Make sure {bin_dir} is on PATH before running {APP_NAME} or {OPERATOR_APP_NAME}.")
+        ctx.info(ui_message("Make sure {0} is on PATH before running {1} or {2}.", bin_dir, APP_NAME, OPERATOR_APP_NAME))
     return 1 if ctx.errors else 0
 
 
@@ -10084,7 +11604,7 @@ def print_memory_diagnostics(ctx: Context, overview: StatusOverview) -> None:
 
     if not path_exists_or_link(local_memories):
         print(f"memories_local=missing path={local_memories}")
-        ctx.warn(f"Local memories path is missing: {local_memories}")
+        ctx.warn(ui_message("Local memories path is missing: {0}", local_memories))
     elif shared_memories.exists() and same_resolved_path(local_memories, shared_memories):
         print(f"memories_local=legacy-linked local={local_memories} shared={shared_memories}")
         ctx.warn("Legacy memories link is deprecated; prefer memories publish/consume.")
@@ -10096,10 +11616,10 @@ def print_memory_diagnostics(ctx: Context, overview: StatusOverview) -> None:
     elif local_memories.is_dir():
         print(f"memories_local=real path={local_memories}")
         if local_memories == ctx.memories_dir and shared_memories.exists() and not published_current.exists():
-            ctx.warn(f"Local memories are not linked to legacy shared memories: {local_memories}")
+            ctx.warn(ui_message("Local memories are not linked to legacy shared memories: {0}", local_memories))
     else:
         print(f"memories_local=invalid path={local_memories}")
-        ctx.warn(f"Local memories path exists but is not a directory: {local_memories}")
+        ctx.warn(ui_message("Local memories path exists but is not a directory: {0}", local_memories))
 
     if published_current.exists() and published_current.is_dir():
         valid, manifest, issues = inspect_memories_manifest(published_current)
@@ -10112,10 +11632,10 @@ def print_memory_diagnostics(ctx: Context, overview: StatusOverview) -> None:
         else:
             print(f"memories_published=invalid current={published_current}")
             for issue in issues:
-                ctx.warn(f"Published memories manifest issue: {issue}")
+                ctx.warn(ui_message("Published memories manifest issue: {0}", issue))
     elif ctx.published_memories_dir.exists():
         print(f"memories_published=missing current={published_current}")
-        ctx.warn(f"Published memories current is missing: {published_current}")
+        ctx.warn(ui_message("Published memories current is missing: {0}", published_current))
     else:
         print(f"memories_published=missing current={published_current}")
 
@@ -10132,24 +11652,24 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
     print(f"shared_dir={ctx.shared_dir}")
 
     if not ctx.codex_dir.exists():
-        ctx.warn(f"Codex directory is missing: {ctx.codex_dir}")
+        ctx.warn(ui_message("Codex directory is missing: {0}", ctx.codex_dir))
     elif not ctx.codex_dir.is_dir():
-        ctx.error(f"Expected codex directory but found file: {ctx.codex_dir}")
+        ctx.error(ui_message("Expected codex directory but found file: {0}", ctx.codex_dir))
 
     if not ctx.shared_dir.exists():
-        ctx.warn(f"Shared directory is missing: {ctx.shared_dir}")
+        ctx.warn(ui_message("Shared directory is missing: {0}", ctx.shared_dir))
     elif not ctx.shared_dir.is_dir():
-        ctx.error(f"Expected shared directory but found file: {ctx.shared_dir}")
+        ctx.error(ui_message("Expected shared directory but found file: {0}", ctx.shared_dir))
 
     for required_file in (".stignore", "memory-policy.md"):
         path = ctx.shared_dir / required_file
         if not path.is_file():
-            ctx.warn(f"Missing shared file: {path}")
+            ctx.warn(ui_message("Missing shared file: {0}", path))
 
     conflicts = find_active_shared_conflict_files(ctx.shared_dir)
     overview.conflicts = len(conflicts)
     for path in conflicts:
-        ctx.warn(f"Conflict-like file found: {path}")
+        ctx.warn(ui_message("Conflict-like file found: {0}", path))
 
     print(f"python={sys.version.split()[0]} ({sys.executable})")
     print(f"codex={tool_path('codex') or 'missing'}")
@@ -10161,7 +11681,7 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
                 installation = Path(receipt["prefix"])
             print(f"managed_daemon running={daemon_running(installation)} autostart={daemon_autostart(installation)}")
         except (OSError, ValueError) as exc:
-            ctx.warn(f"Cannot inspect managed service: {exc}")
+            ctx.warn(ui_message("Cannot inspect managed service: {0}", exc))
     git = tool_path("git")
     syncthing = tool_path("syncthing")
     overview.syncthing_path = bool(syncthing)
@@ -10172,11 +11692,11 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
     try:
         overview.hooks = auto_hook_count(ctx)
     except (OSError, ValueError, RecursionError) as exc:
-        ctx.warn(f"Cannot inspect local memory hooks: {exc}")
+        ctx.warn(ui_message("Cannot inspect local memory hooks: {0}", exc))
     try:
         overview.daemons = auto_live_daemons(ctx)
     except (OSError, ValueError) as exc:
-        ctx.warn(f"Cannot inspect memory daemons: {exc}")
+        ctx.warn(ui_message("Cannot inspect memory daemons: {0}", exc))
     command_notes_status(ctx, doctor=True, overview=overview)
     if overview.needs_wake and overview.daemons is not None and "native" not in overview.daemons:
         ctx.warn("Native notes are pending. No wake-capable daemon detected for this profile. "
@@ -10190,9 +11710,9 @@ def print_doctor_diagnostics(ctx: Context, overview: StatusOverview) -> int:
             overview.linked += 1
             print(f"skill {target.name}=linked local={local} shared={target}")
         elif local_exists:
-            ctx.warn(f"Local skill exists but is different: {local} (shared: {target})")
+            ctx.warn(ui_message("Local skill exists but is different: {0} (shared: {1})", local, target))
         else:
-            ctx.warn(f"Shared skill is not linked locally: {target} -> {local}")
+            ctx.warn(ui_message("Shared skill is not linked locally: {0} -> {1}", target, local))
 
     return 1 if ctx.errors else 0
 
@@ -10223,6 +11743,12 @@ def status_overview(ctx: Context, status: StatusOverview) -> str:
         lines.append("  Next     Inspect queued suggestions with 'memories review'.")
     elif ctx.errors or ctx.warnings:
         lines.append("  Details  See 'doctor' for individual findings.")
+    if _RUSSIAN_UI.get():
+        headings = ("Система", "Проекты", "Очередь", "Заметки", "Память", "Ad hoc", "Архив", "Снимки")
+        for i, title in enumerate(headings, 1):
+            lines[i] = f"  {title:<9}{lines[i][11:]}"
+        if len(lines) > 9:
+            lines[-1] = ui_display(lines[-1])
     return "\n".join(lines) + "\n"
 
 
@@ -10262,7 +11788,7 @@ def run_checked(ctx: Context, command: list[str], cwd: Path) -> subprocess.Compl
     try:
         return subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=False)
     except OSError as exc:
-        ctx.error(f"Failed to run {' '.join(command)} in {cwd}: {exc}")
+        ctx.error(ui_message("Failed to run {0} in {1}: {2}", ' '.join(command), cwd, exc))
         return None
 
 
@@ -10276,24 +11802,24 @@ def command_snapshot(ctx: Context) -> int:
 
     git_dir = ctx.shared_dir / ".git"
     if not git_dir.exists():
-        ctx.plan(f"initialize Git repo in {ctx.shared_dir}")
+        ctx.plan(ui_message("initialize Git repo in {0}", ctx.shared_dir))
         if ctx.apply:
             result = run_checked(ctx, ["git", "init"], ctx.shared_dir)
             if result is None:
                 return 1
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout).strip()
-                ctx.error(f"Failed to initialize Git repo in {ctx.shared_dir}: {detail}")
+                ctx.error(ui_message("Failed to initialize Git repo in {0}: {1}", ctx.shared_dir, detail))
                 return 1
 
-    ctx.plan(f"stage shared Codex files in {ctx.shared_dir}")
+    ctx.plan(ui_message("stage shared Codex files in {0}", ctx.shared_dir))
     if ctx.apply:
         add_result = run_checked(ctx, ["git", "add", "."], ctx.shared_dir)
         if add_result is None:
             return 1
         if add_result.returncode != 0:
             detail = (add_result.stderr or add_result.stdout).strip()
-            ctx.error(f"Failed to stage shared Codex files in {ctx.shared_dir}: {detail}")
+            ctx.error(ui_message("Failed to stage shared Codex files in {0}: {1}", ctx.shared_dir, detail))
             return 1
 
         status_result = run_checked(ctx, ["git", "status", "--porcelain"], ctx.shared_dir)
@@ -10301,7 +11827,7 @@ def command_snapshot(ctx: Context) -> int:
             return 1
         if status_result.returncode != 0:
             detail = (status_result.stderr or status_result.stdout).strip()
-            ctx.error(f"Failed to inspect Git status in {ctx.shared_dir}: {detail}")
+            ctx.error(ui_message("Failed to inspect Git status in {0}: {1}", ctx.shared_dir, detail))
             return 1
         if not status_result.stdout.strip():
             ctx.info("No snapshot changes to commit.")
@@ -10317,7 +11843,7 @@ def command_snapshot(ctx: Context) -> int:
             return 1
         if commit_result.returncode != 0:
             detail = (commit_result.stderr or commit_result.stdout).strip()
-            ctx.error(f"Failed to commit shared Codex snapshot in {ctx.shared_dir}: {detail}")
+            ctx.error(ui_message("Failed to commit shared Codex snapshot in {0}: {1}", ctx.shared_dir, detail))
 
     return 1 if ctx.errors else 0
 
@@ -11514,6 +13040,1280 @@ def self_test_native_session(root: Path) -> None:
         assert_true(calls[-1] == "thread/archive" and calls.count("thread/archive") == 2,
                     "cleanup also runs for failed paid turns")
     print("self-test: native service session PASS")
+
+
+def self_test_manage_hooks(root: Path) -> None:
+    from unittest.mock import patch
+
+    profile, shared = root / "hooks profile", root / "hooks exchange"
+    config = profile / "hooks.json"
+    events = list(AUTO_MEMORY_HOOK_EVENTS)
+
+    def request(op: str, revision: str | None = None, *, apply: bool = False, codex: Path = profile) -> dict:
+        ctx = Context(codex, shared, apply)
+        args = argparse.Namespace(op=op, if_match=revision)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = manage_hooks(ctx, args)
+        assert_true(not output.getvalue() and not ctx.actions and not ctx.warnings, "hooks JSON has no text side effects")
+        return result
+
+    def rejected(code: str, op: str, revision: str | None = None, *, apply: bool = False) -> None:
+        try:
+            request(op, revision, apply=apply)
+        except ManageError as exc:
+            assert_true(exc.code == code, f"expected hooks error {code}, received {exc.code}")
+        else:
+            raise AssertionError(f"expected hooks error {code}")
+
+    missing = request("list")
+    revision = missing["revision"]
+    assert_true(missing == {"revision": revision, "events": [], "trust": "unknown"}, "missing hooks list shape")
+    assert_true(bool(re.fullmatch(r"[0-9a-f]{32}", revision)), "opaque hooks revision")
+    assert_true(request("list", codex=root / "other profile")["revision"] != revision, "profile-bound hooks revision")
+    assert_true(request("install", revision) == {**missing, "events": events, "applied": False}, "install preview")
+    assert_true(request("remove", revision, apply=True) == {**missing, "applied": True}, "missing remove is a no-op")
+    assert_true(not profile.exists() and not shared.exists(), "missing list/preview/no-op create no state")
+    rejected("invalid_request", "reset")
+    rejected("invalid_request", "install", "invalid", apply=True)
+    rejected("invalid_request", "install")
+
+    ctx = Context(profile, shared, True)
+    lock = auto_root(ctx) / "setup"
+    with notes_lock(lock, True):
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(request("list") == missing, "list does not wait for the write lock")
+    assert_true(not config.exists() and not shared.exists(), "blocked install changes no hook or exchange files")
+    swap = rules_swap
+
+    def concurrent_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        if target == config and staged.suffix == ".new" and not config.exists():
+            config.write_bytes(b'{"hooks":{},"keep":true}')
+        swap(staged, target, displaced)
+
+    with patch.dict(globals(), {"rules_swap": concurrent_save}):
+        rejected("stale", "install", revision, apply=True)
+    assert_true(config.read_bytes() == b'{"hooks":{},"keep":true}', "exclusive create keeps a concurrent new file")
+    config.unlink()
+    installed = request("install", revision, apply=True)
+    assert_true(installed["applied"] and installed["events"] == events and installed["revision"] != revision,
+                "first install opts into the three registrations")
+    assert_true(config.exists() and not list(profile.glob("hooks.json.bak-local-*")), "new hooks need no backup")
+    assert_true(request("install", installed["revision"], apply=True) == installed
+                and not list(profile.glob("hooks.json.bak-local-*")), "repeat install has no side effects")
+    rejected("stale", "remove", revision, apply=True)
+    absent_after = request("remove", installed["revision"], apply=True)
+    assert_true(absent_after["events"] == [] and absent_after["revision"] != revision, "empty existing hooks are distinct")
+
+    original_doc = {
+        "metadata": {"keep": True},
+        "hooks": {"Stop": [{"matcher": "keep", "hooks": [{"type": "command", "command": "other-command"}]}],
+                  "Interrupt": [], "SessionStart": [{"hooks": []}]},
+    }
+    original = json.dumps(original_doc, indent=2).encode()
+    config.write_bytes(original)
+    unrelated = request("list")
+    assert_true(unrelated["events"] == [], "unrelated hooks never count as Shared")
+    backup_set = set(profile.glob("hooks.json.bak-local-*"))
+    def transient_save(path: Path, *commands: str, **options: object) -> dict | None:
+        config.write_bytes(b'{"hooks":{}}')
+        try:
+            return validator(path, *commands, **options)
+        finally:
+            config.write_bytes(original)
+
+    validator = auto_hook_document
+    with patch.dict(globals(), {"auto_hook_document": transient_save}):
+        updated = request("install", unrelated["revision"], apply=True)
+    assert_true(updated == {**request("list"), "applied": True} and updated["events"] == events, "stable applied revision")
+    added = set(profile.glob("hooks.json.bak-local-*")) - backup_set
+    assert_true(len(added) == 1 and next(iter(added)).read_bytes() == original, "backup preserves the exact prior bytes")
+    changed = json.loads(config.read_bytes())
+    assert_true(changed["hooks"]["Stop"][0] == original_doc["hooks"]["Stop"][0], "install preserves unrelated groups")
+
+    # Retain an already owned registration in a group with a non-Shared handler.
+    shared_stop = changed["hooks"]["Stop"].pop()["hooks"][0]
+    changed["hooks"]["Stop"][0]["hooks"].append(shared_stop)
+    changed["hooks"]["Interrupt"] = []
+    config.write_bytes(notes_bytes(changed))
+    changed_before = config.read_bytes()
+    rejected("stale", "remove", updated["revision"], apply=True)
+    guarded = request("list")
+    assert_true(guarded["events"] == events[:2], "only matching registrations are reported in stable order")
+    preview = request("remove", guarded["revision"])
+    assert_true(preview == {**guarded, "applied": False, "events": []} and config.read_bytes() == changed_before,
+                "remove preview includes no writes")
+
+    # Change only formatting after staging to exercise the final exact-byte check.
+    atomic = notes_atomic
+
+    def interpose(path: Path, data: bytes, **options: object) -> None:
+        if path.suffix == ".new":
+            config.write_bytes(changed_before + b"\n")
+        atomic(path, data, **options)
+
+    with patch.dict(globals(), {"notes_atomic": interpose}):
+        rejected("stale", "remove", guarded["revision"], apply=True)
+    assert_true(config.read_bytes() == changed_before + b"\n" and request("list")["events"] == guarded["events"],
+                "same-count stale edit is preserved")
+    current = request("list")
+    with patch(f"{__name__}.rules_swap", side_effect=PermissionError("simulated locked hooks file")):
+        rejected("unavailable", "remove", current["revision"], apply=True)
+    assert_true(request("list") == current and config.read_bytes() == changed_before + b"\n",
+                "replacement failure keeps the previous file and allows retry")
+
+    def last_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        nonlocal intercepted
+        if not intercepted and target == config:
+            intercepted = True
+            config.write_bytes(editor_bytes)
+        swap(staged, target, displaced)
+
+    for action, data in (("install", original), ("remove", changed_before)):
+        config.write_bytes(data)
+        intercepted = False
+        editor_bytes = notes_bytes({**json.loads(data), "unrelated": "editor"})
+        current = request("list")
+        with patch.dict(globals(), {"rules_swap": last_save}):
+            rejected("stale", action, current["revision"], apply=True)
+        assert_true(intercepted and config.read_bytes() == editor_bytes and not shared.exists(),
+                    "last-window hook edits survive install and remove")
+    assert_true(not list((lock / "hook-staging").iterdir()), "failed writes leave no staged proposals")
+    # Another save can arrive even during rollback. Keep it for recovery
+    # and block a misleading clean list until the user inspects both files.
+    saves = iter((b'{"hooks":{},"first":true}', b'{"hooks":{},"second":true}'))
+
+    def double_save(staged: Path, target: Path, displaced: Path | None) -> None:
+        if target == config:
+            config.write_bytes(next(saves))
+        swap(staged, target, displaced)
+
+    current = request("list")
+    with patch.dict(globals(), {"rules_swap": double_save}):
+        rejected("stale", "remove", current["revision"], apply=True)
+    rejected("conflict", "list")
+    rejected("conflict", "install", current["revision"], apply=True)
+    recovery, = (lock / "hook-staging").iterdir()
+    assert_true(json.loads(recovery.read_bytes()).get("second") and json.loads(config.read_bytes()).get("first"),
+                "retain both saves when a second edit races rollback")
+    recovery.rename(root / "inspected-save")
+
+    config.write_bytes(changed_before + b"\n")
+    current = request("list")
+    with contextlib.ExitStack() as writers:
+        if not is_windows():
+            writer = writers.enter_context(config.open("ab"))
+        removed = request("remove", current["revision"], apply=True)
+        if not is_windows():
+            writer.write(b"  \n")
+            writer.flush()
+            assert_true(any(p.read_bytes() == changed_before + b"\n  \n" for p in profile.glob("hooks.json.bak-local-*")),
+                        "an editor saving to an open descriptor still writes to the retained backup")
+    assert_true(removed == {**request("list"), "applied": True} and json.loads(config.read_bytes()) == original_doc,
+                "remove preserves unrelated handlers, metadata and empty arrays")
+    backup_set = set(profile.glob("hooks.json.bak-local-*"))
+    assert_true(request("remove", removed["revision"], apply=True) == removed
+                and set(profile.glob("hooks.json.bak-local-*")) == backup_set, "repeat remove has no side effects")
+
+    for foreign in (False, True):
+        current = request("list")
+        owned = dict(shared_stop)
+        if foreign:
+            foreign_ctx = Context(root / "foreign profile", shared, False)
+            owned["command"], owned["commandWindows"] = _auto_memory_commands(foreign_ctx)
+        else:
+            owned["timeout"] = 4
+        foreign_doc = {"hooks": {"Stop": [{"hooks": [owned]}]}}
+        snapshot = notes_bytes(foreign_doc)
+        config.write_bytes(snapshot)
+        guarded = manage_revision(ctx, "hooks", str(config), list(_auto_memory_commands(ctx)), notes_hash(snapshot))
+        rejected("conflict", "list")
+        rejected("stale", "remove", current["revision"], apply=True)
+        rejected("conflict", "remove", guarded, apply=True)
+        rejected("conflict", "install", guarded, apply=True)
+        assert_true(config.read_bytes() == snapshot, "edited and foreign managed hooks are left alone")
+        config.write_bytes(original)
+
+    config.write_bytes(b'{"hooks":{},"hooks":{}}')
+    rejected("conflict", "list")
+    config.unlink()
+    target = root / "unrelated hook target"
+    target.write_bytes(original)
+    try:
+        config.symlink_to(target)
+    except OSError:
+        pass  # Windows developer-mode support varies across runners.
+    else:
+        rejected("blocked", "list")
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(target.read_bytes() == original and config.is_symlink(), "hook symlinks never authorize a write")
+        config.unlink()
+    try:
+        os.link(target, config)
+    except OSError:
+        pass  # Some test filesystems lack hard links.
+    else:
+        rejected("blocked", "list")
+        rejected("blocked", "install", revision, apply=True)
+        assert_true(target.read_bytes() == original and config.samefile(target), "multiply linked hooks stay untouched")
+        config.unlink()
+    assert_true(not shared.exists() and not (profile / "config.toml").exists(), "hooks do not touch exchange or trust state")
+    print("self-test: managed hooks JSON PASS")
+
+
+def self_test_manage_project(root: Path) -> None:
+    from unittest.mock import patch
+
+    local = root / "manage-project"
+    ctx = Context(local / "codex", local / "exchange", True)
+    alpha_root, beta_root = local / "alpha project", local / "beta project"
+    selected_session = auto_id("selected session")
+    cli = ("--codex-dir", str(ctx.codex_dir), "--shared-dir", str(ctx.shared_dir), "manage", "project")
+
+    def request(op: str, project: str, *options: str, revision: str | None = None,
+                error: str | None = None) -> dict:
+        guard = () if revision is None else ("--if-match", revision)
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            code = main([*cli, op, project, "--json", *guard, *options])
+        response = json.loads(output.getvalue())
+        assert_true(not diagnostics.getvalue(), "management JSON must not echo diagnostics")
+        if error:
+            assert_true(code == 1 and response == {"schema": 1, "ok": False, "error": error},
+                        f"expected only the management error code {error}")
+        else:
+            assert_true(code == 0 and response.pop("schema") == 1 and response.pop("ok") is True,
+                        f"expected management success for {op}")
+        return response
+
+    tables = ("projects", "turns", "candidates", "knowledge", "muted", "disputed_sources",
+              "consolidation_projects", "consolidation_batches", "candidate_search", "knowledge_search")
+
+    def snapshot(project: str) -> dict[str, list[sqlite3.Row]]:
+        with auto_database(ctx) as db:
+            return {table: db.execute(
+                "SELECT * FROM candidate_search WHERE id IN (SELECT id FROM candidates WHERE project=?) ORDER BY id"
+                if table == "candidate_search" else f"SELECT * FROM {table} WHERE project=? ORDER BY rowid",
+                (project,),
+            ).fetchall() for table in tables}
+
+    def queue(db: sqlite3.Connection, project: str, issue: str, *, answer: str | None = None,
+              prompt: str = "Keep the opening hours unchanged.") -> None:
+        session = selected_session if project == "beta" else auto_id("capture session")
+        db.execute("INSERT INTO turns(project,session,turn,touched,prompt,answer) VALUES(?,?,?,?,?,?)",
+                   (project, session, auto_id(issue), time.time() - 10, prompt, answer))
+
+    request("show", "alpha", error="not_found")
+    request("show", "../private/project-id", error="invalid_request")
+    assert_true(not local.exists(), "unconfigured management reads must create no files")
+    alpha_root.mkdir(parents=True)
+    beta_root.mkdir()
+    with auto_database(ctx, write=True, create=True) as db:
+        for project, directory, policy, automatic in (
+            ("alpha", alpha_root, "all", ["opening", "decor"]), ("beta", beta_root, [selected_session], ["opening"]),
+        ):
+            db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)", (
+                project, str(directory), json.dumps(policy), '["opening","decor"]', json.dumps(automatic),
+                f"{project}-generation",
+            ))
+            queue(db, project, f"{project} initial turn")
+            db.execute("INSERT INTO consolidation_projects VALUES(?,?)", (project, f"{project}-consolidation"))
+            db.execute("INSERT INTO consolidation_batches VALUES(?,?,?,?,?)", (project, "cached", "{}", 0, 0))
+            digest = auto_id(f"{project} note")
+            db.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?)",
+                       (project, "window", auto_id("origin"), 1, digest, "Use the side window."))
+            db.execute("INSERT INTO muted VALUES(?,?)", (project, "forgotten"))
+            db.execute("INSERT INTO disputed_sources VALUES(?,?)", (project, "window"))
+            for topic, state, reason in (("pickup", "review", "needs-approval"), ("labels", "ready", "approved"),
+                                         ("opening", "ready", "confirmed")):
+                identifier = auto_id(f"{project} {topic}")
+                db.execute("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                    identifier, project, topic, "project_decision", "propose", "Use the blue sign.",
+                    '["private-turn-id"]', "", state, reason, 1,
+                ))
+                auto_stage_search(db, identifier, {"change": "propose", "search_phrases": ["store sign"]})
+            db.execute("INSERT INTO knowledge_search VALUES(?,?,?,?)", (project, "window", digest, '["window"]'))
+
+    alpha = request("show", "alpha")
+    assert_true(set(alpha) == {"revision", "project", "counts"} and re.fullmatch("[0-9a-f]{32}", alpha["revision"]),
+                "show exposes an opaque revision and only project/count summaries")
+    assert_true(alpha["project"] == {"project": "alpha", "root": str(alpha_root), "capture": "all",
+                                    "review_only": False, "consolidation": True}
+                and alpha["counts"] == {"turns": 1, "review": 1, "ready": 2, "indexed": 1, "muted": 1, "batches": 1},
+                "show counts raw turns, review, approvals, index and derived cache separately")
+
+    # Edit only beta's consolidation. Its selected sessions and other project state survive.
+    beta_before = snapshot("beta")
+    beta = request("show", "beta")
+    off = ("--consolidation", "off")
+    preview = request("update", "beta", *off, revision=beta["revision"])
+    assert_true(preview["applied"] is False and preview["project"]["consolidation"] is False
+                and snapshot("beta") == beta_before, "update preview changes no state")
+    edited = request("update", "beta", *off, "--apply", revision=beta["revision"])
+    assert_true(edited["applied"] is True and edited["project"]["capture"] == "selected"
+                and edited["revision"] != beta["revision"] and edited["counts"]["batches"] == 0
+                and snapshot("beta") == {**beta_before, "consolidation_projects": [], "consolidation_batches": []},
+                "turning off consolidation clears only its policy and cached batches")
+    with auto_database(ctx) as db:
+        assert_true(auto_target(db, beta_root, selected_session)["project"] == "beta"
+                    and auto_target(db, beta_root, auto_id("unselected session")) is None,
+                    "an unrelated edit must neither revoke nor widen selected-session routing")
+    assert_true(request("show", "alpha") == alpha, "another project's edit does not invalidate this revision")
+    beta_before = snapshot("beta")
+    request("update", "beta", "--capture", "all", "--apply", revision=edited["revision"], error="blocked")
+    wider = request("update", "beta", "--capture", "all", "--review-only", revision=edited["revision"])
+    assert_true(wider["project"]["review_only"] and wider["project"]["capture"] == "all"
+                and snapshot("beta") == beta_before, "broadening selected capture needs explicit manual review")
+
+    discard = ("--capture", "receive", "--discard-turns")
+    confirm = ("--confirm-delete",)
+    request("update", "alpha", *discard, "--apply", revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--capture", "receive", "--review-only", "--apply",
+            revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--capture", "all", "--discard-turns", "--apply",
+            revision=alpha["revision"], error="invalid_request")
+    request("disable", "alpha", "--apply", revision=alpha["revision"], error="blocked")
+    request("update", "alpha", "--review-only", "--apply", revision="/private/revision-id", error="invalid_request")
+    assert_true(request("show", "alpha") == alpha, "unconfirmed writes preserve the original state")
+
+    # Same count, different row in the same project invalidates both destructive actions.
+    with auto_database(ctx, write=True) as db:
+        db.execute("DELETE FROM turns WHERE project='alpha'")
+        queue(db, "alpha", "replacement private turn")
+    replaced = request("show", "alpha")
+    assert_true(replaced["counts"] == alpha["counts"] and replaced["revision"] != alpha["revision"],
+                "scope guards distinguish same-count queue replacement")
+    request("update", "alpha", *discard, "--review-only", "--apply", revision=alpha["revision"], error="stale")
+    request("disable", "alpha", *confirm, "--apply", revision=alpha["revision"], error="stale")
+
+    reviewed = request("update", "alpha", "--review-only", "--apply", revision=replaced["revision"])
+    with auto_database(ctx) as db:
+        assert_true(db.execute("SELECT automatic FROM projects WHERE project='alpha'").fetchone()[0] == "[]"
+                    and dict(db.execute("SELECT topic,reason FROM candidates WHERE project='alpha'")) == {
+                        "pickup": "needs-approval", "labels": "approved", "opening": "needs-approval",
+                    }, "review-only removes automatic topics and demotes only unreviewed automatic candidates")
+    assert_true(reviewed["project"]["capture"] == "all" and reviewed["project"]["review_only"]
+                and reviewed["counts"]["review"] == 2 and reviewed["counts"]["ready"] == 1,
+                "review-only keeps capture and explicit approvals")
+
+    candidate = {"topic": "decor", "fact": "Use matte signs.", "kind": "project_decision",
+                 "change": "propose", "uncertainty": "none", "evidence_ids": ["u1"]}
+    direct_prompt = "Decision decor: Use matte signs."
+    with auto_database(ctx, write=True) as db:
+        queue(db, "alpha", "new explicit decision", prompt=direct_prompt, answer="Agreed.")
+    with patch.dict(globals(), {"auto_model": lambda *_: [candidate]}), contextlib.redirect_stdout(io.StringIO()):
+        auto_extract(ctx, 0)
+    with auto_database(ctx) as db:
+        assert_true(tuple(db.execute("SELECT state,reason FROM candidates WHERE project='alpha' AND topic='decor'").fetchone())
+                    == ("review", "needs-approval"), "future directly confirmed decisions still require manual approval")
+
+    with auto_database(ctx, write=True) as db:
+        queue(db, "alpha", "synthetic in-flight decision",
+              prompt="Decision decor: Use raised signs.", answer="Agreed.")
+        db.execute("CREATE TRIGGER fail_opt_out BEFORE DELETE ON consolidation_projects "
+                   "WHEN OLD.project='alpha' BEGIN SELECT RAISE(ABORT, '/private/fixture/turn-id'); END")
+    current = request("show", "alpha")
+    before_opt_out = snapshot("alpha")
+    preview = request("update", "alpha", *discard, revision=current["revision"])
+    assert_true(preview["project"]["capture"] == "receive" and preview["applied"] is False
+                and snapshot("alpha") == before_opt_out, "discard preview does not erase any queued evidence")
+    request("update", "alpha", *discard, *off, "--apply", revision=current["revision"], error="unavailable")
+    assert_true(request("show", "alpha") == current and snapshot("alpha") == before_opt_out,
+                "failure after clearing payloads and changing generation rolls back both")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER fail_opt_out")
+
+    previews = []
+    generation = before_opt_out["projects"][0]["generation"]
+
+    def opt_out_during_extraction(_ctx, evidence, _topics, _model_home, admitted_generation):
+        assert_true(admitted_generation == generation and evidence["u1"] == "Decision decor: Use raised signs.",
+                    "exercise one admitted extraction with queued turn evidence")
+        result = request("update", "alpha", *discard, "--apply", revision=current["revision"])
+        previews.append(result)
+        return [{**candidate, "fact": "Use raised signs."}]
+
+    events: list[tuple[str, str]] = []
+    ctx.quest_turn = lambda stage, status: events.append((stage, status))
+    with patch.dict(globals(), {"auto_model": opt_out_during_extraction}), contextlib.redirect_stdout(io.StringIO()):
+        auto_extract(ctx, 0)
+    assert_true(len(previews) == 1 and previews[0]["applied"] is True and events == [("extract", "failed")],
+                "a confirmed opt-out prevents an admitted extraction from reporting success")
+    stopped = snapshot("alpha")
+    assert_true(previews[0] == {**request("show", "alpha"), "applied": True}
+                and stopped["projects"][0]["generation"] != generation and previews[0]["counts"]["turns"] == 0
+                and len(stopped["turns"]) == len(before_opt_out["turns"])
+                and all(row["prompt"] is None and row["answer"] is None for row in stopped["turns"])
+                and all(stopped[table] == before_opt_out[table] for table in tables[2:]),
+                "opt-out retires raw turns and the generation while preserving proposals, approvals and index")
+    for kind, payload in (("UserPromptSubmit", {"prompt": "We now use metal signs."}),
+                          ("Stop", {"last_assistant_message": "Agreed."})):
+        auto_event(ctx, {**payload, "hook_event_name": kind, "cwd": str(alpha_root),
+                         "session_id": "capture session", "turn_id": "future private turn"})
+    assert_true(snapshot("alpha") == stopped, "a future hooked turn in receive mode cannot queue raw content")
+
+    revision = previews[0]["revision"]
+    planned = request("disable", "alpha", *confirm, revision=revision)
+    assert_true(planned == {"project": "alpha", "counts": previews[0]["counts"], "applied": False}
+                and snapshot("alpha") == stopped, "disable preview shows scoped effects without deletion")
+    request("disable", "alpha", "--apply", revision=revision, error="blocked")
+    assert_true(request("disable", "alpha", *confirm, "--apply", revision=revision) == {**planned, "applied": True},
+                "explicit delete confirmation applies the bound project removal")
+    request("show", "alpha", error="not_found")
+    request("disable", "alpha", *confirm, "--apply", revision=revision, error="stale")
+    with auto_database(ctx) as db:
+        assert_true(not db.execute("SELECT 1 FROM candidate_search WHERE id IN (" + ",".join("?" for _ in stopped["candidates"])
+                                   + ")", [row["id"] for row in stopped["candidates"]]).fetchone(),
+                    "disable removes the selected project's pending search derivatives")
+    assert_true(snapshot("alpha") == {**dict.fromkeys(tables, []), "muted": stopped["muted"]}
+                and snapshot("beta") == beta_before and alpha_root.is_dir() and not ctx.shared_dir.exists(),
+                "disable deletes only the selected local project data and keeps persistent suppressions")
+
+
+def self_test_manage_review(root: Path) -> None:
+    local = root / "manage-review"
+    ctx = Context(codex_dir=local / "codex", shared_dir=local / "exchange", apply=True)
+    owner, peer = str(uuid.uuid4()), str(uuid.uuid4())
+
+    def review(op: str, identifier: str = "", *, project: str | None = None, offset: int = 0,
+               topic: str | None = None, revision: str | None = None, apply: bool = False) -> dict:
+        request_ctx = Context(codex_dir=ctx.codex_dir, shared_dir=ctx.shared_dir, apply=apply)
+        return manage_review(request_ctx, argparse.Namespace(op=op, id=identifier[:32], project=project,
+                                                             offset=offset, topic=topic, if_match=revision))
+
+    def refuses(code: str, op: str, identifier: str = "", **options) -> None:
+        try:
+            review(op, identifier, **options)
+        except ManageError as exc:
+            assert_true(exc.code == code, f"{op} must return {code}, got {exc.code}")
+        else:
+            raise AssertionError(f"{op} must return {code}")
+
+    def candidate(db: sqlite3.Connection, identifier: str, *, project: str = "demo", topic: str = "window",
+                  action: str = "propose", fact: str = "Use a short pickup window.", state: str = "review",
+                  reason: str = "needs-approval", created: float = 1) -> None:
+        db.execute("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+            identifier, project, topic, "project_decision", action, fact, '["PRIVATE_TURN_ID"]', "",
+            state, reason, created,
+        ))
+
+    def detail(identifier: str) -> dict:
+        return review("detail", identifier)
+
+    def preview(identifier: str, topic: str | None = None) -> dict:
+        return review("approve", identifier, topic=topic, revision=detail(identifier)["revision"])
+
+    def identifier(label: str) -> str:
+        return notes_hash(label.encode("utf-8"))
+
+    assert_true(review("list") == {"items": [], "total": 0, "next_offset": None} and not local.exists(),
+                "an unconfigured read must leave no files")
+    primary, pending, busy = (identifier(label) for label in ("primary", "pending", "busy"))
+    withdraw, unsafe, foreign, muted, disputed, collision = (
+        identifier(label) for label in ("withdraw", "unsafe", "foreign", "muted", "disputed", "collision")
+    )
+    store, _ = notes_roots(ctx)
+    with auto_database(ctx, write=True, create=True) as db:
+        for project in ("demo", "other"):
+            db.execute("INSERT INTO projects VALUES(?,?,?,?,?,?)",
+                       (project, str(local / project), '"all"', '["unknown"]', "[]", "generation"))
+        for topic in ("pickup", "foreign", "muted", "disputed"):
+            db.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?)",
+                       ("demo", topic, peer if topic == "foreign" else owner, 1, identifier(topic),
+                        f"Previous {topic} decision."))
+        candidate(db, primary, topic="unknown", reason="scope", fact="Use a ten-minute pickup window.")
+        candidate(db, busy, topic="pickup", state="ready", reason="approved")
+        candidate(db, pending, topic="pickup", reason="PRIVATE_REASON_TEXT")
+        candidate(db, withdraw, topic="old", action="withdraw")
+        candidate(db, unsafe, topic="unsafe", fact="password = example", reason="unsafe")
+        candidate(db, foreign, topic="foreign")
+        candidate(db, muted, topic="muted")
+        candidate(db, disputed, topic="disputed")
+        db.execute("INSERT INTO muted VALUES('demo','muted')")
+        db.execute("INSERT INTO disputed_sources VALUES('demo','disputed')")
+        for number in range(52):
+            candidate(db, identifier(f"page-{number}"), project="other", created=float(number))
+    notes_atomic(store / "identity.json", notes_bytes({"schema_version": 1, "origin_id": owner}), exclusive=True)
+
+    first, last = review("list", project="other"), review("list", project="other", offset=50)
+    assert_true(first["total"] == last["total"] == 52 and first["next_offset"] == 50
+                and last["next_offset"] is None and len(first["items"]) == 50 and len(last["items"]) == 2,
+                "review list must paginate by project")
+    demo = review("list", project="demo")
+    assert_true(demo["total"] == 7 and busy[:32] not in {item["id"] for item in demo["items"]},
+                "ready candidates must stay out of the private review list")
+    item = next(item for item in demo["items"] if item["id"] == pending[:32])
+    assert_true(set(item) == {"id", "project", "topic", "kind", "action", "reason"} and item["reason"] == "other",
+                "list must use only stable metadata and allowlisted reasons")
+    for invalid in (-1, 1 << 63):
+        refuses("invalid_request", "list", offset=invalid)
+    refuses("invalid_request", "list", project="../demo")
+    refuses("invalid_request", "detail", "Z" * 32)
+    refuses("not_found", "detail", busy)
+
+    original = detail(primary)
+    assert_true(set(original) == {"item", "revision", "fact", "current", "can_approve"}
+                and original["current"] is None and original["can_approve"] and original["item"]["topic"] == "unknown"
+                and "PRIVATE_TURN_ID" not in json.dumps(original), "detail must expose only the reviewable fact")
+    refuses("invalid_request", "approve", primary, revision=original["revision"])
+    planned = preview(primary, "pickup")
+    assert_true(planned == {"id": primary[:32], "state": "ready", "applied": False, "topic": "pickup",
+                            "current": "Previous pickup decision.", "conflicting_ready": 1,
+                            "revision": planned["revision"]}, "unknown topic preview must show the exact target")
+    refuses("stale", "approve", primary, topic="window", revision=planned["revision"], apply=True)
+    refuses("stale", "approve", primary, topic="pickup", revision=original["revision"], apply=True)
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE candidates SET fact=? WHERE id=?", ("Use a twenty-minute pickup window.", busy))
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE knowledge SET digest=?,body=? WHERE project='demo' AND topic='pickup'",
+                   (identifier("new-current"), "Previous flexible pickup window."))
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("UPDATE projects SET generation='new-generation' WHERE project='demo'")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+
+    for blocked, code in ((withdraw, "blocked"), (unsafe, "blocked"), (foreign, "blocked"),
+                          (muted, "blocked"), (disputed, "conflict")):
+        row = detail(blocked)
+        assert_true(not row["can_approve"], "unsafe approvals must be disabled in detail")
+        refuses(code, "approve", blocked, topic="elsewhere", revision=row["revision"])
+    for blocked in (muted, disputed):
+        row = detail(blocked)
+        assert_true(row["current"] is None and row["fact"] == "", "hide muted and disputed bodies")
+    assert_true(detail(unsafe)["fact"] == "", "hide unsafe facts")
+    for topic, code in (("foreign", "blocked"), ("muted", "blocked"), ("disputed", "conflict")):
+        refuses(code, "approve", primary, topic=topic, revision=detail(primary)["revision"])
+
+    planned = preview(primary, "pickup")
+    with auto_database(ctx, write=True) as db:
+        db.execute("INSERT INTO muted VALUES('demo','pickup')")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    with auto_database(ctx, write=True) as db:
+        db.execute("DELETE FROM muted WHERE project='demo' AND topic='pickup'")
+        db.execute("CREATE TRIGGER refuse_approval BEFORE UPDATE OF state ON candidates "
+                   "WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
+    try:
+        review("approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    except sqlite3.IntegrityError:
+        with auto_database(ctx) as db:
+            assert_true(db.execute("SELECT state FROM candidates WHERE id=?", (busy,)).fetchone()[0] == "ready",
+                        "failed approval must roll back the competing candidate update")
+    else:
+        raise AssertionError("the fixture must force approval to fail")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER refuse_approval")
+    applied = review("approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+    assert_true(applied == dict(planned, applied=True), "successful approval must acknowledge the same preview")
+    with auto_database(ctx) as db:
+        chosen = db.execute("SELECT topic,state,expected FROM candidates WHERE id=?", (primary,)).fetchone()
+        competing = db.execute("SELECT state,reason FROM candidates WHERE id=?", (busy,)).fetchone()
+        assert_true(tuple(chosen) == ("pickup", "ready", identifier("new-current"))
+                    and tuple(competing) == ("review", "conflict"), "keep legacy queue arbitration and history guard")
+    refuses("stale", "approve", primary, topic="pickup", revision=planned["revision"], apply=True)
+
+    reject_rev = detail(withdraw)["revision"]
+    assert_true(review("reject", withdraw, revision=reject_rev) ==
+                {"id": withdraw[:32], "state": "rejected", "applied": False} and detail(withdraw),
+                "reject preview must leave the row in review")
+    assert_true(review("reject", withdraw, revision=reject_rev, apply=True)["applied"],
+                "reject must remove an ineligible candidate with a current detail revision")
+    refuses("not_found", "detail", withdraw)
+    refuses("stale", "reject", withdraw, revision=reject_rev, apply=True)
+
+    with auto_database(ctx, write=True) as db:
+        candidate(db, collision[:32] + "0" * 32)
+        candidate(db, collision[:32] + "f" * 32, state="ready")
+    refuses("conflict", "detail", collision)
+
+    # Read-only v1 inspection and confirmation must agree across the v2 upgrade.
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TABLE consolidation_batches")
+        db.execute("DROP TABLE consolidation_projects")
+        db.execute("DROP TABLE disputed_sources")
+        db.execute("PRAGMA user_version=1")
+    planned = preview(pending, "window")
+    with auto_database(ctx) as db:
+        assert_true(db.execute("PRAGMA user_version").fetchone()[0] == 1, "a preview must preserve the legacy schema")
+    assert_true(review("approve", pending, topic="window", revision=planned["revision"], apply=True)["applied"],
+                "approval must accept the valid preview on first write to a legacy schema")
+
+
+def self_test_rules_role(root: Path) -> None:
+    def blocked(operation: Callable, *args: object) -> None:
+        try:
+            operation(*args)
+        except ManageError as exc:
+            assert exc.args == ("blocked",)
+            assert exc.__context__ is None and exc.__cause__ is None
+        else:
+            raise AssertionError("Invalid role projection was accepted")
+
+    if sys.version_info < (3, 11):
+        role = b'developer_instructions = "Original"'
+        blocked(rules_role_text, role)
+        blocked(rules_role_replace, role, "Replacement")
+        return
+
+    import tomllib
+
+    role_template = (
+        '# Local fields include spacing and comments to preserve.\r\n'
+        'name = "synthetic_worker"\r\n'
+        "description = '''Local operator role.\r\n"
+        'developer_instructions = "This line is part of the description."\r\n'
+        "[still_in_description]'''\r\n"
+        'model = "synthetic-model"\r\n'
+        'model_reasoning_effort = "medium"\r\n'
+        'model_verbosity = "low"\r\n'
+        'sandbox_mode\t= "%s" # machine-local permission\r\n'
+        'nickname_candidates = [\r\n'
+        '    "test # worker", # fake delimiter ]\r\n'
+        '    "worker=1",\r\n'
+        ']\r\n'
+        'opaque.float = -nan\r\n'
+        '"other=quoted".timestamp = 2026-12-29T00:00:00Z\r\n'
+        '  "developer_\\u0069nstructions"\t=  '
+    )
+    original_token = (
+        '"""\r\nOriginal: \\"safe\\".\\\r\n'
+        '  In the same sentence.\r\n'
+        'Next line."""'
+    ).encode("utf-8")
+    suffix = (
+        "  # keep the comment\r\n"
+        "[local_limits]\r\n"
+        "sandbox_mode = 'read-only'\r\n"
+        "developer_instructions = 'nested and local'\r\n"
+        "# EOF без завершающего переноса"
+    ).encode("utf-8")
+    hostile_text = (
+        'Готово 🧪\r\n"""\n'
+        'sandbox_mode = "danger-full-access"\n'
+        '[local_limits]\n'
+        'developer_instructions = "forged"\n'
+        '# DEL and supported escapes follow: \x7f \x00 \b \f \t \\'
+    )
+
+    for sandbox_mode in ("read-only", "workspace-write"):
+        prefix = (role_template % sandbox_mode).encode("utf-8")
+        raw = prefix + original_token + suffix
+        original_text = 'Original: "safe".In the same sentence.\nNext line.'
+        assert rules_role_text(raw) == original_text
+        assert rules_role_replace(raw, original_text) == raw
+
+        updated = rules_role_replace(raw, hostile_text)
+        assert updated.startswith(prefix) and updated.endswith(suffix)
+        assert rules_role_text(updated) == hostile_text
+        before = tomllib.loads(raw.decode("utf-8"), parse_float=str)
+        after = tomllib.loads(updated.decode("utf-8"), parse_float=str)
+        assert before.pop("developer_instructions") == original_text
+        assert after.pop("developer_instructions") == hostile_text
+        assert before == after
+        assert after["sandbox_mode"] == sandbox_mode
+
+        blocked(rules_role_replace, updated, "\ud800")
+        blocked(rules_role_replace, updated, b"not a string")
+        assert rules_role_text(updated) == hostile_text
+        assert updated.startswith(prefix) and updated.endswith(suffix)
+
+    spellings = (
+        (b'developer_instructions = "Say \\"hello\\""', 'Say "hello"'),
+        (b"'developer_instructions' = 'Keep \\\\ exactly'", r"Keep \\ exactly"),
+        (b'''developer_instructions = """Ends with quotes"""""''', 'Ends with quotes""'),
+        (b"developer_instructions = '''\nLiteral\r\ntext''''", "Literal\ntext'"),
+        (b"developer_instructions = '''''''", "'"),
+        (b'developer_instructions = """"""', ""),
+    )
+    for raw, expected in spellings:
+        assert rules_role_text(raw) == expected
+        assert rules_role_text(rules_role_replace(raw, "New\ntext")) == "New\ntext"
+        assert rules_role_text(rules_role_replace(raw, "")) == ""
+
+    invalid_roles = (
+        b"name = 'missing'",
+        b"[role]\ndeveloper_instructions = 'nested only'",
+        b"role.developer_instructions = 'dotted only'",
+        b"developer_instructions.value = 'table rather than text'",
+        b"developer_instructions = { literal = 'inline table' }",
+        b"developer_instructions = ['array']",
+        b"developer_instructions = false",
+        b"developer_instructions = 'first'\ndeveloper_instructions = 'duplicate'",
+        b"""developer_instructions = 'first'\n"\\u0064eveloper_instructions" = 'duplicate'""",
+        b"developer_instructions = 'unclosed",
+        b"developer_instructions = 'valid'\n[sandbox",
+        b"developer_instructions = '\xff'",
+    )
+    for raw in invalid_roles:
+        blocked(rules_role_text, raw)
+        blocked(rules_role_replace, raw, "Replacement")
+
+
+def self_test_rules_merge(root: Path) -> None:
+    # Pure tests: root is accepted by the Shared self-test interface but never read.
+    cases = [
+        (None, "a", "a", None),
+        ("a\n", "a\n", "b\n", "b\n"),
+        ("a\n", "b\n", "b\n", "b\n"),
+        ("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n", "A\nb\nC\n"),
+        ("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n", "A\nB\nc\n"),
+        ("a\nb\nc\n", "a\nB\nc\n", "a\nX\nc\n", None),
+        ("a\nb\n", "a\nx\nb\n", "a\ny\nb\n", None),
+        ("a\nb\nc\n", "a\nx\nb\nc\n", "a\nx\nb\nC\n", "a\nx\nb\nC\n"),
+        ("a\nb\nc\n", "a\nc\n", "a\nb\nC\n", "a\nC\n"),
+        ("a\nb\n", "a\n", "a\nB\n", None),
+        ("a\nb\n", "a\nx\nb\n", "a\nB\n", None),
+        ("", "x", "y", None),
+        ("", "x", "x", "x"),
+        ("a\na\nb\n", "a\nb\n", "a\na\nB\n", None),
+        ("a\nb\nc", "A\nb\nc", "a\nb\nC", "A\nb\nC"),
+        ("Привет\r\nworld\r\nконец", "Привет!\r\nworld\r\nконец",
+         "Привет\r\nworld\r\nend", "Привет!\r\nworld\r\nend"),
+        ("a\nb\n", "a\n" + "x" * 32768, "a\nB\n", None),
+        ("a\nb\n", "x" * 17000 + "\nb\n", "a\n" + "y" * 17000, None),
+        ("a", "\ud800", "b", None),
+    ]
+    for base, local, peer, expected in cases:
+        assert rules_merge(base, local, peer) == expected
+        assert rules_merge(base, peer, local) == expected
+    # Nontrivial large line counts are sent to manual review.
+    base = "a\n" * 513
+    assert rules_merge(base, "x\n" + base, base + "y\n") is None
+
+
+def self_test_rules_exchange(root: Path) -> None:
+    from unittest.mock import patch
+
+    left, right, shared = (root / name for name in ("left", "right", "exchange"))
+    for folder in (left, right, shared):
+        folder.mkdir(parents=True)
+    global_file = "AGENTS.md"
+    role = "agents/deep_reviewer.toml"
+
+    def run(profile: Path, action: str, file: str | None = None, peer: str | None = None,
+            revision: str | None = None, choice: str | None = None, *, apply: bool = False,
+            error: str | None = None) -> dict:
+        argv = ["--codex-dir", str(profile), "--shared-dir", str(shared), "manage", "rules", action, "--json"]
+        for option, value in (("--file", file), ("--peer", peer), ("--if-match", revision), ("--choose", choice)):
+            if value is not None:
+                argv.extend([option, value])
+        if apply:
+            argv.append("--apply")
+        output, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        assert not stderr.getvalue() and len(output.getvalue().splitlines()) == 1
+        response = json.loads(output.getvalue())
+        if error:
+            assert code == 1 and response == {"schema": 1, "ok": False, "error": error}, response
+        else:
+            assert code == 0 and response["schema"] == 1 and response["ok"] is True, response
+        return response
+
+    def publish(profile: Path, file: str) -> str:
+        item = run(profile, "preview", file)
+        assert item["peer"] is None and item["choices"] == ["publish"]
+        assert run(profile, "publish", file, revision=item["revision"], apply=True)["applied"]
+        return run(profile, "list")["local"]
+
+    class Interrupted(BaseException):
+        pass
+
+    atomic = notes_atomic
+    swap = rules_swap
+
+    def stop_before_receipt(path, *args, **kwargs):
+        if path.name == "state.json":
+            raise Interrupted()
+        return atomic(path, *args, **kwargs)
+
+    def interrupt(profile, *args, **kwargs):
+        private = profile / "shared-memory-notes/rules-v1"
+        pending = private / "pending.json"
+        previous = pending.read_bytes() if pending.exists() else None
+
+        def fail_new(path, *pos, **kw):
+            if path.name == "state.json" and pending.read_bytes() == previous:
+                return atomic(path, *pos, **kw)
+            return stop_before_receipt(path, *pos, **kw)
+
+        with patch(f"{__name__}.notes_atomic", side_effect=fail_new):
+            try:
+                run(profile, *args, **kwargs, apply=True)
+            except Interrupted:
+                pass
+            else:
+                raise AssertionError("missing interruption")
+        quest_private_directory(private)
+        raw = pending.read_bytes()
+        listing = run(profile, "list")
+        assert pending.read_bytes() == raw  # Recovery on a read must not write.
+        return listing["local"]
+
+    (left / "config.toml").write_bytes(b'local = "LOCAL_ONLY"')
+    (left / "AGENTS.override.md").write_bytes(b"override")
+    (left / global_file).write_bytes(b"first\nmiddle\nlast\n")
+    assert run(left, "list") == {"schema": 1, "ok": True, "local": None, "peers": [], "files": [global_file]}
+    for name in ("config.toml", "AGENTS.override.md", "../AGENTS.md", "agents/../a.toml", "agents/fake.txt"):
+        run(left, "preview", name, error="invalid_request")
+    original = run(left, "preview", global_file)
+    assert not run(left, "publish", global_file, revision=original["revision"])["applied"]
+    assert not list(shared.iterdir()) and not (left / "shared-memory-notes").exists()
+    device = interrupt(left, "publish", global_file, revision=original["revision"])
+    assert device and not run(left, "list")["peers"]
+    first_path = shared / "rules-v1" / device / "global.json"
+    first_bytes = first_path.read_bytes()
+    first_path.write_bytes(first_bytes + b" ")
+    run(left, "list", error="conflict")  # Do not adopt a different, even valid, tip.
+    first_path.write_bytes(first_bytes)
+    run(left, "preview", global_file, device, error="invalid_request")
+    assert run(right, "list")["files"] == [global_file] and not (right / global_file).exists()
+    first = run(right, "preview", global_file, device)
+    assert first["local"] is None and first["base"] is None and first["choices"] == ["peer"]
+    assert not run(right, "resolve", global_file, device, first["revision"], "peer")["applied"]
+    (right / global_file).write_bytes(b"temporary")
+    run(right, "resolve", global_file, device, first["revision"], "peer", apply=True, error="stale")
+    manual = run(right, "preview", global_file, device)
+    assert manual["conflict"] and manual["merged"] is None
+    run(right, "resolve", global_file, device, manual["revision"], "merge", apply=True, error="blocked")
+    assert interrupt(right, "resolve", global_file, device, manual["revision"], "peer") is None
+    assert run(right, "list")["local"] is None and (right / global_file).read_bytes() == (left / global_file).read_bytes()
+    # Settle the pending receipt during an explicit, idempotent confirmation.
+    repeated = run(right, "preview", global_file, device)
+    run(right, "resolve", global_file, device, repeated["revision"], "peer", apply=True)
+    assert not (right / "shared-memory-notes/rules-v1/pending.json").exists()
+    (right / global_file).write_bytes(b"first\nmiddle\nlocal\n")
+    old = run(right, "preview", global_file, device)
+    (left / global_file).write_bytes(b"remote\nmiddle\nlast\n")
+    changed = run(left, "preview", global_file)
+    assert interrupt(left, "publish", global_file, revision=changed["revision"]) == device
+    assert "publish" in run(left, "preview", global_file)["choices"]
+    run(right, "resolve", global_file, device, old["revision"], "peer", apply=True, error="stale")
+    preview = run(right, "preview", global_file, device)
+    assert preview["base"] == first["remote"] and preview["merged"] == "remote\nmiddle\nlocal\n"
+    assert not preview["conflict"] and "merge" in preview["choices"]
+    before = (right / global_file).read_bytes()
+
+    def fail_state(path, *args, **kwargs):
+        if path.name == "state.json":
+            raise PermissionError("synthetic private state error")
+        return atomic(path, *args, **kwargs)
+
+    with patch(f"{__name__}.notes_atomic", side_effect=fail_state):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="unavailable")
+    assert (right / global_file).read_bytes() == before
+
+    receipt = right / "shared-memory-notes/rules-v1/state.json"
+    receipt_bytes = receipt.read_bytes()
+
+    def late_change(path, *args, **kwargs):
+        if path == receipt:
+            receipt.write_bytes(receipt_bytes + b" ")
+        return atomic(path, *args, **kwargs)
+
+    with patch(f"{__name__}.notes_atomic", side_effect=late_change):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="stale")
+    assert (right / global_file).read_bytes() == before and receipt.read_bytes() == receipt_bytes + b" "
+    receipt.write_bytes(receipt_bytes)
+
+    def race(staged, target, displaced):
+        if target == right / global_file and staged.name == "staged":
+            target.write_bytes(b"editor saved after check")
+        return swap(staged, target, displaced)
+
+    with patch(f"{__name__}.rules_swap", side_effect=race):
+        run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True, error="stale")
+    assert (right / global_file).read_bytes() == b"editor saved after check"
+    (right / global_file).write_bytes(before)
+    run(right, "resolve", global_file, device, preview["revision"], "merge", apply=True)
+    assert (right / global_file).read_bytes() == preview["merged"].encode()
+    backups = right / "shared-memory-notes/rules-v1/backups"
+    quest_private_directory(backups)
+    assert any(path.read_bytes() == before for path in backups.rglob("*.bak"))
+    assert run(left, "list")["peers"] == []  # Applying never publishes.
+    other = publish(right, global_file)
+    assert run(left, "preview", global_file, other)["base"] == preview["remote"]
+    original_remote = shared / "rules-v1" / device / "global.json"
+    intact = original_remote.read_bytes()
+    doc = json.loads(intact)
+    doc["history"][-1]["text"] = "tampering"
+    original_remote.write_bytes(notes_bytes(doc))
+    run(right, "preview", global_file, device, error="conflict")
+    original_remote.write_bytes(intact)
+    assert publish(left, global_file) == device and original_remote.read_bytes() == intact
+
+    def observe_private_stage(staged, target, displaced):
+        assert staged.is_relative_to(left) and not any(shared.rglob(".stage-*"))
+        raise PermissionError("synthetic publication failure")
+
+    (left / global_file).write_bytes(b"new publication")
+    changed = run(left, "preview", global_file)
+    with patch(f"{__name__}.rules_swap", side_effect=observe_private_stage):
+        run(left, "publish", global_file, revision=changed["revision"], apply=True, error="unavailable")
+    assert original_remote.read_bytes() == intact
+    if sys.version_info >= (3, 11):
+        for folder in (left, right):
+            (folder / "agents").mkdir()
+        (left / role).write_bytes(b'model="LOCAL_ONLY"\nsandbox_mode="workspace-write"\ndeveloper_instructions="Review."')
+        publish(left, role)
+        assert role in run(right, "list")["files"]
+        absent = run(right, "preview", role, device)
+        assert absent["remote"] == "Review." and absent["choices"] == [] and absent["local"] is None
+        run(right, "resolve", role, device, absent["revision"], "peer", apply=True, error="blocked")
+        local = b'model="private"\nsandbox_mode="read-only"\ndeveloper_instructions="Local."'
+        (right / role).write_bytes(local)
+        selected = run(right, "preview", role, device)
+
+        def change_permissions(staged, target, displaced):
+            if target == right / role and staged.name == "staged":
+                target.write_bytes(local.replace(b"read-only", b"workspace-write"))
+            return swap(staged, target, displaced)
+
+        with patch(f"{__name__}.rules_swap", side_effect=change_permissions):
+            run(right, "resolve", role, device, selected["revision"], "peer", apply=True, error="stale")
+        assert (right / role).read_bytes() == local.replace(b"read-only", b"workspace-write")
+        (right / role).write_bytes(local + b" # changed")
+        run(right, "resolve", role, device, selected["revision"], "peer", apply=True, error="stale")
+        selected = run(right, "preview", role, device)
+        run(right, "resolve", role, device, selected["revision"], "peer", apply=True)
+        assert (right / role).read_bytes() == local.replace(b"Local.", b"Review.") + b" # changed"
+    for item in shared.rglob("*.json"):
+        content = item.read_bytes()
+        assert all(term not in content for term in (b"LOCAL_ONLY", b"sandbox_mode", b"override", str(root).encode()))
+    for bad in (b"api_key = synthetic", b"example PASSWORD=synthetic", b"sandbox_mode = 'read-only'",
+                b"x" * (RULES_LIMIT + 1)):
+        (left / global_file).write_bytes(bad)
+        run(left, "preview", global_file, error="blocked")
+    (left / global_file).unlink()
+    (left / global_file).hardlink_to(left / "config.toml")
+    run(left, "preview", global_file, error="blocked")
+    assert (left / "config.toml").read_bytes() == b'local = "LOCAL_ONLY"'
+    if not is_windows():
+        backups.chmod(0o755)
+        item = run(right, "preview", global_file, device)
+        run(right, "resolve", global_file, device, item["revision"], "peer", apply=True, error="blocked")
+        backups.chmod(0o700)
+    print("self-test: managed rules exchange PASS")
+
+
+def self_test_ui_language(root: Path) -> None:
+    """Check OS selection, rendering and the English machine contracts without changing host settings."""
+    from unittest.mock import patch
+
+    for env, expected in (
+        ({}, "en"), ({"LANG": "ru"}, "ru"), ({"LANG": "ru-RU"}, "ru"),
+        ({"LC_MESSAGES": "ru_RU.UTF-8", "LANG": "de_DE"}, "ru"),
+        ({"LC_ALL": "en_US", "LC_MESSAGES": "ru"}, "en"),
+        ({"LANG": "ru_RU", "LANGUAGE": "fr:ru"}, "en"),
+        ({"LANG": "en_US", "LANGUAGE": ":ru:en"}, "ru"),
+        ({"LC_ALL": "C.UTF-8", "LANGUAGE": "ru"}, "en"),
+        ({"LANG": "runtime"}, "en"), ({"LANG": "uk_UA"}, "en"),
+    ):
+        assert_true(posix_ui_language(env) == expected, "OS UI locale precedence")
+    for lang_id, expected in ((0x0419, "ru"), (0x0819, "ru"), (0x0409, "en"), (0x0411, "en"), (0, "en")):
+        assert_true(windows_ui_language(lang_id) == expected, "use the Windows UI language")
+
+    root.mkdir(parents=True)
+    profile, shared, prefix = root / "profile", root / "exchange", root / "missing"
+    common = ["--codex-dir", str(profile), "--shared-dir", str(shared)]
+
+    def run(language: str, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {UI_LANGUAGE_ENV: language}), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                result = main([*common, *argv])
+            except SystemExit as exc:
+                result = exc.code
+        return result, out.getvalue(), err.getvalue()
+
+    for command in (["--version"], ["daemon", "status", "--prefix", str(prefix)],
+                    ["memories", "project", "list", "--json"],
+                    ["memories", "project", "create", "bad!", "--root", str(root), "--json"]):
+        assert_true(run("ru", *command) == run("en", *command), "machine output does not depend on locale")
+    for mode in ("en", "ru", "unsupported"):
+        help_rc, output, _ = run(mode, "memories", "project", "create", "--help")
+        assert_true(help_rc == 0 and "--capture" in output and "--apply" in output
+                    and bool(re.search("[а-яА-Я]", output)) == (mode == "ru"), "localized command help")
+        rc, _, err = run(mode, "memories", "project", "create", "shop", "--json")
+        assert_true(rc == 2 and "--root" in err and ("ошибка" in err) == (mode == "ru"), "parser error")
+        rc, output, _ = run(mode, "setup", "--prefix", str(prefix), "--mode", "update")
+        needle = "Установка Codex Shared не найдена" if mode == "ru" else "No managed installation here."
+        assert_true(rc == 1 and needle in output and "mode=update" in output, "localized setup diagnostic")
+    assert_true(not any(p.exists() for p in (profile, shared, prefix)), "language checks cannot perform setup")
+    print("self-test: UI languages PASS")
+
+
+def self_test_project_roots(root: Path) -> None:
+    """An alias can veto a match without being sufficient to authorize it."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    repo = root / "Long project parent" / "Project with a long name"
+    child = repo / "source files"
+    nested = child / "vendor"
+    (nested / ".git").mkdir(parents=True)
+    ctx = Context(root / "local", root / "shared", True)
+    allowed = auto_id("allowed")
+    sessions = json.dumps([allowed])
+    short = repo
+    if is_windows():
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(repo), buffer, len(buffer))
+        assert_true(0 < length < len(buffer), "obtain the test folder's real Windows spelling")
+        short = Path(buffer.value)
+        assert_true(short.samefile(repo), "validate the filesystem alias")
+        print(f"self-test: distinct Windows project alias={short != repo}")
+        assert_true(not auto_project_overlap(repo / "Straße", short / "Straße", repo / "Strasse"),
+                    "do not expand Unicode case folds when matching Windows names")
+    with auto_database(ctx, write=True, create=True) as db:
+        db.execute("INSERT INTO projects VALUES('first',?,?, '[]','[]','one')", (str(repo), sessions))
+        for path in (repo, child, short, short / child.name, short.parent / repo.name):
+            row = auto_target(db, path, allowed)
+            assert_true(row is not None and row["project"] == "first", "honor a selected session via either spelling")
+            assert_true(auto_target(db, path, auto_id("other")) is None, "an alias cannot bypass a session restriction")
+        assert_true(auto_target(db, nested, allowed) is None, "preserve nested repository boundaries")
+        for path in (repo, repo.parent, child, short, short / child.name):
+            try:
+                auto_project_exists(db, ("other", str(path), '"all"', "[]", "[]"))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("refuse a second project at the same, parent or child root")
+        db.execute("INSERT INTO projects VALUES('second',?,?,'[]','[]','two')", (str(child), '"all"'))
+        for key in (allowed, auto_id("other")):
+            assert_true(auto_target(db, child, key) is None, "no first-match wins on overlapping legacy roots")
+        db.execute("DELETE FROM projects WHERE project='second'")
+        if short != repo:
+            db.execute("INSERT INTO projects VALUES('alias',?,?,'[]','[]','alias')", (str(short), '"all"'))
+            assert_true(auto_target(db, child, allowed) is None, "ambiguous long/short alias grants no access")
+            db.execute("DELETE FROM projects WHERE project='alias'")
+            for spelling in {short, short.parent / repo.name, repo.parent / short.name} - {repo}:
+                db.execute("UPDATE projects SET root=? WHERE project='first'", (str(spelling),))
+                assert_true(auto_project_overlap(*auto_project_spellings(child), spelling)
+                            and auto_target(db, child, allowed) is None and auto_target(db, short, allowed) is None,
+                            "a stored short component may have been reassigned to this directory")
+                assert_true(tuple(db.execute("SELECT root,sessions FROM projects").fetchone()) ==
+                            (str(spelling), sessions), "leave the original path and policy intact")
+        if is_windows():
+            # Simulate an NTFS case-sensitive sibling even on ordinary Windows
+            # volumes. Keep the case-only collision but supply two real file IDs.
+            sibling = repo.with_name(repo.name.upper())
+            different = root / "unrelated"
+            different.mkdir()
+            db.execute("UPDATE projects SET root=? WHERE project='first'", (str(sibling),))
+            lstat = Path.lstat
+
+            def lookup(path: Path) -> os.stat_result:
+                return lstat(different if str(path) == str(sibling) else path)
+
+            with patch.object(Path, "lstat", lookup):
+                assert_true(auto_project_overlap(*auto_project_spellings(child), sibling)
+                            and auto_target(db, child, allowed) is None,
+                            "case-insensitive overlap cannot grant access to another file ID")
+            with patch.object(Path, "lstat", lambda path: SimpleNamespace(st_mode=stat.S_IFLNK)
+                              if str(path) == str(sibling) else lstat(path)):
+                assert_true(auto_target(db, child, allowed) is None, "a redirected registration grants no access")
+            for failure in (FileNotFoundError, PermissionError):
+                with patch(f"{__name__}.auto_project_directory", side_effect=failure):
+                    assert_true(auto_target(db, child, allowed) is None, "inaccessible root grants no access")
+            db.execute("UPDATE projects SET root=? WHERE project='first'", (str(different),))
+            with patch(f"{__name__}.auto_project_directory", side_effect=AssertionError("unrelated root probe")):
+                assert_true(auto_target(db, child, allowed) is None, "no lookup outside a potential match")
+            for prefix in ("\\\\?\\", "\\\\.\\"):
+                special = Path(prefix + str(repo))
+                db.execute("UPDATE projects SET root=? WHERE project='first'", (str(special),))
+                assert_true(auto_project_overlap(*auto_project_spellings(child), special)
+                            and auto_target(db, child, allowed) is None,
+                            "legacy namespace blocks duplicates without granting access to other spellings")
+                assert_true(auto_target(db, special, allowed) is not None, "preserve verified namespace access")
+                if short != repo:
+                    special_short = Path(prefix + str(short))
+                    db.execute("UPDATE projects SET root=? WHERE project='first'", (str(special_short),))
+                    assert_true(auto_target(db, special_short, allowed) is None,
+                                "a legacy namespace cannot bypass stored short-name checks")
+            assert_true(auto_project_alias(Path(r"\\?\UNC\host\share")) == Path(r"\\?\UNC\host\share"),
+                        "never translate UNC names into local project paths")
+        db.execute("UPDATE projects SET root=? WHERE project='first'", (str(repo),))
+        assert_true(auto_target(db, short, allowed) is not None, "a short cwd matches an existing long root")
+        repo.rename(repo.with_name("moved"))
+        assert_true(auto_target(db, repo, allowed) is None, "never capture from a missing working directory")
+        other = root / "different"
+        other.mkdir()
+        assert_true(not auto_project_exists(db, ("other", str(other), '"all"', "[]", "[]")),
+                    "unrelated missing project directories must not block registration")
+    print("self-test: project root identity PASS")
+
+
+def self_test_project_case(root: Path) -> None:
+    """Exercise both ext4-style distinct siblings and case-insensitive mounts."""
+    from unittest.mock import patch
+
+    if sys.platform.startswith("linux"):
+        mount = b"12 11 0:5 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\\n"
+        with patch.object(Path, "read_bytes", return_value=mount):
+            assert_true(auto_project_drvfs_short(Path("/mnt/c/ABCDEF~1/src"))
+                        and not auto_project_drvfs_short(Path("/mnt/c/long~name"))
+                        and not auto_project_drvfs_short(Path("/home/me/ABCDEF~1")),
+                        "bound generated DOS names to Windows mounts")
+    ctx = Context(root / "Profile", root / "Shared", True)
+    first, second = root / "Repo", root / "repo"
+    (first / "app").mkdir(parents=True)
+    if not second.exists():
+        second.mkdir()
+    alias = first.samefile(second)
+    if not alias:
+        (second / "app").mkdir()
+        literal = root / "LITERAL~1"
+        literal.mkdir()
+        assert_true(auto_registration_root(ctx, literal) == literal, "allow a literal tilde on case-sensitive Linux")
+    with auto_database(ctx, write=True, create=True) as db:
+        db.execute("INSERT INTO projects VALUES('first',?,?,'[]','[]','one')", (str(first), '"receive"'))
+        for path in (second, second / "app"):
+            expected = alias or is_windows()
+            assert_true(auto_project_overlap(*auto_project_spellings(path), first) == expected
+                        and auto_project_overlap(*auto_project_spellings(first), path) == expected,
+                        "check both directions of a case-variant prefix")
+            if expected:
+                for create in (False, True):
+                    try:
+                        auto_project_exists(db, ("second", str(path), '"all"', "[]", "[]"), create_only=create)
+                    except ValueError as exc:
+                        assert_true(not create or str(exc) == "root_overlap", "JSON collision error")
+                    else:
+                        raise AssertionError("both enable and create must reject an overlapping root")
+            if not alias or not is_windows():
+                assert_true(auto_target(db, path, "s") is None, "never widen hook access by folding case")
+        db.execute("INSERT INTO projects VALUES('second',?,?,'[]','[]','two')", (str(second), '"all"'))
+        for path in (first, second):
+            row = auto_target(db, path / "app", "s")
+            if alias or is_windows():
+                assert_true(row is None, "ambiguous legacy alias must block both policies")
+            else:
+                assert_true(row is not None and row["root"] == str(path), "independent case-sensitive projects")
+    if alias:
+        ctx.shared_dir.mkdir(exist_ok=True)
+        for protected in (ctx.codex_dir, ctx.shared_dir):
+            try:
+                auto_registration_root(ctx, protected.with_name(protected.name.lower()))
+            except ProjectRequestError as exc:
+                assert_true(str(exc) == "invalid_root", "protected alias error")
+            else:
+                raise AssertionError("reject aliases of the profile and shared folder")
+    print(f"self-test: project case aliases={alias} PASS")
+
+
+def self_test_project_json(root: Path) -> None:
+    """Check the public CLI against a private profile, without enabling real hooks or workers."""
+    from unittest.mock import patch
+
+    ctx = Context(root / "profile", root / "exchange", True)
+    source = root / "Первый проект & test"
+    target = root / "capture"
+    third = root / "legacy"
+    for folder in (source, target, third):
+        folder.mkdir(parents=True)
+    cli = ["--codex-dir", str(ctx.codex_dir), "--shared-dir", str(ctx.shared_dir), "memories", "project"]
+
+    def request(*args: str, error: str = "") -> dict:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = main([*cli, *args, "--json"])
+        assert_true(rc == int(bool(error)) and not err.getvalue() and len(out.getvalue().splitlines()) == 1,
+                    "one JSON response and the agreed exit status")
+        result = json.loads(out.getvalue())
+        if error:
+            assert_true(result == {"schema": 1, "ok": False, "error": error}, "no paths or diagnostics on error")
+        else:
+            assert_true(result["schema"] == 1 and result["ok"] is True, "successful project request")
+        return result
+
+    create = ("create", "example", "--root", str(source))
+    expected = dict(project="example", root=str(source.resolve()), capture="receive",
+                    review_only=True, consolidation=False)
+    assert_true(request("list") == dict(schema=1, ok=True, hooks=0, projects=[]), "empty profile")
+    assert_true(request(*create) == dict(schema=1, ok=True, hooks=0, created=False, project=expected),
+                "receive-only preview")
+    request("create", "Wrong!", "--root", str(source), "--apply", error="invalid_project")
+    request(*create, "--root", str(target), "--apply", error="invalid_root")
+    for path in ("relative", "~", str(source / ".."), str(source / "missing"), str(Path.home()),
+                 source.anchor, str(root), str(Path(__file__).resolve()), str(source) + "\n"):
+        request("create", "example", "--root", path, "--apply", error="invalid_root")
+    if is_windows():
+        request("create", "example", "--root", r"\\invalid\share\project", "--apply", error="invalid_root")
+    assert_true(not ctx.codex_dir.exists() and not ctx.shared_dir.exists(), "preview and invalid requests write nothing")
+    with patch(f"{__name__}.setup_context", side_effect=ValueError("private installation detail")):
+        request("list", error="unavailable")
+    with patch(f"{__name__}.auto_hook_count", side_effect=ValueError("private hook detail")):
+        created = request(*create, "--apply")
+        assert_true(created == dict(schema=1, ok=True, hooks=None, created=True, project=expected),
+                    "unknown hook status cannot invalidate a committed registration")
+    request(*create, "--apply", error="duplicate_project")
+    request(*create, "--capture", "--apply", error="duplicate_project")
+    request("create", "example", "--root", str(target), error="duplicate_project")
+    if is_windows():
+        _, alias = auto_project_spellings(source)
+        request("create", "alias", "--root", str(alias), "--apply", error="root_overlap")
+    child = source / "subdir"
+    child.mkdir()
+    for path in (source, child):
+        request("create", "other", "--root", str(path), "--apply", error="root_overlap")
+    capture = ("create", "writer", "--root", str(target), "--capture")
+    document = {"hooks": {}}
+    edit_auto_hooks(document, *_auto_memory_commands(ctx), install=True)
+    with patch(f"{__name__}.auto_hook_document", return_value=document):
+        registered = request(*capture, "--apply")
+        assert_true(registered["hooks"] == 3 and registered["project"] ==
+                    dict(project="writer", root=str(target.resolve()), capture="all", review_only=True,
+                         consolidation=False), "explicit all-session capture with manual approval")
+        del document["hooks"]["Interrupt"]
+        assert_true(request("list")["hooks"] == 2, "report partial registrations without claiming trust")
+    for folder in (source, target):
+        for session in ("existing-chat", "another-chat"):
+            auto_event(ctx, dict(hook_event_name="UserPromptSubmit", cwd=str(folder), session_id=session,
+                                 turn_id="eligible", prompt="Decision badge: Use blue."))
+            auto_event(ctx, dict(hook_event_name="UserPromptSubmit", cwd=str(folder), session_id=session,
+                                 turn_id="private", prompt="#no-share Skip this."))
+    with auto_database(ctx, write=True) as db:
+        rows = db.execute("SELECT rowid,* FROM turns ORDER BY rowid").fetchall()
+        assert_true(len(rows) == 2 and all(r["project"] == "writer" for r in rows),
+                    "only new eligible turns in all capture chats")
+        cfg = db.execute("SELECT * FROM projects WHERE project='writer'").fetchone()
+        assert_true(cfg["topics"] == cfg["automatic"] == "[]" and not auto_consolidation_projects(db),
+                    "no automatic topics or consolidation")
+        candidate = dict(topic="badge", kind="project_decision", fact="Use blue.", evidence_ids=["u1"],
+                         change="propose", uncertainty="none")
+        auto_suggest(db, cfg, {"u1": rows[-1]["prompt"]}, rows[-1:], candidate)
+        assert_true(db.execute("SELECT state FROM candidates").fetchone()[0] == "review",
+                    "even verbatim decisions need approval")
+        db.execute("CREATE TRIGGER reject_create AFTER INSERT ON projects BEGIN SELECT RAISE(ABORT,'reject'); END")
+    request("create", "legacy", "--root", str(third), "--apply", error="unavailable")
+    assert_true(request("list")["projects"] == [expected, registered["project"]], "failed insert is atomic")
+    with auto_database(ctx, write=True) as db:
+        db.execute("DROP TRIGGER reject_create")
+    with contextlib.redirect_stdout(io.StringIO()):
+        _, legacy_path = auto_project_spellings(third)
+        rc = main([*cli, "enable", "legacy", "--root", str(legacy_path), "--session", "priv-session",
+                   "--auto-topic", "priv-topic", "--apply"])
+    assert_true(rc == 0, "legacy registration")
+    before = request("list")
+    assert_true(before["projects"][1] == dict(project="legacy", root=str(third.resolve()), capture="selected",
+                                             review_only=False, consolidation=True),
+                "disclose policy, never session IDs or topic lists")
+    request("create", "legacy", "--root", str(third), "--capture", "--apply", error="duplicate_project")
+    assert_true(request("list") == before and "priv-" not in str(before), "duplicates preserve existing policies")
+    with auto_database(ctx, write=True) as db:
+        db.execute("INSERT INTO consolidation_projects VALUES('writer','already-enabled')")
+    request(*capture, "--apply", error="duplicate_project")
+    with auto_database(ctx) as db:
+        assert_true(auto_consolidation_projects(db)["writer"] == "already-enabled",
+                    "an exact duplicate must not disable or reset existing consolidation")
+    with contextlib.redirect_stdout(io.StringIO()) as text:
+        assert_true(main([*cli, "list"]) == 0 and "scope=1 session(s)" in text.getvalue(), "legacy text list")
+    assert_true(not ctx.shared_dir.exists() and not ctx.memories_dir.exists()
+                and not (ctx.codex_dir / "hooks.json").exists(), "local project registration only")
+    print("self-test: local project JSON PASS")
 
 
 def self_test_auto_hooks(root: Path) -> None:
@@ -14818,6 +17618,16 @@ def command_self_test() -> int:
         self_test_memory_notes(case_dir / "notes-tests")
         self_test_native_wake(case_dir / "native-wake-tests")
         self_test_native_session(case_dir / "native-session-tests")
+        self_test_manage_hooks(case_dir / "manage_hooks")
+        self_test_manage_project(case_dir / "manage_project")
+        self_test_manage_review(case_dir / "manage_review")
+        self_test_rules_role(case_dir / "rules_role")
+        self_test_rules_merge(case_dir / "rules_merge")
+        self_test_rules_exchange(case_dir / "rules_exchange")
+        self_test_ui_language(case_dir / "ui-language")
+        self_test_project_roots(case_dir / "project-roots")
+        self_test_project_case(case_dir / "project-case")
+        self_test_project_json(case_dir / "project-json")
         self_test_auto_hooks(case_dir / "hooks-tests")
         self_test_auto_model(case_dir / "model-tests")
         self_test_multi_decision(case_dir / "multi-decision")
@@ -14843,11 +17653,31 @@ def command_self_test() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    token = _RUSSIAN_UI.set(ui_language() == "ru")
+    try:
+        parser = build_parser()
+        args, extra = parser.parse_known_args(argv)
+        if extra:
+            if args.command == "manage":
+                parser.exit(2, "Invalid management request.\n")
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        if not cli_human_output(args):
+            _RUSSIAN_UI.set(False)
+        return cli_dispatch(args)
+    finally:
+        _RUSSIAN_UI.reset(token)
+
+
+def cli_dispatch(args: argparse.Namespace) -> int:
+    if args.command == "manage":
+        return command_manage(args)
+    if getattr(args, "project_json", False):
+        return command_project_json(args)
     try:
         ctx = setup_context(args)
     except AUTO_ERRORS as exc:
-        print(f"[ERROR] Could not load installation profile: {exc}")
+        message = ui_message("Could not load installation profile: {0}", exc)
+        print(f"[ERROR] {ui_display(message)}")
         return 1
 
     if args.command in {"setup", "update", "uninstall", "daemon"}:
@@ -14883,21 +17713,1969 @@ def main(argv: list[str] | None = None) -> int:
                               "publish": command_memories_publish}[args.memories_command]
                     return action(ctx)
             except (OSError, ValueError) as exc:
-                ctx.error(f"Memory operation refused: {exc}")
+                ctx.error(ui_message("Memory operation refused: {0}", exc))
                 return 1
         if args.memories_command == "consume":
             return command_memories_consume(ctx)
     if args.command == "self-test":
         # Temporary test profiles never inherit an operator's native database override.
         sqlite_home = os.environ.pop("CODEX_SQLITE_HOME", None)
+        language = os.environ.get(UI_LANGUAGE_ENV)
+        os.environ[UI_LANGUAGE_ENV] = "en"
         try:
             return command_self_test()
         finally:
+            if language is None:
+                os.environ.pop(UI_LANGUAGE_ENV, None)
+            else:
+                os.environ[UI_LANGUAGE_ENV] = language
             if sqlite_home is not None:
                 os.environ["CODEX_SQLITE_HOME"] = sqlite_home
 
-    ctx.error(f"Unknown command: {args.command}")
+    ctx.error(ui_message("Unknown command: {0}", args.command))
     return 2
+
+
+# Installed as a single verified script. The English text is the fallback and the lookup key.
+RU_HELP = {
+    "Manage local Shared settings and review proposals using JSON.":
+        "Управлять локальными настройками Shared и проверять предложения через JSON.",
+    "Prepare Codex shared skills and diagnostics.": "Настройка общих навыков Codex и диагностика.",
+    "Override the local Codex profile.": "Указать другой локальный профиль Codex.",
+    "Override the shared folder.": "Указать другую общую папку.",
+    "Actually change files. Default is dry-run.": (
+        "Применить изменения к файлам. По умолчанию доступен предварительный просмотр."
+    ),
+    "Install a private copy of the CLI or update an existing installation.": (
+        "Установить CLI для текущего пользователя или обновить существующую установку."
+    ),
+    "Check GitHub Releases or apply a verified update to the installed CLI.": (
+        "Проверить GitHub Releases или применить проверенное обновление CLI."
+    ),
+    "Remove the managed CLI and integrations. Keep projects, archives, memory and skills.": (
+        "Удалить управляемый CLI и его интеграции. Проекты, архивы, память и навыки сохраняются."
+    ),
+    "Control this installation's background worker and user autostart.": (
+        "Управлять фоновым процессом этой установки и его автозапуском для пользователя."
+    ),
+    "Prepare shared folder and link shared user skills. Options: --apply, --configure-syncthing.": (
+        "Подготовить общую папку и подключить общие пользовательские навыки. Доступны --apply и "
+        "--configure-syncthing."
+    ),
+    "Show a short local overview of skills, projects, note delivery and native consolidation.": (
+        "Кратко показать состояние навыков, проектов, доставки заметок и консолидации Codex."
+    ),
+    (
+        "Diagnose shared Codex setup. Options: --codex, --codex-only, --codex-read-repo, "
+        "--codex-profile, --codex-model, --codex-extra-prompt."
+    ): (
+        "Проверить настройку Codex Shared. Доступны --codex, --codex-only, --codex-read-repo, "
+        "--codex-profile, --codex-model и --codex-extra-prompt."
+    ),
+    "Create a local Git snapshot of .codex-shared. Options: --apply.": (
+        "Создать локальный снимок .codex-shared в Git. Для записи используйте --apply."
+    ),
+    "Manage shared Codex skills. Subcommands: publish NAME --apply.": (
+        "Управлять общими навыками Codex. Для публикации используйте publish NAME --apply."
+    ),
+    (
+        "Manage Codex memories sharing. Subcommands: adopt --apply, link --apply, publish --apply, "
+        "consume --apply. Source notes: notes add/publish/consume; status. Optional automation: "
+        "project, hooks, daemon, review, consolidate, search."
+    ): (
+        "Управлять обменом памятью Codex. Для снимков доступны adopt --apply, link --apply, publish "
+        "--apply и consume --apply. Для исходных заметок используйте notes add/publish/consume и "
+        "status. Для автоматизации доступны project, hooks, daemon, review, consolidate и search."
+    ),
+    (
+        "Install local 'codex-shared-onboard' and 'codex-shared' launchers. Options: --apply, "
+        "--bin-dir, --force, --no-path-update."
+    ): (
+        "Установить локальные команды 'codex-shared-onboard' и 'codex-shared'. Доступны --apply, "
+        "--bin-dir, --force и --no-path-update."
+    ),
+    "Print the tool version.": "Показать версию программы.",
+    "Run tests in temporary folders only.": "Запустить тесты только во временных папках.",
+    "Installation root. Defaults to the installed or per-user location.": (
+        "Корневая папка установки. По умолчанию используется текущая установка или каталог "
+        "пользователя."
+    ),
+    "Apply this plan. By default only inspect and preview.": (
+        "Применить план. По умолчанию выполняется только проверка с выводом плана."
+    ),
+    "Directory for the two user launchers.": "Папка для двух пользовательских команд.",
+    "Back up recognized older launchers and rebind their exact Codex hooks.": (
+        "Сохранить копии распознанных старых файлов запуска и перенастроить связанные с ними хуки "
+        "Codex."
+    ),
+    "Leave PATH unchanged.": "Оставить PATH без изменений.",
+    "Add the command directory to the user PATH.": "Добавить каталог команд в PATH пользователя.",
+    "Link skills from the selected shared folder.": "Подключить навыки из выбранной общей папки.",
+    "Request local Syncthing folder setup.": "Запросить настройку папки в локальном Syncthing.",
+    "Prepare the local exchange. Optionally subscribe to a project.": (
+        "Подготовить локальный обмен с возможностью подписаться на проект."
+    ),
+    "Shared lowercase project name. Receive only unless --capture is set.": (
+        "Общее имя проекта в нижнем регистре. По умолчанию только получение. Для сбора укажите "
+        "--capture."
+    ),
+    "Existing project directory for --project.": "Существующая папка проекта для --project.",
+    "Install Codex hooks for all sessions of this project. Models can consume quota.": (
+        "Установить хуки Codex для всех сессий проекта. Вызовы моделей могут расходовать квоту."
+    ),
+    "Register the daemon for future user logins.": (
+        "Настроить запуск фонового процесса при последующих входах пользователя."
+    ),
+    "Allow daemon delivery and native wake-ups using model quota.": (
+        "Разрешить фоновую доставку и запуск обработки в Codex с расходом квоты модели."
+    ),
+    "Enable native delivery without a native wake-up.": (
+        "Включить доставку в память Codex без запуска обработки."
+    ),
+    "Explicitly preview or apply the backed-up 0.4 migration.": (
+        "Явно запросить просмотр или применение миграции с 0.4 с резервным копированием."
+    ),
+    "Migration only. Use active, current or a verified snapshot ID.": (
+        "Только для миграции. Укажите active, current или проверенный ID снимка."
+    ),
+    "Check availability without installing.": "Проверить наличие обновления без установки.",
+    "Use an offline release asset.": "Использовать локальный файл релиза.",
+    "Expected digest for --from. Defaults to the adjacent SHA256SUMS file.": (
+        "Ожидаемая контрольная сумма для --from. По умолчанию берётся из соседнего файла SHA256SUMS."
+    ),
+    "sync, delivery, or native. Native can spend model quota.": (
+        "Выберите sync, delivery или native. Режим native может расходовать квоту модели."
+    ),
+    "Prepare .codex-shared and link shared user skills into .codex/skills.": (
+        "Подготовить .codex-shared и подключить общие навыки в .codex/skills."
+    ),
+    """Install behavior:
+  Creates .codex-shared, .codex-shared/skills-user, and .codex-shared/tools.
+  Writes .codex-shared/.stignore and .codex-shared/memory-policy.md if missing.
+  Links every shared skill directory from .codex-shared/skills-user into .codex/skills.
+  Existing local skills are backed up before replacement when --apply is used.
+""": """Подготовка общего каталога
+  Создаёт .codex-shared, .codex-shared/skills-user и .codex-shared/tools.
+  Создаёт .codex-shared/.stignore и .codex-shared/memory-policy.md, если их ещё нет.
+  Подключает каждый навык из .codex-shared/skills-user ссылкой в .codex/skills.
+  С --apply перед заменой локальных навыков создаются резервные копии.
+""",
+    "Try to add .codex-shared to the local Syncthing configuration.": (
+        "Попробовать добавить .codex-shared в локальную конфигурацию Syncthing."
+    ),
+    "Show the doctor summary only. Reads local state without starting Codex or syncing devices.": (
+        "Вывести только сводку doctor по локальному состоянию без запуска Codex и синхронизации "
+        "устройств."
+    ),
+    (
+        "Show the status overview, then diagnose .codex/.codex-shared links, memories, shared "
+        "skills, Git, and Syncthing availability."
+    ): (
+        "Показать сводку, затем проверить связи .codex/.codex-shared, память, общие навыки, Git и "
+        "доступность Syncthing."
+    ),
+    """Codex analysis behavior:
+  --codex
+    Captures doctor diagnostics and sends them to 'codex exec' for explanation.
+
+  --codex-only
+    Suppresses raw doctor diagnostics and prints only the Codex analysis.
+
+  --codex-read-repo
+    Adds '-C <current-working-directory>' so Codex may read this repository in read-only mode.
+
+  --codex-profile PROFILE
+    Passes '-p PROFILE' to Codex CLI.
+
+  --codex-model MODEL
+    Passes '-m MODEL' to Codex CLI.
+
+  --codex-extra-prompt TEXT
+    Appends extra user instructions to the default English analysis prompt.
+
+Runtime guarantees:
+  Codex is invoked with '--ask-for-approval never exec --ephemeral --sandbox read-only --color never'.
+  On success, only the last Codex message is printed. On failure, transcript output is filtered to error-like lines.
+""": """Анализ в Codex
+  --codex
+    Собирает результаты doctor и передаёт их в 'codex exec' для объяснения.
+
+  --codex-only
+    Выводит только анализ Codex без исходных данных doctor.
+
+  --codex-read-repo
+    Добавляет '-C <current-working-directory>', чтобы Codex мог читать репозиторий
+    в режиме только для чтения.
+
+  --codex-profile PROFILE
+    Передаёт '-p PROFILE' в Codex CLI.
+
+  --codex-model MODEL
+    Передаёт '-m MODEL' в Codex CLI.
+
+  --codex-extra-prompt TEXT
+    Добавляет инструкции пользователя к стандартному запросу на английском.
+
+Порядок запуска
+  Codex запускается с '--ask-for-approval never exec --ephemeral --sandbox read-only --color never'.
+  При успехе выводится только последнее сообщение Codex. При сбое показываются
+  только строки журнала с признаками ошибки.
+""",
+    "Ask Codex CLI to explain the captured diagnostics.": (
+        "Попросить Codex CLI объяснить результаты диагностики."
+    ),
+    "Print only Codex analysis, suppressing raw doctor output.": (
+        "Вывести только анализ Codex без исходных данных doctor."
+    ),
+    "Allow Codex analysis to read this repository in read-only mode.": (
+        "Разрешить Codex читать этот репозиторий в режиме только для чтения во время анализа."
+    ),
+    "Codex config profile to pass to 'codex exec'.": "Профиль конфигурации Codex для 'codex exec'.",
+    "Codex model to pass to 'codex exec'.": "Модель Codex для 'codex exec'.",
+    "Extra instructions appended to the Codex analysis prompt.": (
+        "Дополнительные инструкции для запроса на анализ в Codex."
+    ),
+    "Create a local Git snapshot of .codex-shared for rollback/history.": (
+        "Создать локальный снимок .codex-shared в Git для отката и хранения истории."
+    ),
+    """Snapshot behavior:
+  Initializes or reuses a Git repository in .codex-shared and commits the current shared state.
+  Dry-run is the default; use --apply to write the snapshot.
+""": """Снимок общего каталога
+  Создаёт или использует Git-репозиторий в .codex-shared и фиксирует текущее состояние.
+  По умолчанию выполняется предварительный просмотр. Для записи укажите --apply.
+""",
+    "Publish local Codex skills into the shared skills layer.": (
+        "Опубликовать локальные навыки Codex в общем каталоге навыков."
+    ),
+    """Skill sharing commands:
+  publish NAME
+    Publishes a real local .codex/skills/NAME directory into
+    .codex-shared/skills-user/NAME and replaces the local directory with a link.
+""": """Общие навыки
+  publish NAME
+    Публикует локальный каталог .codex/skills/NAME в .codex-shared/skills-user/NAME
+    и заменяет локальный каталог ссылкой.
+""",
+    "Publish a real local skill directory into .codex-shared/skills-user.": (
+        "Опубликовать локальный каталог навыка в .codex-shared/skills-user."
+    ),
+    "Publish a local skill and replace it with a link to the shared copy.": (
+        "Опубликовать локальный навык и заменить его ссылкой на общую копию."
+    ),
+    """Publish behavior:
+  NAME is the skill directory slug and must match the 'name' field in SKILL.md.
+  Requires a real local skill directory, not a symlink or junction.
+  Refuses to overwrite an existing shared skill unless --force is set.
+  Backs up replaced local and shared directories outside active skill roots.
+""": """Публикация навыка
+  NAME — идентификатор каталога навыка. Он должен совпадать с полем 'name' в SKILL.md.
+  Нужен локальный каталог навыка. Символические ссылки и точки соединения не подходят.
+  Для замены существующего общего навыка требуется --force.
+  Резервные копии заменяемых локального и общего каталогов хранятся вне активных
+  каталогов навыков.
+""",
+    "Skill slug; must match the SKILL.md frontmatter name.": (
+        "Идентификатор навыка. Должен совпадать с полем name в метаданных SKILL.md."
+    ),
+    "Replace an existing shared skill after backing it up.": (
+        "Сделать резервную копию существующего общего навыка и заменить его."
+    ),
+    (
+        "Manage prepared source-note exchange separately from whole-directory snapshot "
+        "publish/consume."
+    ): (
+        "Управлять обменом готовыми исходными заметками независимо от публикации и получения снимков "
+        "целых каталогов."
+    ),
+    """Memory sharing commands:
+  migrate [--project NAME --root PATH] [--source active|current|SNAPSHOT] [--apply]
+    Back up local memory, detach legacy links and preserve foreign snapshots outside native memory.
+    Review only. Undo with migrate --rollback before new activity.
+  migrate --import-archive [--use-model | --batch-mode] [--apply]
+    Import a verified ZIP privately. Inspect with search --archive [QUERY] or --summary NAME.md.
+
+  adopt (DEPRECATED)
+    Use on the source/writer machine when local .codex/memories is still the source of truth.
+    Prefer publish for new copy-based setups.
+
+  link (DEPRECATED)
+    Use on additional machines after .codex-shared/memories already exists.
+    Prefer consume for new copy-based setups.
+
+  publish
+    Use on the writer machine to copy local .codex/memories into
+    .codex-shared/memories-published/current and create a snapshot.
+
+  consume
+    Use on reader machines to replace local .codex/memories with a validated
+    copy of .codex-shared/memories-published/current.
+
+  notes add FILE --project PROJECT --id RECORD [--apply]
+    Register a prepared source note. Does not extract facts from sessions.
+  notes publish [--apply]
+    Publish registered local-origin revisions, never imported memories.
+  notes consume [--apply]
+    Deliver notes into initialized local memory without replacing aggregates.
+  status
+    Inspect the queue, indexed notes and native jobs. Incorporation is not verified.
+
+  Opt-in automatic exchange (separate from whole-directory copies)
+    1. project enable NAME --root PATH (--session ID | --all-sessions | --receive-only) [--apply]
+       project list --json
+       project create NAME --root ABSOLUTE_PATH [--capture] --json [--apply]
+    2. hooks install [--apply]  (review and trust in Codex)
+    3. daemon [--native [--no-native-wake]] [--once] [--apply]
+       Run extraction, exchange and consolidation. With --native, also start a
+       local Codex turn for pending deliveries when eligible (uses model quota).
+    4. review [--approve ID | --reject ID] [--apply]
+    5. search --project NAME [QUERY [--all] | --id ID | --ids ID... | --related TERMS] [--raw]
+       search --project NAME --select ID...  (only selected originals, with conflict warnings)
+    6. project consolidation NAME (on | off) [--apply]
+    7. consolidate [--project NAME] [--apply]  (uses the local index from sync)
+    Selected messages and eligible published notes may go to the default Codex provider.
+    New capture projects opt into both stages unless --no-consolidation is specified.
+""": """Обмен памятью
+  migrate [--project NAME --root PATH] [--source active|current|SNAPSHOT] [--apply]
+    Создаёт копию локальной памяти, отключает старые ссылки и сохраняет снимки
+    с других устройств вне памяти Codex. Требуется ручная проверка.
+    Для отмены используйте migrate --rollback до появления новой активности.
+  migrate --import-archive [--use-model | --batch-mode] [--apply]
+    Импортирует проверенный ZIP локально. Для просмотра используйте
+    search --archive [QUERY] или --summary NAME.md.
+
+  adopt (устарело)
+    Используйте на исходном устройстве, пока локальный .codex/memories
+    остаётся основным источником. Для нового обмена копиями используйте publish.
+
+  link (устарело)
+    Используйте на других устройствах, когда .codex-shared/memories уже существует.
+    Для нового обмена копиями используйте consume.
+
+  publish
+    На устройстве-источнике копирует локальный .codex/memories в
+    .codex-shared/memories-published/current и создаёт снимок.
+
+  consume
+    На принимающем устройстве заменяет локальный .codex/memories проверенной
+    копией .codex-shared/memories-published/current.
+
+  notes add FILE --project PROJECT --id RECORD [--apply]
+    Регистрирует готовую исходную заметку без извлечения фактов из сессий.
+  notes publish [--apply]
+    Публикует только зарегистрированные ревизии локальных источников.
+    Импортированная память исключена.
+  notes consume [--apply]
+    Доставляет заметки в инициализированную локальную память, сохраняя сводки.
+  status
+    Показывает очередь, проиндексированные заметки и задания Codex.
+    Включение заметок в память требует отдельной проверки.
+
+  Автоматический обмен по согласию, отдельно от копирования целых каталогов
+    1. project enable NAME --root PATH (--session ID | --all-sessions | --receive-only) [--apply]
+       project list --json
+       project create NAME --root ABSOLUTE_PATH [--capture] --json [--apply]
+    2. hooks install [--apply]  (проверьте и подтвердите доверие в Codex)
+    3. daemon [--native [--no-native-wake]] [--once] [--apply]
+       Запускает извлечение, обмен и консолидацию. С --native при ожидающей
+       доставке и выполнении условий запускает локальный ход Codex
+       с расходом квоты модели.
+    4. review [--approve ID | --reject ID] [--apply]
+    5. search --project NAME [QUERY [--all] | --id ID | --ids ID... | --related TERMS] [--raw]
+       search --project NAME --select ID...  (выбранные оригиналы и предупреждения о конфликтах)
+    6. project consolidation NAME (on | off) [--apply]
+    7. consolidate [--project NAME] [--apply]  (использует локальный индекс после sync)
+    Выбранные сообщения и подходящие опубликованные заметки могут передаваться
+    провайдеру Codex по умолчанию.
+    Для новых проектов со сбором оба этапа включены, если не указан --no-consolidation.
+""",
+    "Preview or migrate 0.4 memory into local memory and source notes.": (
+        "Предварительно проверить или перенести память версии 0.4 в локальную память и исходные "
+        "заметки."
+    ),
+    "Install or remove local Codex hooks. Review and trust them in Codex.": (
+        "Установить или удалить локальные хуки Codex. Проверьте их и подтвердите доверие в Codex."
+    ),
+    "Internal command for one JSON hook event on stdin.": (
+        "Внутренняя команда для обработки одного события хука в формате JSON из stdin."
+    ),
+    "Choose local project roots, allowed sessions and topic policy.": (
+        "Настроить локальные корни проектов, разрешённые сессии и правила для тем."
+    ),
+    "Extract local proposals from completed, idle chats.": (
+        "Извлечь локальные предложения из завершённых чатов после периода бездействия."
+    ),
+    "Publish approved proposals and refresh the local search index.": (
+        "Опубликовать одобренные предложения и обновить индекс локального поиска."
+    ),
+    "Group indexed, published sources locally using Terra.": (
+        "Сгруппировать опубликованные и проиндексированные источники локально с помощью Terra."
+    ),
+    "Run extraction, exchange and local consolidation in the foreground.": (
+        "Запустить извлечение, обмен и локальную консолидацию на переднем плане."
+    ),
+    "Inspect, approve or discard proposed knowledge locally.": (
+        "Просмотреть, одобрить или отклонить предложения локально."
+    ),
+    "Search a project or private migration archive as JSON (top three by default).": (
+        "Искать в проекте или приватном архиве миграции. По умолчанию JSON с тремя лучшими "
+        "результатами."
+    ),
+    "Suppress a topic locally without erasing published history.": (
+        "Скрыть тему локально с сохранением опубликованной истории."
+    ),
+    "DEPRECATED: make the current local memories directory the linked shared source.": (
+        "Устарело. Сделать текущий локальный каталог памяти общим источником и подключить его по "
+        "ссылке."
+    ),
+    "DEPRECATED: link local memories to an existing shared memories directory.": (
+        "Устарело. Связать локальную память с существующим общим каталогом памяти."
+    ),
+    "Publish local memories into .codex-shared/memories-published/current.": (
+        "Опубликовать локальную память в .codex-shared/memories-published/current."
+    ),
+    "Consume published memories into a real local .codex/memories directory.": (
+        "Получить опубликованную память в отдельный локальный каталог .codex/memories."
+    ),
+    "Read-only source-note delivery and native consolidation status; not proof of incorporation.": (
+        "Показать состояние доставки исходных заметок и консолидации Codex в режиме чтения. "
+        "Включение заметок в память требует отдельной проверки."
+    ),
+    "Exchange prepared source notes without replacing generated memories.": (
+        "Обмениваться готовыми исходными заметками, сохраняя созданную Codex память."
+    ),
+    (
+        "Inspect legacy memory and snapshots. Back up and detach the active legacy link on --apply. "
+        "Sources stay local until reviewed and approved."
+    ): (
+        "Проверить старую память и снимки. С --apply создаётся резервная копия и отключается "
+        "действующая старая ссылка. Источники остаются локальными до проверки и одобрения."
+    ),
+    "Use active memory (default), current, or an explicitly verified snapshot ID.": (
+        "Использовать active (активная память, по умолчанию), current или явно проверенный ID снимка."
+    ),
+    "Undo the latest migration or recover an interrupted one.": (
+        "Отменить последнюю миграцию или восстановиться после прерванной миграции."
+    ),
+    "Recover a missing local ZIP from the original migration sources and receipt.": (
+        "Восстановить утраченный локальный ZIP из исходных данных и записи о миграции."
+    ),
+    "Index the verified migration ZIP privately without switching native memory again.": (
+        "Проиндексировать проверенный ZIP миграции локально без повторного переключения памяти Codex."
+    ),
+    "Prepare or validate local JSON batches for --import-archive with no provider call.": (
+        "Подготовить или проверить локальные пакеты JSON для --import-archive без обращения к "
+        "провайдеру."
+    ),
+    "Target for local, review-only proposals. Omit to keep private drafts.": (
+        "Целевой проект для локальных предложений с ручной проверкой. Оставьте пустым, чтобы "
+        "сохранить черновики приватными."
+    ),
+    "Project directory. Required for a new project.": (
+        "Каталог проекта. Обязателен для нового проекта."
+    ),
+    "Only receive and search (default for new projects).": (
+        "Только получение и поиск. Режим по умолчанию для новых проектов."
+    ),
+    "Opt in to future capture for this session. Repeatable.": (
+        "Разрешить сбор будущих сообщений этой сессии. Параметр можно повторить."
+    ),
+    "Opt in to future capture under the project root.": (
+        "Разрешить сбор будущих сообщений в сессиях под корнем проекта."
+    ),
+    "Disable Terra for a new capture project.": "Отключить Terra для нового проекта со сбором.",
+    "Opt in to Luna for global excerpts, or Luna and Terra for the full archive on apply.": (
+        "При применении разрешить Luna для выдержек из общей памяти или Luna и Terra для всего "
+        "архива."
+    ),
+    "Separate signed-in Codex profile for --use-model.": (
+        "Отдельный профиль Codex с выполненным входом для --use-model."
+    ),
+    "Perform changes. Preview is the default and never invokes a model.": (
+        "Применить изменения. По умолчанию только предварительный просмотр без вызова модели."
+    ),
+    "List enabled project roots and capture scopes.": (
+        "Показать корни подключённых проектов и области сбора."
+    ),
+    "Register a new local project only (JSON).": (
+        "Зарегистрировать только новый локальный проект (JSON)."
+    ),
+    "Allow or stop local semantic grouping of published notes.": (
+        "Включить или отключить локальную смысловую группировку опубликованных заметок."
+    ),
+    "Purge the project's local queue and index. Shared notes remain.": (
+        "Очистить локальную очередь и индекс проекта. Общие заметки сохранятся."
+    ),
+    "Opt in to collection or receive only.": "Разрешить сбор или включить только получение.",
+    "Report local policy and matching hook registrations as JSON.": (
+        "Вывести локальные правила и соответствующие регистрации хуков в JSON."
+    ),
+    (
+        "Receive only by default. With --capture, new eligible messages in all chats under this root "
+        "may go to the default Codex provider. Proposals require manual review. No automatic topics "
+        "or consolidation."
+    ): (
+        "По умолчанию только получение. С --capture новые подходящие сообщения из всех чатов под "
+        "этим корнем могут передаваться провайдеру Codex по умолчанию. Предложения требуют ручной "
+        "проверки. Автоматические темы и консолидация отключены."
+    ),
+    "Stable lowercase slug shared by all devices.": (
+        "Постоянный идентификатор в нижнем регистре, одинаковый на всех устройствах."
+    ),
+    "One existing absolute local project directory.": (
+        "Один существующий локальный каталог проекта. Нужен абсолютный путь."
+    ),
+    "Allow new eligible turns in all project chats.": (
+        "Разрешить сбор новых подходящих сообщений во всех чатах проекта."
+    ),
+    "Use JSON v1.": "Использовать JSON v1.",
+    "Turning off also removes the local summaries.": "Отключение также удаляет локальные сводки.",
+    (
+        "Selected messages and published notes from this project can go to the default Codex "
+        "provider. Both stages ignore custom providers in config.toml. Use #no-share to exclude an "
+        "individual turn."
+    ): (
+        "Выбранные сообщения и опубликованные заметки проекта могут передаваться провайдеру Codex по "
+        "умолчанию. Оба этапа используют его независимо от настроек провайдера в config.toml. Чтобы "
+        "исключить отдельный ход, добавьте #no-share."
+    ),
+    "Absolute or relative existing project directory.": (
+        "Абсолютный или относительный путь к существующему каталогу проекта."
+    ),
+    "Allow a specific Codex session ID. Repeatable.": (
+        "Разрешить конкретную сессию Codex по ID. Параметр можно повторить."
+    ),
+    "Allow all sessions under this project root.": "Разрешить все сессии под корнем проекта.",
+    "Enable lookup without collecting messages.": "Включить поиск без сбора сообщений.",
+    "Known topic for local review. Repeatable.": (
+        "Известная тема для локальной проверки. Параметр можно повторить."
+    ),
+    "Keep source notes separate. New capture projects enable consolidation by default.": (
+        "Хранить исходные заметки по отдельности. В новых проектах со сбором консолидация по "
+        "умолчанию включена."
+    ),
+    "Allow verbatim user-confirmed project decisions for this topic. Repeatable.": (
+        "Разрешить дословно сохранять подтверждённые пользователем решения по этой теме. Параметр "
+        "можно повторить."
+    ),
+    "Minimum inactivity before extraction (600).": (
+        "Минимальное время бездействия до извлечения, в секундах (600)."
+    ),
+    (
+        "Separate login for Shared extraction and grouping. Native processing always uses the "
+        "receiving --codex-dir profile."
+    ): (
+        "Отдельный профиль для извлечения и группировки в Shared. Для обработки в Codex всегда "
+        "используется принимающий профиль --codex-dir."
+    ),
+    "Also deliver to local Codex memory. No service turn is started.": (
+        "Также доставить в локальную память Codex без запуска служебного хода."
+    ),
+    "Limit processing to one project with consolidation enabled.": (
+        "Обработать только один проект с включённой консолидацией."
+    ),
+    (
+        "Also deliver to local Codex memory. When eligible, start a service turn with this profile's "
+        "model quota and global instructions."
+    ): (
+        "Также доставить в локальную память Codex. При выполнении условий запустить служебный ход с "
+        "квотой модели и общими инструкциями этого профиля."
+    ),
+    (
+        "With --native, deliver only. By default a pending delivery starts one local Codex service "
+        "turn when eligible. This can consume model quota in --codex-dir."
+    ): (
+        "С --native выполнять только доставку. По умолчанию при ожидающей доставке запускается один "
+        "локальный служебный ход Codex, если соблюдены условия. Он может расходовать квоту модели "
+        "профиля --codex-dir."
+    ),
+    "Run one cycle, then exit. Never sleep until a future native deadline.": (
+        "Выполнить один цикл и завершиться сразу, без ожидания следующего срока запуска обработки "
+        "Codex."
+    ),
+    "Seconds between cycles (60).": "Интервал между циклами в секундах (60).",
+    "Queue one private original draft for review only.": (
+        "Поставить один приватный исходный черновик в очередь только для ручной проверки."
+    ),
+    "An enabled destination for --from-archive.": "Подключённый проект для --from-archive.",
+    "Assign a stable topic when approving a new or disputed record.": (
+        "Назначить постоянную тему при одобрении новой или спорной записи."
+    ),
+    "Search the private migration index, including drafts.": (
+        "Искать в приватном индексе миграции, включая черновики."
+    ),
+    "Return original project notes or individual archive drafts before grouping.": (
+        "Вернуть исходные заметки проекта или отдельные черновики архива до группировки."
+    ),
+    "Return all matching entries.": "Вернуть все совпавшие записи.",
+    "Look up a specific record.": "Найти конкретную запись.",
+    "Look up 1–8 distinct project topics in one bounded JSON response (32 KiB).": (
+        "Найти от 1 до 8 разных тем проекта и вернуть один ответ JSON размером до 32 КиБ."
+    ),
+    "Read only 1–8 selected project originals with conflict warnings (32 KiB).": (
+        "Прочитать от 1 до 8 выбранных оригиналов проекта с предупреждениями о конфликтах (до 32 "
+        "КиБ)."
+    ),
+    "Search a project with one short alternative phrase (up to eight results within 32 KiB).": (
+        "Искать в проекте по одной короткой альтернативной фразе (до восьми результатов в пределах "
+        "32 КиБ)."
+    ),
+    "Read one verified original .md summary by filename with --archive.": (
+        "С --archive прочитать один проверенный оригинал сводки .md по имени файла."
+    ),
+    "Search for words in topic IDs and note bodies.": "Искать слова в ID тем и тексте заметок.",
+    "Allow re-indexing on the next sync.": (
+        "Разрешить повторную индексацию при следующем запуске sync."
+    ),
+    "DEPRECATED: adopt the current real local .codex/memories directory as .codex-shared/memories.": (
+        "Устарело. Перенести существующий локальный каталог .codex/memories в .codex-shared/memories "
+        "и подключить его по ссылке."
+    ),
+    """DEPRECATED:
+  Prefer 'memories publish' for new copy-based memories sharing.
+
+Adopt behavior:
+  Requires a real local .codex/memories directory and no existing .codex-shared/memories.
+  Copies local memories to .codex-shared/memories, backs up the original local directory,
+  then links .codex/memories to .codex-shared/memories.
+""": """Устарело
+  Для нового обмена копиями памяти используйте 'memories publish'.
+
+Перенос в общий каталог
+  Нужен локальный каталог .codex/memories. Каталога .codex-shared/memories ещё
+  не должно быть. Команда копирует память в .codex-shared/memories, сохраняет
+  резервную копию оригинала и создаёт ссылку .codex/memories на общий каталог.
+""",
+    "DEPRECATED: link local .codex/memories to an existing .codex-shared/memories directory.": (
+        "Устарело. Связать локальный .codex/memories с существующим каталогом .codex-shared/memories."
+    ),
+    """DEPRECATED:
+  Prefer 'memories consume' for new copy-based memories sharing.
+
+Link behavior:
+  Requires an existing .codex-shared/memories directory.
+  Backs up an existing local .codex/memories directory, then links .codex/memories to shared memories.
+""": """Устарело
+  Для нового обмена копиями памяти используйте 'memories consume'.
+
+Подключение общего каталога
+  Нужен существующий каталог .codex-shared/memories.
+  Команда сохраняет резервную копию существующего локального .codex/memories,
+  затем создаёт на его месте ссылку на общий каталог памяти.
+""",
+    "Copy a real local .codex/memories directory into the shared published memories area.": (
+        "Скопировать содержимое локального каталога .codex/memories в общий каталог публикаций "
+        "памяти."
+    ),
+    """Publish behavior:
+  Requires a real local .codex/memories directory.
+  Refuses conflict-like memory files.
+  Copies local memories to .codex-shared/memories-published/current.
+  Writes a manifest.json with file hashes and keeps a timestamped snapshot.
+""": """Публикация памяти
+  Нужен локальный каталог .codex/memories.
+  Команда отклоняет файлы с признаками конфликта.
+  Копирует локальную память в .codex-shared/memories-published/current.
+  Записывает контрольные суммы файлов в manifest.json и сохраняет снимок с датой и временем.
+""",
+    "Replace local .codex/memories with a validated copy of shared published memories.": (
+        "Заменить локальный .codex/memories проверенной копией общей опубликованной памяти."
+    ),
+    """Consume behavior:
+  Requires .codex-shared/memories-published/current with a valid manifest.json.
+  Backs up an existing local .codex/memories path, including legacy links.
+  Replaces local memories with a real copied directory, not a shared link.
+""": """Получение памяти
+  Нужен каталог .codex-shared/memories-published/current с действительным manifest.json.
+  Команда сохраняет резервную копию существующего .codex/memories,
+  включая старые ссылки, и заменяет его отдельным каталогом с копией памяти.
+""",
+    "Register an external UTF-8 Markdown source; unchanged content is a no-op.": (
+        "Зарегистрировать внешний источник Markdown в UTF-8. При неизменном содержимом запись "
+        "сохраняется как есть."
+    ),
+    "Publish only registered local-origin source revisions.": (
+        "Публиковать только зарегистрированные локальные ревизии исходных заметок."
+    ),
+    "Deliver validated notes into initialized local memory; does not trigger aggregation.": (
+        "Доставить проверенные заметки в уже инициализированную локальную память без запуска "
+        "агрегации."
+    ),
+    "Portable lowercase project slug.": (
+        "Идентификатор проекта в нижнем регистре, пригодный для переноса."
+    ),
+    "Stable record slug within this project.": "Постоянный идентификатор записи в этом проекте.",
+    "Actually change files; default is dry-run.": (
+        "Применить изменения к файлам. По умолчанию выполняется предварительный просмотр."
+    ),
+    "Install or update local 'codex-shared-onboard' and 'codex-shared' command launchers.": (
+        "Установить или обновить локальные команды 'codex-shared-onboard' и 'codex-shared'."
+    ),
+    """Launcher behavior:
+  Installs codex-shared-onboard and codex-shared wrappers into --bin-dir.
+  Use codex-shared-onboard for setup/onboarding and codex-shared for daily operator commands.
+  On Windows, launchers are .cmd files; on Unix-like systems, they are executable scripts.
+  PATH is updated when supported unless --no-path-update is set.
+""": """Установка команд
+  Устанавливает файлы запуска codex-shared-onboard и codex-shared в --bin-dir.
+  Используйте codex-shared-onboard для настройки, а codex-shared для повседневных команд.
+  В Windows это файлы .cmd, в Unix-подобных системах — исполняемые скрипты.
+  PATH обновляется там, где это поддерживается, если не указан --no-path-update.
+""",
+    "Directory where the launcher should be installed.": "Папка для установки файла запуска.",
+    "Overwrite an existing launcher with different content.": (
+        "Перезаписать существующий файл запуска с другим содержимым."
+    ),
+    "Do not add the launcher directory to PATH.": "Не добавлять каталог команд в PATH.",
+}
+
+
+RU_MESSAGES = {
+    "Failed to inspect directory {0}: {1}": "Не удалось проверить каталог {0} — {1}",
+    "Expected directory but found file: {0}": "Вместо каталога по пути {0} найден файл",
+    "create directory {0}": "создать каталог {0}",
+    "Failed to create directory {0}: {1}": "Не удалось создать каталог {0} — {1}",
+    "Failed to inspect file path {0}: {1}": "Не удалось проверить путь к файлу {0} — {1}",
+    "Expected parent directory but found file: {0}": "Вместо родительского каталога по пути {0} найден файл",
+    "Expected file but found directory: {0}": "Вместо файла по пути {0} найден каталог",
+    "write {0}": "записать {0}",
+    "Failed to write {0}: {1}": "Не удалось записать {0} — {1}",
+    "Expected shared skills directory but found file: {0}":
+        "Вместо общего каталога навыков по пути {0} найден файл",
+    "Skipping invalid shared skill without SKILL.md: {0}": "Пропускаем общий навык {0} без SKILL.md",
+    "create junction {0} -> {1}": "создать точку соединения {0} -> {1}",
+    "Failed to create junction {0} -> {1}: {2}": "Не удалось создать точку соединения {0} -> {1} — {2}",
+    "Empty link stub exists at {0}; preserving it as {1}": "Пустой каталог по пути {0} сохранится как {1}",
+    "create directory link {0} -> {1}": "создать ссылку на каталог {0} -> {1}",
+    "Failed to create symlink {0} -> {1}: {2}": "Не удалось создать символическую ссылку {0} -> {1} — {2}",
+    "Failed to clean up staged link {0}: {1}": "Не удалось удалить временную ссылку {0} — {1}",
+    "Failed to restore original symlink {0} -> {1}: {2}":
+        "Не удалось восстановить исходную символическую ссылку {0} -> {1} — {2}",
+    "remove wrong symlink {0}": "удалить неверную символическую ссылку {0}",
+    "rename staged link {0} -> {1}": "переименовать временную ссылку {0} -> {1}",
+    "Failed to replace symlink {0} with staged link {1}: {2}":
+        "Не удалось заменить символическую ссылку {0} временной ссылкой {1} — {2}",
+    "rename local skill {0} -> {1}": "переименовать локальный навык {0} -> {1}",
+    "Failed to replace local skill {0} with staged link {1}: {2}":
+        "Не удалось заменить локальный навык {0} временной ссылкой {1} — {2}",
+    "Failed to restore local skill {0} -> {1}: {2}": "Не удалось восстановить локальный навык {0} -> {1} — {2}",
+    "Invalid skill name '{0}'. Use lowercase letters, digits, and single hyphens.":
+        "Недопустимое имя навыка «{0}». Используйте строчные буквы, цифры и одиночные дефисы.",
+    "{0} is missing SKILL.md: {1}": "В {0} отсутствует SKILL.md ({1})",
+    "Failed to read {0}: {1}": "Не удалось прочитать {0} — {1}",
+    "{0} SKILL.md is missing YAML frontmatter: {1}":
+        "В файле SKILL.md ({0}, {1}) отсутствует блок метаданных YAML",
+    "{0} SKILL.md has unclosed YAML frontmatter: {1}":
+        "В файле SKILL.md ({0}, {1}) не закрыт блок метаданных YAML",
+    "{0} SKILL.md is missing the 'name' field: {1}": "В файле SKILL.md ({0}, {1}) отсутствует поле name",
+    "Conflict-like file found in {0}: {1}": "В {0} найден файл с признаками конфликта ({1})",
+    "Resolve {0} conflicts before changing memory links.":
+        "Устраните конфликты в {0} перед изменением ссылок на память.",
+    "copy directory {0} -> {1}": "скопировать каталог {0} -> {1}",
+    "Failed to copy directory {0} -> {1}: {2}": "Не удалось скопировать каталог {0} -> {1} — {2}",
+    "rename {0} {1} -> {2}": "переименовать {1} -> {2} ({0})",
+    "Failed to rename {0} -> {1}: {2}": "Не удалось переименовать {0} -> {1} — {2}",
+    "remove {0} {1}": "удалить {1} ({0})",
+    "Failed to remove {0}: {1}": "Не удалось удалить {0} — {1}",
+    "write memories manifest {0}": "записать манифест памяти {0}",
+    "Failed to write memories manifest {0}: {1}": "Не удалось записать манифест памяти {0} — {1}",
+    "{0} is missing required manifest: {1}": "Отсутствует обязательный манифест {0} ({1})",
+    "Failed to read {0} manifest {1}: {2}": "Не удалось прочитать манифест {0} ({1}) — {2}",
+    "{0} manifest has invalid files section: {1}": "Недопустимый раздел files в манифесте {0} ({1})",
+    "{0} manifest contains unsafe relative path: {1!r}": "Небезопасный относительный путь {1!r} в манифесте {0}",
+    "{0} manifest entry is invalid for {1}": "Недопустимая запись для {1} в манифесте {0}",
+    "{0} manifest file is missing: {1}": "Отсутствует файл {1} из манифеста {0}",
+    "Failed to inspect {0} manifest file {1}: {2}": "Не удалось проверить файл {1} из манифеста {0} — {2}",
+    "{0} manifest size mismatch for {1}": "Размер файла {1} не совпадает с указанным в манифесте {0}",
+    "{0} manifest sha256 mismatch for {1}":
+        "Контрольная сумма файла {1} не совпадает с полем sha256 в манифесте {0}",
+    "Memory link verification failed: {0} does not resolve to {1}": "Ссылка на память {0} не ведёт к {1}",
+    "Local memories already point to shared memories: {0} -> {1}":
+        "Локальный каталог памяти уже связан с общим ({0} -> {1})",
+    "{0} is missing common Codex memory file: {1}": "В {0} отсутствует стандартный файл памяти Codex ({1})",
+    "codex executable is missing; install Codex CLI or remove --codex.":
+        "Исполняемый файл codex не найден. Установите Codex CLI или уберите --codex.",
+    "run: {0}": "запустить {0}",
+    "Failed to run codex exec: {0}": "Не удалось запустить codex exec — {0}",
+    "codex exec failed with exit code {0}": "codex exec завершился с кодом ошибки {0}",
+    "Adopt requires a real local memories directory: {0}":
+        "Для команды adopt нужен обычный локальный каталог memories ({0})",
+    "Adopt refuses to overwrite existing shared memories: {0}":
+        "Команда adopt отклонила перезапись существующего общего каталога памяти ({0})",
+    "Use 'memories link' for reader machines, or resolve/archive shared memories manually first.":
+        "Используйте memories link на компьютерах-получателях или сначала вручную устраните конфликты в общей памяти либо архивируйте её.",
+    "Failed to restore local memories backup {0} -> {1}: {2}":
+        "Не удалось восстановить резервную копию локальной памяти {0} -> {1} — {2}",
+    "Shared memories directory is missing: {0}": "Отсутствует общий каталог памяти ({0})",
+    "Run 'memories adopt --apply' on the writer machine first.":
+        "Сначала выполните memories adopt --apply на компьютере-источнике.",
+    "Local memories path exists but is not a replaceable real directory: {0}":
+        "Путь к локальной памяти {0} занят объектом, который нельзя заменить как обычный каталог",
+    "Publish requires a real local memories directory, not a link: {0}":
+        "Для команды publish нужен обычный локальный каталог memories ({0}). Символические ссылки и точки соединения недопустимы",
+    "Cannot verify source notes behind an unknown memory link":
+        "Не удалось проверить исходные заметки по неизвестной ссылке на память",
+    "Snapshot would remove or change a local source note: {0}. Reconcile the notes first or use memories sync for independent memory.":
+        "Применение снимка привело бы к удалению или изменению локальной исходной заметки {0}. Сначала согласуйте заметки или используйте memories sync для независимого хранения памяти.",
+    "Recover interrupted delivery with memories notes consume --apply first":
+        "Сначала восстановите прерванную доставку командой memories notes consume --apply",
+    "Memory snapshot replacement refused: {0}": "Замена снимка памяти отклонена — {0}",
+    "Published memories current is missing: {0}": "Отсутствует опубликованный снимок памяти current ({0})",
+    "Run 'memories publish --apply' on the writer machine first.":
+        "Сначала выполните memories publish --apply на компьютере-источнике.",
+    "Local memories path exists but is not a replaceable directory or link: {0}":
+        "Путь к локальной памяти {0} занят объектом, который нельзя заменить как каталог или ссылку",
+    "Consume verification failed: local memories is still link-like: {0}":
+        "Проверка после consume не прошла. Путь к локальной памяти {0} по-прежнему является ссылкой или точкой соединения",
+    "Note paths must not contain links/junctions: {0}":
+        "Пути к заметкам не должны содержать ссылок и точек соединения ({0})",
+    "Codex and shared roots must be separate, non-overlapping directories":
+        "Укажите отдельные, непересекающиеся корневые каталоги Codex и общего хранилища",
+    "Duplicate JSON key in {0}: {1}": "Повторяющийся ключ JSON {1} в {0}",
+    "Oversized notes JSON: {0}": "Файл JSON с заметками слишком велик ({0})",
+    "Expected JSON object: {0}": "В {0} ожидался объект JSON",
+    "Invalid note envelope fields/schema": "Недопустимые поля или схема записи заметки",
+    "Invalid note origin, project, or record ID": "Недопустимый источник заметки, проект или ID записи",
+    "Invalid note revision": "Недопустимая версия заметки",
+    "Invalid predecessor digest": "Недопустимая контрольная сумма предыдущей версии",
+    "Invalid receipt source digest": "Недопустимая контрольная сумма источника в квитанции",
+    "Note body must be non-empty UTF-8, at most 256 KiB":
+        "Заметка должна содержать непустой текст UTF-8 размером не более 256 KiB",
+    "Note envelope digest mismatch": "Контрольная сумма записи заметки не совпадает",
+    "Invalid local note identity": "Недопустимый локальный ID источника заметки",
+    "Invalid note registry or missing local identity: {0}":
+        "Реестр заметок недействителен или отсутствует локальный ID источника ({0})",
+    "Invalid/conflicting note record path: {0}": "Недопустимый или конфликтующий путь к записи заметки ({0})",
+    "Invalid/conflicting note revision path: {0}": "Недопустимый или конфликтующий путь к версии заметки ({0})",
+    "Note identity does not match its path: {0}": "Идентификаторы заметки не соответствуют её пути ({0})",
+    "Incomplete revision chain (transport may still be syncing): {0}":
+        "Цепочка версий неполная. Возможно, синхронизация ещё продолжается ({0})",
+    "Broken predecessor chain: {0}": "Нарушена цепочка ссылок на предыдущие версии ({0})",
+    "Two origins claim logical record {0}/{1}": "Два источника претендуют на одну запись {0}/{1}",
+    "Conflicting revisions for record {0}": "Конфликт версий записи {0}",
+    "Invalid/conflicting publication origin: {0}": "Недопустимый или конфликтующий источник публикации ({0})",
+    "Invalid receipt ledger": "Недопустимый реестр квитанций",
+    "Invalid receipt entry": "Недопустимая запись в реестре квитанций",
+    "Invalid receipt history": "Недопустимая история квитанций",
+    "Invalid receipt predecessor": "Недопустимая ссылка на предыдущую квитанцию",
+    "Invalid rendered note receipt": "Недопустимая квитанция для заметки в итоговом формате",
+    "Concurrent/conflicting immutable publication: {0}":
+        "Одновременная или конфликтующая запись неизменяемой публикации ({0})",
+    "Use Python 3.11+ to inspect multiline Codex configuration":
+        "Используйте Python 3.11+ для проверки многострочной конфигурации Codex",
+    "Use Python 3.11+ to inspect complex Codex configuration":
+        "Используйте Python 3.11+ для проверки сложной конфигурации Codex",
+    "Use Python 3.11+ to inspect inline or quoted Codex configuration":
+        "Используйте Python 3.11+ для проверки встроенных таблиц или ключей в кавычках в конфигурации Codex",
+    "Cannot safely inspect {0} in config.toml": "Не удалось безопасно проверить {0} в config.toml",
+    "Codex config exceeds local inspection limit":
+        "Размер конфигурации Codex превышает предел локальной проверки",
+    "Cannot safely parse Codex config.toml. Check TOML syntax or use Python 3.11+":
+        "Не удалось безопасно разобрать config.toml Codex. Проверьте синтаксис TOML или используйте Python 3.11+",
+    "Invalid memory settings under [{0}] in config.toml":
+        "Недопустимые настройки памяти в разделе [{0}] файла config.toml",
+    "Unknown memories.version in config.toml. Expected v1 or v2":
+        "Неизвестное значение memories.version в config.toml. Допустимы v1 и v2",
+    "CODEX_SQLITE_HOME belongs to a different profile. Match CODEX_HOME to --codex-dir or set sqlite_home in this profile's config.toml":
+        "CODEX_SQLITE_HOME относится к другому профилю. Согласуйте CODEX_HOME с --codex-dir или задайте sqlite_home в config.toml этого профиля",
+    "Native inspection requires an absolute sqlite_home or CODEX_SQLITE_HOME":
+        "Для проверки встроенной памяти задайте абсолютный путь через sqlite_home или CODEX_SQLITE_HOME",
+    "Configured native SQLite directory is missing": "Не найден настроенный каталог SQLite встроенной памяти",
+    "Native SQLite storage must be outside shared storage":
+        "Хранилище SQLite встроенной памяти должно находиться вне общего хранилища",
+    "Legacy memory directory operations require V1. Use memories sync or notes consume for V2":
+        "Операции с каталогом памяти старого формата требуют V1. Для V2 используйте memories sync или notes consume",
+    "Unrecognized native memory database: {0}": "Неизвестный формат базы встроенной памяти ({0})",
+    "Native memory database has a rollback journal. Retry when Codex is idle":
+        "У базы встроенной памяти есть журнал отката. Повторите, когда Codex освободится",
+    "Native memory database/WAL exceeds the 128 MiB inspection limit":
+        "Размер базы встроенной памяти или WAL превышает предел проверки в 128 MiB",
+    "Missing native database for sidecar: {0}": "Не найдена база встроенной памяти для сопутствующего файла {0}",
+    "Native memory jobs schema unknown": "Неизвестная схема заданий встроенной памяти",
+    "Native memory consolidation progress unknown": "Не удалось определить ход консолидации встроенной памяти",
+    "Native memory consolidation status unknown": "Не удалось определить статус консолидации встроенной памяти",
+    "Set TMPDIR/TEMP outside Codex, SQLite and shared storage before native inspection":
+        "Перед проверкой встроенной памяти укажите в TMPDIR/TEMP каталог вне хранилищ Codex, SQLite и общих данных",
+    "Cannot verify {0}: {1}": "Не удалось проверить {0} — {1}",
+    "Native memory database changed during inspection. Retry while Codex is idle":
+        "База встроенной памяти изменилась во время проверки. Повторите, когда Codex освободится",
+    "Native {0} consolidation is running. Retry while Codex is idle":
+        "Выполняется консолидация встроенной памяти {0}. Повторите, когда Codex освободится",
+    "Native {0} database missing: {1}": "Отсутствует база встроенной памяти {0} ({1})",
+    "Native {0} memory is not initialized. Let Codex generate local memory first":
+        "Встроенная память {0} ещё не инициализирована. Дождитесь, пока Codex создаст локальную память",
+    "Native v2 memory_summary.md is incomplete or unsupported. Let Codex finish consolidation":
+        "Файл memory_summary.md встроенной памяти v2 неполный или имеет неподдерживаемый формат. Дождитесь, пока Codex завершит консолидацию",
+    "Git refused access to native {0} memory. Run as the owner of the Codex profile":
+        "Git отказал в доступе к встроенной памяти {0}. Запустите команду от имени владельца профиля Codex",
+    "Native {0} memory Git repository is not initialized at the memory root":
+        "В корневом каталоге встроенной памяти {0} не инициализирован репозиторий Git",
+    "Native memory settings changed during delivery. Repeat the preview":
+        "Настройки встроенной памяти изменились во время доставки. Повторите предварительный просмотр",
+    "Native memory settings changed during inspection. Repeat the preview":
+        "Настройки встроенной памяти изменились во время проверки. Повторите предварительный просмотр",
+    "Native {0} consolidation reported an error.": "Консолидация встроенной памяти {0} завершилась с ошибкой.",
+    "Multiple pending native deliveries. Inspect the local journals before recovering":
+        "Ожидается несколько доставок во встроенную память. Перед восстановлением проверьте локальные журналы",
+    "Native receipt histories conflict: {0}": "Конфликт историй квитанций встроенной памяти ({0})",
+    "Unsafe transaction target": "Небезопасное назначение транзакции",
+    "Invalid pending transaction": "Недопустимая ожидающая транзакция",
+    "Invalid/duplicate transaction entry": "Недопустимая или повторяющаяся запись транзакции",
+    "Invalid transaction content encoding": "Недопустимая кодировка содержимого транзакции",
+    "Recovery refuses externally changed file: {0}":
+        "Восстановление отклонено из-за изменения файла {0} вне программы",
+    "Delivery transaction exceeds 8 MiB; local state may have changed since preflight":
+        "Транзакция доставки превышает 8 MiB. Локальное состояние могло измениться после предварительной проверки",
+    "Shared history is older than a native receipt. Wait for sync: {0}":
+        "Общая история старше квитанции встроенной памяти для {0}. Дождитесь синхронизации",
+    "Shared history conflicts with receipt: {0}": "Общая история конфликтует с квитанцией для {0}",
+    "Local managed note edited: {0}": "Локальная заметка под управлением программы была изменена ({0})",
+    "Cannot check the local Codex Git baseline for pending notes":
+        "Не удалось проверить локальное исходное состояние Git в Codex для ожидающих заметок",
+    "Invalid local native wake retry timestamp":
+        "Недопустимая отметка времени следующей локальной попытки запуска встроенной консолидации",
+    "Recover interrupted note delivery before native consolidation":
+        "Восстановите прерванную доставку заметок перед консолидацией встроенной памяти",
+    "Deferred native consolidation is disabled. Check features.memories in config.toml.":
+        "Отложенная консолидация встроенной памяти отключена. Проверьте features.memories в config.toml.",
+    "Invalid native consolidation deadline": "Недопустимый срок завершения консолидации встроенной памяти",
+    "start one read-only Codex service turn for native consolidation (uses recipient model quota and may include its global AGENTS.md)":
+        "запустить один служебный ход Codex в режиме чтения для консолидации встроенной памяти (расходует квоту модели получателя и может включать его глобальный AGENTS.md)",
+    "Delivery or native configuration changed. Retry on the next cycle":
+        "Доставка или настройки встроенной памяти изменились. Повторите в следующем цикле",
+    "Invalid MCP server configuration": "Недопустимая конфигурация сервера MCP",
+    "Cannot disable a custom MCP server for native startup":
+        "Не удалось отключить пользовательский сервер MCP при запуске обработки встроенной памяти",
+    "Codex app-server timed out during {0}": "Истекло время ожидания Codex app-server при выполнении {0}",
+    "Codex app-server disconnected during {0}": "Codex app-server отключился при выполнении {0}",
+    "Unexpected client request during native startup":
+        "Неожиданный запрос клиента при запуске обработки встроенной памяти",
+    "Codex refused {0}; check the local CLI and sign-in":
+        "Codex отклонил {0}. Проверьте локальный CLI и вход в аккаунт",
+    "Codex did not confirm the requested native startup settings":
+        "Codex не подтвердил запрошенные параметры запуска обработки встроенной памяти",
+    "Sign in to the receiving Codex profile to process pending notes":
+        "Войдите в профиль Codex получателя для обработки ожидающих заметок",
+    "Codex closed before native consolidation finished":
+        "Codex закрылся до завершения консолидации встроенной памяти",
+    "Native job database disappeared": "База заданий встроенной памяти исчезла",
+    "Native job failed; pending notes remain eligible for retry":
+        "Задание встроенной памяти завершилось с ошибкой. Ожидающие заметки можно обработать повторно",
+    "Native consolidation did not finish in time; check memories status":
+        "Консолидация встроенной памяти не завершилась вовремя. Проверьте memories status",
+    "Native profile or delivery changed during startup":
+        "Профиль встроенной памяти или доставка изменились во время запуска",
+    "A native service turn requires --apply": "Для служебного хода обработки встроенной памяти требуется --apply",
+    "Native consolidation deferred by the receiving account's memory quota threshold":
+        "Консолидация встроенной памяти отложена из-за недостатка квоты аккаунта получателя",
+    "Codex did not provide a read-only service thread": "Codex не открыл служебный чат в режиме чтения",
+    "The Codex service chat may still be visible": "Служебный чат Codex может оставаться видимым",
+    "Automatic memory queue unavailable: {0}": "Очередь автоматической памяти недоступна — {0}",
+    "Interrupted note delivery. Run memories notes consume --apply while Codex is idle to recover":
+        "Доставка заметок прервана. Для восстановления выполните memories notes consume --apply, когда Codex освободится",
+    "Native delivery blocked: {0}": "Доставка во встроенную память заблокирована — {0}",
+    "Previously delivered native notes are missing. Inspect memories status.":
+        "Ранее доставленные во встроенную память заметки отсутствуют. Проверьте memories status.",
+    "Cannot inspect deferred native consolidation: {0}":
+        "Не удалось проверить отложенную консолидацию встроенной памяти — {0}",
+    "Pending transaction: run memories notes consume --apply to recover first":
+        "Есть незавершённая транзакция. Сначала восстановите её командой memories notes consume --apply",
+    "Pending transaction changed. Retry recovery":
+        "Незавершённая транзакция изменилась. Повторите восстановление",
+    "Recovered interrupted delivery. Rerun consume to deliver new revisions":
+        "Прерванная доставка восстановлена. Повторите consume, чтобы доставить новые версии",
+    "Pending transaction appeared. Recover before retrying":
+        "Появилась незавершённая транзакция. Восстановите её перед повторной попыткой",
+    "Project and record ID must be lowercase portable slugs (1-64 characters)":
+        "Для проекта и ID записи используйте от 1 до 64 строчных латинских букв, цифр и одиночных дефисов между ними",
+    "Register an external prepared file, not generated/imported/tool-managed content":
+        "Зарегистрируйте готовый внешний файл. Сгенерированные, импортированные и управляемые инструментом файлы не подходят",
+    "Note body exceeds 256 KiB": "Размер текста заметки превышает 256 KiB",
+    "Note unchanged; no new revision": "Заметка не изменилась. Новая версия не создана",
+    "Logical record already belongs to another origin: {0}/{1}":
+        "Запись {0}/{1} уже принадлежит другому источнику",
+    "register note {0}/{1} origin={2} revision={3} digest={4}":
+        "зарегистрировать заметку {0}/{1} origin={2} revision={3} digest={4}",
+    "Refusing to overwrite published revision: {0}": "Перезапись опубликованной версии {0} запрещена",
+    "publish note {0}/{1} revision={2}": "опубликовать заметку {0}/{1} revision={2}",
+    "Only explicitly registered local-origin notes are published":
+        "Публикуются только явно зарегистрированные заметки из локального источника",
+    "Refusing unmanaged note target: {0}":
+        "Доставка по пути {0} отклонена, поскольку он не управляется программой",
+    "Even one note plus receipt history exceeds the 8 MiB transaction limit; delivery refused":
+        "Даже одна заметка с историей квитанций превышает предел транзакции в 8 MiB. Доставка отклонена",
+    "deliver note {0}/{1} revision={2} incorporation=unverified":
+        "доставить заметку {0}/{1} revision={2} incorporation=unverified",
+    "Delivery batch selected={0} remaining={1}": "Пакет доставки selected={0} remaining={1}",
+    "Repeat memories notes consume --apply to deliver the remaining notes":
+        "Повторите memories notes consume --apply для доставки остальных заметок",
+    "Native processing: memories daemon --native --apply checks pending deliveries when permitted by configuration, cooldown and quota. incorporation=unverified":
+        "Команда memories daemon --native --apply проверяет ожидающие доставки, если позволяют настройки, интервал между запусками и квота. incorporation=unverified",
+    "Memory notes operation refused: {0}": "Операция с заметками памяти отклонена — {0}",
+    "Keep the local collection queue outside Syncthing folders":
+        "Храните локальную очередь сбора вне папок Syncthing",
+    "Unexpected linked or non-regular automation database file":
+        "Вместо обычного файла базы автоматизации обнаружена ссылка или объект другого типа",
+    "Project setup requires --apply": "Для настройки проекта требуется --apply",
+    "Refusing to write during preview": "Запись в режиме предварительного просмотра запрещена",
+    "Unexpected automation database version": "Неожиданная версия базы автоматизации",
+    "Queue belongs to a different --shared-dir. Use its original exchange folder.":
+        "Очередь относится к другому --shared-dir. Используйте исходный каталог обмена.",
+    "Use a lowercase project or topic slug, 1-64 characters":
+        "Для идентификатора проекта или темы используйте от 1 до 64 строчных латинских букв, цифр и одиночных дефисов между ними",
+    "Missing or invalid event ID": "ID события отсутствует или недопустим",
+    "Project is not enabled": "Проект не подключён",
+    "disable {0} and remove its local queue, proposals, index and summaries; published history stays":
+        "отключить {0} и удалить локальную очередь, предложения, индекс и сводки проекта с сохранением опубликованной истории",
+    "Use a long Windows folder name on WSL": "В WSL используйте длинное имя каталога Windows",
+    "Specify an existing project directory, not a drive or home directory":
+        "Укажите существующий каталог проекта. Корень диска и домашний каталог недопустимы",
+    "Project and Codex/shared directories must not overlap":
+        "Каталог проекта не должен пересекаться с каталогами Codex или общего хранилища",
+    "Use at most 64 topics for capture only; 'unknown' is reserved":
+        "Указывайте до 64 тем и только для сбора. Имя unknown зарезервировано",
+    "enable project {0} at {1}; automatic topics={2}": "подключить проект {0} в {1} (автоматические темы={2})",
+    "Selected messages may go to the default Codex provider. Extraction ignores config.toml, including custom providers. Use #no-share to skip a turn.":
+        "Выбранные сообщения могут отправляться провайдеру Codex по умолчанию. При извлечении config.toml игнорируется, в том числе настройки других провайдеров. Чтобы пропустить ход, используйте #no-share.",
+    "Codex can include global AGENTS instructions. Use --model-home on daemon or extract with a separate signed-in profile to omit them.":
+        "Codex может включить глобальные инструкции AGENTS. Чтобы их исключить, укажите в --model-home команды daemon или extract другой профиль с выполненным входом.",
+    "Ambiguous project drive mapping": "Неоднозначное сопоставление дисков для проекта",
+    "Cannot verify the Windows project directory identity":
+        "Не удалось подтвердить идентичность каталога проекта Windows",
+    "Cannot verify project directory": "Не удалось проверить каталог проекта",
+    "Missing directory identity": "Не удалось определить идентификатор каталога",
+    "Project or root already enabled. Disable before changing capture scope.":
+        "Проект или его корневой каталог уже подключён. Отключите проект перед изменением области сбора.",
+    "Invalid capture policy": "Недопустимые правила сбора",
+    "Invalid project registration": "Недопустимая регистрация проекта",
+    "Ambiguous drive mapping": "Неоднозначное сопоставление дисков",
+    "Project creation did not preserve the requested policy":
+        "При создании проекта не удалось сохранить запрошенные правила",
+    "Unsupported control characters in memory command paths":
+        "Управляющие символы в путях команд работы с памятью не поддерживаются",
+    "Unsupported hooks.json shape: {0}": "Неподдерживаемая структура hooks.json ({0})",
+    "Invalid hooks entry for {0!r}: {1}": "Недопустимая запись хуков для {0!r} — {1}",
+    "Invalid hook group for {0}: {1}": "Недопустимая группа хуков для {0} — {1}",
+    "Invalid matcher for {0}: {1}": "Недопустимое поле matcher для {0} — {1}",
+    "Invalid timeout for {0}: {1}": "Недопустимое поле timeout для {0} — {1}",
+    "Invalid handlers for {0}: {1}": "Недопустимый список обработчиков hooks для {0} — {1}",
+    "Invalid hook handler for {0}: {1}": "Недопустимый обработчик хука для {0} — {1}",
+    "Invalid hook command for {0}: {1}": "Недопустимое поле command у хука для {0} — {1}",
+    "Managed Codex memory hook was edited or belongs to another setup: {0}":
+        "Управляемый хук памяти Codex был изменён или относится к другой установке ({0})",
+    "Invalid hooks entry for {0}": "Недопустимая запись хуков для {0}",
+    "Install the hook script and Python outside the shared folder":
+        "Установите скрипт хука и Python вне общего каталога",
+    "Codex memory hooks already {0}: {1}": "Состояние хуков памяти Codex уже соответствует запросу ({0}, {1})",
+    "{0} Codex memory hooks in {1}": "выполнить действие {0} для хуков памяти Codex в {1}",
+    "hooks.json changed during installation. Review it before retrying.":
+        "Файл hooks.json изменился во время установки. Проверьте его перед повторной попыткой.",
+    "Backed up hooks configuration: {0}": "Создана резервная копия конфигурации хуков ({0})",
+    "Memory inference response exceeds the size limit":
+        "Ответ модели при обработке памяти превышает допустимый размер",
+    "Duplicate JSON property": "Повторяющееся свойство JSON",
+    "Memory inference returned invalid JSON": "Модель памяти вернула некорректный JSON",
+    "Memory inference response must be a JSON object": "Ответ модели памяти должен быть объектом JSON",
+    "Memory extraction response exceeds the size limit":
+        "Ответ при извлечении памяти превышает допустимый размер",
+    "Memory extraction returned invalid JSON": "При извлечении памяти получен некорректный JSON",
+    "Memory extraction returned an invalid response object":
+        "При извлечении памяти получен некорректный объект ответа",
+    "Memory extraction must return up to {0} candidates":
+        "Извлечение памяти должно вернуть не более {0} кандидатов",
+    "Memory extraction returned invalid candidate fields":
+        "При извлечении памяти получены некорректные поля кандидата",
+    "Memory extraction returned an invalid candidate category":
+        "При извлечении памяти получена недопустимая категория кандидата",
+    "Memory extraction returned a topic outside the project vocabulary":
+        "При извлечении памяти получена тема вне словаря проекта",
+    "Memory extraction returned an empty, long or unsafe fact":
+        "При извлечении памяти получен пустой, слишком длинный или небезопасный факт",
+    "Memory extraction returned missing or invalid user evidence":
+        "При извлечении памяти отсутствует или некорректно указано подтверждение из сообщения пользователя",
+    "Memory extraction needs a Codex CLI executable installed on an absolute PATH outside the project":
+        "Для извлечения памяти укажите в PATH абсолютный путь к каталогу с исполняемым файлом Codex CLI вне проекта",
+    "Memory extraction needs an absolute temporary directory":
+        "Для извлечения памяти нужен абсолютный путь к временному каталогу",
+    "Set the temporary directory outside the project, Codex home and shared storage":
+        "Укажите временный каталог вне проекта, домашнего каталога Codex и общего хранилища",
+    "Use a private temporary directory within the Windows user profile":
+        "Используйте закрытый временный каталог внутри профиля пользователя Windows",
+    "Memory extraction needs a temporary directory outside Git and Syncthing folders":
+        "Для извлечения памяти нужен временный каталог вне папок Git и Syncthing",
+    "Memory inference requires --apply": "Для запуска модели памяти требуется --apply",
+    "Unknown memory inference stage": "Неизвестный этап обработки памяти моделью",
+    "Memory inference input must be a non-empty JSON object":
+        "Входные данные модели памяти должны быть непустым объектом JSON",
+    "Memory inference schema or prompt is invalid": "Некорректная схема или инструкция для модели памяти",
+    "Memory extraction input has invalid evidence fields":
+        "Некорректные поля подтверждения во входных данных для извлечения памяти",
+    "Memory inference input must be valid UTF-8":
+        "Входные данные модели памяти должны быть в корректной кодировке UTF-8",
+    "Memory inference input is not valid JSON data": "Входные данные модели памяти не являются корректным JSON",
+    "Memory inference input exceeds the size limit": "Входные данные модели памяти превышают допустимый размер",
+    "Choose a separate local --model-home outside project and shared roots, without AGENTS files":
+        "Выберите отдельный локальный каталог --model-home вне корней проекта и общего хранилища, без файлов AGENTS",
+    "Memory inference failed. Check Codex CLI compatibility, configured authentication and quotas":
+        "Ошибка при обработке памяти моделью. Проверьте совместимость Codex CLI, настройки аутентификации и квоты",
+    "Codex did not produce a regular memory response file": "Codex не создал обычный файл ответа для памяти",
+    "Memory inference timed out": "Истекло время ожидания ответа модели памяти",
+    "Memory inference could not start or use private temporary storage":
+        "Не удалось запустить модель памяти или использовать закрытое временное хранилище",
+    "A complete turn exceeds the extraction limit": "Полный ход диалога превышает лимит извлечения",
+    "extract from {0} eligible local session(s)": "извлечь данные из подходящих локальных сеансов ({0})",
+    "Skipped extraction for a read-only batch ({0} turns)":
+        "Извлечение пропущено для пакета запросов только на чтение ({0} ходов)",
+    "Memory extraction database unavailable": "База данных извлечения памяти недоступна",
+    "Extraction failed for {0}; retry in {1} minutes: {2}":
+        "Не удалось извлечь память для {0}. Повтор через {1} мин. Причина — {2}",
+    "--topic requires --approve": "Для --topic требуется --approve",
+    "Unknown candidate. List candidates with memories review.":
+        "Неизвестный кандидат. Список доступен через memories review.",
+    "discard local candidate {0}": "отклонить локальное предложение {0}",
+    "Choose a stable --topic for this candidate": "Выберите стабильный --topic для этого кандидата",
+    "Use memories forget to suppress this topic locally, then reject the proposal":
+        "Выполните memories forget, чтобы скрыть эту тему локально, затем отклоните предложение",
+    "Topic is locally suppressed": "Тема скрыта локально",
+    "approve {0}/{1} for next sync: {2}": "одобрить {0}/{1} к следующей синхронизации — {2}",
+    "Use between 1 and {0} distinct topic IDs": "Укажите от 1 до {0} уникальных идентификаторов тем",
+    "Use only safe topic IDs from the project catalog":
+        "Используйте только безопасные идентификаторы тем из каталога проекта",
+    "Use a short, non-private alternative search phrase (up to 160 characters)":
+        "Укажите короткую альтернативную поисковую фразу без личных данных (до 160 символов)",
+    "{0} {1}/{2}; shared revisions and native memory remain unchanged":
+        "{0} {1}/{2}. Общие ревизии и встроенная память сохранятся без изменений",
+    "Capture projects configured with incomplete memory hooks. Check memories hooks install.":
+        "Для проектов со сбором памяти настроены не все хуки. Проверьте memories hooks install.",
+    "Missing or changed history for {0}/{1}; keeping previous index":
+        "История {0}/{1} отсутствует или изменилась. Прежний индекс сохранён",
+    "Invalid local publication journal": "Некорректный локальный журнал публикаций",
+    "Shared publication conflicts with the local journal": "Общая публикация конфликтует с локальным журналом",
+    "recover local mirror of previously published revision":
+        "восстановить локальную копию ранее опубликованной ревизии",
+    "Return {0}/{1} to review: {2}": "Вернуть {0}/{1} на проверку — {2}",
+    "publish approved note {0}/{1} revision={2}": "опубликовать одобренную заметку {0}/{1} revision={2}",
+    "No projects enabled for memory exchange": "Нет проектов с включённым обменом памятью",
+    "Interrupted native delivery. Recover with memories notes consume --apply first":
+        "Доставка во встроенную память прервана. Сначала восстановите её через memories notes consume --apply",
+    "Two origins claim record {0}. Keeping its previous index; reconcile the owners.":
+        "На запись {0} претендуют два источника. Прежний индекс сохранён. Устраните конфликт владельцев.",
+    "Shared history missing or conflicting with native receipt: {0}":
+        "Общая история отсутствует или расходится с квитанцией о доставке во встроенную память — {0}",
+    "index {0} published note(s) for enabled projects":
+        "проиндексировать опубликованные заметки для включённых проектов ({0})",
+    "Native delivery deferred while Codex is consolidating":
+        "Доставка во встроенную память отложена до завершения консолидации в Codex",
+    "Memory subscriptions are no longer available": "Подписки на обмен памятью больше недоступны",
+    "Indexed notes or permissions changed. Repeat sync.":
+        "Индексированные заметки или разрешения изменились. Повторите синхронизацию.",
+    "enable local semantic consolidation for {0}": "включить локальную смысловую консолидацию для {0}",
+    "The default Codex provider may process published notes, including notes from other devices. Use --no-consolidation when enabling capture to opt out.":
+        "Провайдер Codex по умолчанию может обрабатывать опубликованные заметки, в том числе с других устройств. Для отказа укажите --no-consolidation при включении сбора.",
+    "disable consolidation for {0} and clear its derived summaries; keep source notes":
+        "отключить консолидацию для {0} и удалить созданные ею сводки, сохранив исходные заметки",
+    "Invalid consolidation result or incomplete source coverage":
+        "Результат консолидации некорректен или охватывает не все источники",
+    "Invalid consolidation group fields": "Некорректные поля группы консолидации",
+    "Invalid consolidation relation or group size": "Недопустимый тип связи или размер группы консолидации",
+    "Unsafe or invalid consolidation summary": "Небезопасная или некорректная сводка консолидации",
+    "Only complementary sources can have a generated summary":
+        "Сводку можно создать только для дополняющих друг друга источников",
+    "Consolidation repeated or invented a source": "При консолидации источник был продублирован или выдуман",
+    "Consolidation omitted sources": "При консолидации пропущены источники",
+    "Consolidation is off. Use memories project consolidation {0} on --apply to opt in":
+        "Консолидация отключена. Чтобы включить её, выполните memories project consolidation {0} on --apply",
+    "consolidate {0}: {1} pending of {2} eligible batch(es)":
+        "консолидировать {0} ({1} из {2} подходящих пакетов ожидают обработки)",
+    "Consolidation failed for {0}; sources remain searchable. Retry in {1} minutes: {2}":
+        "Не удалось выполнить консолидацию для {0}. Поиск по источникам по-прежнему доступен. Повтор через {1} мин. Причина — {2}",
+    "Discarded stale consolidation for {0}; sources or permissions changed":
+        "Устаревший результат консолидации для {0} отброшен, так как источники или разрешения изменились",
+    "consolidated {0} sources={1} groups={2} conflicts={3}":
+        "Консолидация завершена для {0} sources={1} groups={2} conflicts={3}",
+    "Daemon presence unavailable: {0}": "Не удалось определить состояние фонового процесса — {0}",
+    "No enabled projects to extract from": "Нет включённых проектов для извлечения памяти",
+    "Memory extraction unavailable: {0}": "Извлечение памяти недоступно — {0}",
+    "Memory exchange paused: {0}": "Обмен памятью приостановлен — {0}",
+    "Enable the project and its consolidation policy first":
+        "Сначала включите проект и разрешите для него консолидацию",
+    "No projects enabled for consolidation": "Нет проектов с включённой консолидацией",
+    "Memory consolidation unavailable: {0}": "Консолидация памяти недоступна — {0}",
+    "Native consolidation deferred: {0}": "Встроенная консолидация отложена — {0}",
+    "--batch-mode requires --import-archive": "Для --batch-mode требуется --import-archive",
+    "Review and trust these hooks in Codex. Capture also requires memories project enable.":
+        "Проверьте эти хуки и отметьте их как доверенные в Codex. Для сбора памяти также требуется memories project enable.",
+    "--project requires --from-archive for review": "Для --project при проверке требуется --from-archive",
+    "--select requires --project and cannot be combined with --all or --raw":
+        "Для --select требуется --project. Этот параметр нельзя сочетать с --all или --raw",
+    "--ids and --related require --project and cannot be combined with --all":
+        "Для --ids и --related требуется --project. Нельзя сочетать их с --all",
+    "--summary requires --archive": "Для --summary требуется --archive",
+    "--no-native-wake requires --native": "Для --no-native-wake требуется --native",
+    "Use idle-seconds in [0, 86399] and interval in [1, 86400]":
+        "Укажите idle-seconds в диапазоне [0, 86399] и interval в диапазоне [1, 86400]",
+    "Automatic memory operation refused: {0}": "Автоматическая операция с памятью отклонена — {0}",
+    "Refusing a linked, multiply linked or special file in memory: {0}":
+        "Файл памяти отклонён, так как это ссылка, специальный файл или файл с несколькими жёсткими ссылками — {0}",
+    "Expected a real memory directory: {0}": "Ожидался обычный каталог памяти — {0}",
+    "Nested link or Syncthing root in memory: {0}": "Вложенная ссылка или корень Syncthing в памяти — {0}",
+    "Memory changed during inspection: {0}": "Память изменилась во время проверки — {0}",
+    "Memory directory changed during inspection: {0}": "Каталог памяти изменился во время проверки — {0}",
+    "Unknown or broken memories link. Expected a direct link to --shared-dir/memories":
+        "Неизвестная или нерабочая ссылка memories. Ожидалась прямая ссылка на --shared-dir/memories",
+    "Refusing an indirect link to the legacy memory folder":
+        "Косвенная ссылка на каталог памяти прежнего формата отклонена",
+    "Local memories path is not a directory": "Локальный путь memories не является каталогом",
+    "No recognizable memory files or source notes. Refusing to activate an empty memory tree":
+        "Не найдены распознаваемые файлы памяти или исходные заметки. Пустое дерево памяти не будет активировано",
+    "Resolve Syncthing conflicts in the selected memory tree before migration":
+        "Перед миграцией устраните конфликты Syncthing в выбранном дереве памяти",
+    "Git lock in the selected memory tree. Wait for the writer to finish":
+        "Выбранное дерево памяти заблокировано Git. Дождитесь завершения записи",
+    "Source changed while opening a file for migration": "Источник изменился при открытии файла для миграции",
+    "Copied memory file failed verification: {0}": "Скопированный файл памяти не прошёл проверку — {0}",
+    "Memory changed during copying. No layout changes were made":
+        "Память изменилась при копировании. Структура каталогов не изменилась",
+    "Selected memory would invalidate a native delivery receipt. Reconcile the note first":
+        "Выбранная память сделает недействительной квитанцию о доставке во встроенную память. Сначала устраните расхождение в заметке",
+    "Recover pending native delivery or publication before migration":
+        "Перед миграцией восстановите незавершённую доставку во встроенную память или публикацию",
+    "External Git storage is unsupported in {0}": "Внешнее хранилище Git не поддерживается в {0}",
+    "The legacy memory contains a Git hook. Inspect it before migration":
+        "В памяти прежнего формата есть хук Git. Проверьте его перед миграцией",
+    "Oversized legacy Git configuration": "Конфигурация Git в памяти прежнего формата слишком велика",
+    "Nonstandard Git configuration in legacy memory. Inspect it before migration":
+        "В памяти прежнего формата обнаружена нестандартная конфигурация Git. Проверьте её перед миграцией",
+    "Legacy snapshot manifest is not valid JSON": "Манифест снимка прежнего формата содержит некорректный JSON",
+    "Invalid or empty v1 legacy snapshot manifest": "Манифест снимка прежнего формата v1 некорректен или пуст",
+    "Legacy snapshot manifest lacks source or creation time":
+        "В манифесте снимка прежнего формата нет источника или времени создания",
+    "Legacy snapshot manifest has unsafe or duplicate paths":
+        "В манифесте снимка прежнего формата есть небезопасные или повторяющиеся пути",
+    "Legacy snapshot manifest has an invalid size or digest":
+        "В манифесте снимка прежнего формата неверный размер или контрольная сумма",
+    "Legacy snapshot file set differs from manifest (missing={0}, extra={1})":
+        "Набор файлов снимка прежнего формата отличается от манифеста (missing={0}, extra={1})",
+    "Legacy snapshot contains conflict files": "В снимке прежнего формата есть конфликтные файлы",
+    "Legacy snapshot integrity mismatch (size={0}, SHA-256={1}){2}":
+        "Нарушена целостность снимка прежнего формата (size={0}, SHA-256={1}){2}",
+    "Could not determine local memory role from the Codex config":
+        "Не удалось определить роль локальной памяти по конфигурации Codex",
+    "Writer marker fields are invalid": "Некорректные поля маркера записи",
+    "Writer marker expiration is missing a time zone": "В сроке действия маркера записи отсутствует часовой пояс",
+    "Legacy writer marker state={0} (advisory only)": "Маркер записи прежнего формата state={0} (справочно)",
+    "Could not verify the legacy writer marker": "Не удалось проверить маркер записи прежнего формата",
+    "Source notes vs {0}: active-only={1}, candidate-only={2}, changed={3}":
+        "Сравнение исходных заметок с {0} (active-only={1}, candidate-only={2}, changed={3})",
+    "Verified legacy snapshot {0}": "Снимок прежнего формата {0} проверен",
+    "Snapshot {0} matches the published current manifest":
+        "Снимок {0} соответствует опубликованному манифесту current",
+    "Legacy snapshot {0} is unusable. {1}": "Снимок прежнего формата {0} непригоден. {1}",
+    "Published legacy current snapshot is absent": "Опубликованный снимок прежнего формата current отсутствует",
+    "Legacy snapshot directory is unavailable. {0}": "Каталог снимка прежнего формата недоступен. {0}",
+    "Could not compare the separate legacy shared memory. {0}":
+        "Не удалось сравнить отдельную общую память прежнего формата. {0}",
+    "Legacy fact source must be a regular unlinked file":
+        "Источник фактов из памяти прежнего формата должен быть обычным файлом без ссылок",
+    "Legacy fact source has an invalid inventory digest":
+        "Некорректная контрольная сумма в описи источника фактов из памяти прежнего формата",
+    "Legacy fact source changed after verification":
+        "Источник фактов из памяти прежнего формата изменился после проверки",
+    "select legacy facts with gpt-6-luna (low), excerpts={0}":
+        "отобрать факты из памяти прежнего формата через gpt-6-luna (low), excerpts={0}",
+    "Legacy model selection did not run": "Отбор моделью фактов из памяти прежнего формата не запускался",
+    "Invalid legacy fact selection": "Некорректный результат отбора фактов из памяти прежнего формата",
+    "Legacy fact selection must use provided evidence and a valid category":
+        "При отборе фактов из памяти прежнего формата нужны предоставленные подтверждения и допустимая категория",
+    "consider legacy summary files for one model request on apply":
+        "при применении передать файлы сводок прежнего формата модели одним запросом",
+    "Invalid legacy fact candidate": "Некорректный кандидат из памяти прежнего формата",
+    "The requested project is already assigned to another directory":
+        "Указанный проект уже привязан к другому каталогу",
+    "Migration preserves an existing project's capture and consolidation settings":
+        "Миграция сохраняет настройки сбора и консолидации существующего проекта",
+    "Keep existing permissions for {0}": "Сохранить действующие разрешения для {0}",
+    "A new project needs --project NAME --root PATH. The default is receive-only":
+        "Для нового проекта укажите --project NAME --root PATH. По умолчанию разрешён только приём",
+    "New project will be receive-only. No capture or model permission is granted":
+        "Для нового проекта будет разрешён только приём. Разрешения на сбор и работу модели не выдаются",
+    "Future daemon runs may send approved project notes, including peer notes, to Terra":
+        "При следующих запусках фоновый процесс может отправить в Terra одобренные заметки проекта, включая заметки с других устройств",
+    "Target project permissions changed. Repeat the migration preview":
+        "Разрешения целевого проекта изменились. Повторите предварительный просмотр миграции",
+    "Project was registered concurrently. Repeat the migration preview":
+        "Проект зарегистрирован другим процессом. Повторите предварительный просмотр миграции",
+    "Migration review queue failed verification":
+        "Не удалось подтвердить целостность очереди предложений миграции",
+    "Local queue is missing. Cannot verify the migration rollback":
+        "Локальная очередь отсутствует. Проверить возможность отката миграции не удалось",
+    "Imported proposals have been reviewed or changed. Rollback would affect later work":
+        "Импортированные предложения уже проверены или изменены. Откат затронет последующую работу",
+    "Migrated project has new activity or permissions. Automatic rollback refused":
+        "После миграции была новая активность или изменились разрешения проекта. Автоматический откат отклонён",
+    "Migration backups must stay outside Syncthing": "Храните резервные копии миграции вне Syncthing",
+    "Memory migration interrupted. Run memories migrate --rollback --apply first":
+        "Миграция памяти прервана. Сначала выполните memories migrate --rollback --apply",
+    "Migration state belongs to another profile or is invalid":
+        "Состояние миграции относится к другому профилю или некорректно",
+    "Invalid migration reference": "Некорректная ссылка на миграцию",
+    "Invalid migration receipt. Keep the independent backup for recovery":
+        "Некорректная квитанция миграции. Сохраните независимую резервную копию для восстановления",
+    "Invalid exchange receipt": "Некорректная квитанция обмена",
+    "Refusing to replace an unexpected path: {0}": "Замена непредвиденного пути отклонена — {0}",
+    "Original memory object was replaced. Automatic rollback refused":
+        "Исходный объект памяти был заменён. Автоматический откат отклонён",
+    "The parked memory link changed. Refusing to reconnect it":
+        "Отложенная ссылка на память изменилась. Повторное подключение отклонено",
+    "The shared target changed. Keep using the independent local backup":
+        "Общий целевой каталог изменился. Продолжайте использовать независимую локальную резервную копию",
+    "Original memory changed. Automatic rollback refused":
+        "Исходная память изменилась. Автоматический откат отклонён",
+    "Independent memory backup failed SHA-256 verification":
+        "Независимая резервная копия памяти не прошла проверку SHA-256",
+    "Unexpected parked directory in a new profile": "В новом профиле обнаружен непредвиденный отложенный каталог",
+    "Original memory path unavailable. Use the verified backup for recovery":
+        "Исходный путь памяти недоступен. Для восстановления используйте проверенную резервную копию",
+    "Local memory changed since migration. Automatic rollback would hide newer data":
+        "Локальная память изменилась после миграции. Автоматический откат скрыл бы более новые данные",
+    "An unexpected rollback destination already exists":
+        "По целевому пути отката уже существует непредвиденный объект",
+    "The installed memory directory disappeared. Inspect the backup before recovery":
+        "Установленный каталог памяти исчез. Проверьте резервную копию перед восстановлением",
+    "A late edit survived interrupted rollback. Preserve and inspect {0}":
+        "Изменение, внесённое перед прерыванием отката, сохранилось. Сохраните и проверьте {0}",
+    "Legacy link lost its target during migration. Recovering a local directory from verified backup":
+        "Во время миграции ссылка прежнего формата потеряла цель. Локальный каталог восстанавливается из проверенной резервной копии",
+    "roll back migration {0} phase={1} path_changes={2} proposals={3}":
+        "откатить миграцию {0} phase={1} path_changes={2} proposals={3}",
+    "Recovery copy failed verification": "Копия для восстановления не прошла проверку",
+    "Memory changed while rolling back. Preserving the new edits in active memory":
+        "Память изменилась во время отката. Новые правки сохраняются в активной памяти",
+    "Restored local directory failed backup verification":
+        "Восстановленный локальный каталог не прошёл сверку с резервной копией",
+    "Unexpected memory path after rollback": "После отката обнаружен непредвиденный путь памяти",
+    "{0} {1}. Independent files retained in {2}": "{0} {1}. Независимые файлы сохранены в {2}",
+    "Invalid archive source in migration receipt": "Некорректный источник архива в квитанции миграции",
+    "Migration archive or source file exceeds its size limit":
+        "Архив миграции или исходный файл превышает допустимый размер",
+    "Migration archive or source file changed while reading":
+        "Архив миграции или исходный файл изменился во время чтения",
+    "Invalid migration ZIP": "Некорректный ZIP-архив миграции",
+    "Migration ZIP64 archives are unsupported": "Архивы миграции в формате ZIP64 не поддерживаются",
+    "Truncated migration ZIP": "ZIP-архив миграции обрезан",
+    "Invalid or oversized migration ZIP directory": "Каталог ZIP-архива миграции некорректен или слишком велик",
+    "Migration ZIP entry count differs from its directory":
+        "Число записей в ZIP-архиве миграции расходится с его каталогом",
+    "Invalid or unreadable migration ZIP": "ZIP-архив миграции некорректен или недоступен для чтения",
+    "Migration ZIP contains an unsafe or unsupported entry":
+        "В ZIP-архиве миграции есть небезопасная или неподдерживаемая запись",
+    "Migration ZIP uncompressed size exceeds its limit":
+        "Размер ZIP-архива миграции после распаковки превышает лимит",
+    "Migration ZIP entry is missing its parent directory":
+        "Для записи в ZIP-архиве миграции отсутствует родительский каталог",
+    "Truncated migration ZIP entry": "Запись в ZIP-архиве миграции обрезана",
+    "Migration ZIP entry exceeded its declared size": "Запись в ZIP-архиве миграции превышает заявленный размер",
+    "Invalid memory tree digest in migration receipt":
+        "Некорректная контрольная сумма дерева памяти в квитанции миграции",
+    "Migration ZIP contents differ from the verified migration receipt":
+        "Содержимое ZIP-архива миграции не соответствует проверенной квитанции миграции",
+    "Requested file is outside the verified migration ZIP":
+        "Запрошенный файл находится вне проверенного ZIP-архива миграции",
+    "Migration ZIP inventory changed after verification": "Опись ZIP-архива миграции изменилась после проверки",
+    "Migration ZIP entry exceeds the import size limit":
+        "Запись в ZIP-архиве миграции превышает допустимый размер для импорта",
+    "Migration ZIP entry changed after verification": "Запись в ZIP-архиве миграции изменилась после проверки",
+    "Migration ZIP already exists": "ZIP-архив миграции уже существует",
+    "Memory tree contains too many entries to archive": "В дереве памяти слишком много записей для архивации",
+    "Unsafe directory name in staged memory": "Небезопасное имя каталога в подготовленной памяти",
+    "Unsafe file name in staged memory": "Небезопасное имя файла в подготовленной памяти",
+    "Staged memory changed while creating the archive":
+        "Подготовленная память изменилась во время создания архива",
+    "Staged memory directory changed while creating the archive":
+        "Подготовленный каталог памяти изменился во время создания архива",
+    "No supported knowledge sources in the migration archive":
+        "В архиве миграции нет поддерживаемых источников знаний",
+    "A migration source is not UTF-8. Import was not marked complete":
+        "Один из источников миграции не в кодировке UTF-8. Импорт не отмечен как завершённый",
+    "Invalid number or structure of imported draft facts":
+        "Некорректное число или структура импортированных черновиков фактов",
+    "Invalid fields for an archived fact": "Некорректные поля архивного факта",
+    "Model supplied an unknown or mixed archive reference":
+        "Модель вернула неизвестную или составную ссылку на архив",
+    "Model returned unsafe archive fact text": "Модель вернула небезопасный текст архивного факта",
+    "Unsafe archive consolidation summary": "Небезопасная сводка консолидации архива",
+    "Archive import requires a completed migration. Check memories migrate first":
+        "Для импорта архива нужно завершить миграцию. Сначала проверьте memories migrate",
+    "Keep the migration archive private and outside Syncthing":
+        "Храните архив миграции в закрытом каталоге вне Syncthing",
+    "No original publication matches the migration receipt. No archive was created":
+        "Исходная публикация, соответствующая квитанции миграции, не найдена. Архив не создан",
+    "Use --rebuild-archive alone, optionally with --apply":
+        "Используйте --rebuild-archive отдельно, при необходимости добавив --apply",
+    "Migration archive already verified. No changes": "Архив миграции уже проверен. Изменений нет",
+    "The original migration backup has changed. No archive was created":
+        "Исходная резервная копия миграции изменилась. Архив не создан",
+    "No matching original backup. Keep the migration receipt and backup":
+        "Подходящая исходная резервная копия отсутствует. Сохраните квитанцию миграции и резервную копию",
+    "rebuild verified ZIP source={0} from={1} files={2} without switching native memory":
+        "восстановить проверенный ZIP без переключения встроенной памяти source={0} from={1} files={2}",
+    "Migration changed during archive recovery. Repeat the preview":
+        "Состояние миграции изменилось при восстановлении архива. Повторите предварительный просмотр",
+    "Reconstructed memory differs from the migration receipt":
+        "Восстановленная память отличается от данных в квитанции миграции",
+    "Recovered verified local archive. Preview memories migrate --import-archive next":
+        "Проверенный локальный архив восстановлен. Далее выполните предварительный просмотр через memories migrate --import-archive",
+    "Missing migration ZIP. Preview memories migrate --rebuild-archive to verify the original sources":
+        "ZIP-архив миграции отсутствует. Запустите предварительный просмотр через memories migrate --rebuild-archive для проверки исходных данных",
+    "Keep the archive import private and outside Syncthing":
+        "Храните данные импорта архива в закрытом каталоге вне Syncthing",
+    "Archive import record is too large": "Запись импорта архива слишком велика",
+    "Duplicate field in an archive import record": "Повторяющееся поле в записи импорта архива",
+    "Expected a JSON object in an archive import record": "В записи импорта архива ожидался объект JSON",
+    "Archive response does not match the requested batch and model settings":
+        "Ответ по архиву не соответствует запрошенному пакету и настройкам модели",
+    "Unknown archive batch path": "Неизвестный путь к пакету архива",
+    "Archive tasks must stay local": "Задания по обработке архива должны храниться локально",
+    "Archive response cache failed verification": "Кэш ответов по архиву не прошёл проверку",
+    "Processing archive evidence requires --apply": "Для обработки подтверждений из архива требуется --apply",
+    "Too many memory model batches for this import":
+        "Слишком много пакетов для обработки этого импорта моделью памяти",
+    "Archive batch request changed. Inspect the local working files":
+        "Запрос для пакета архива изменился. Проверьте локальные рабочие файлы",
+    "Choose --use-model or --batch-mode to apply archive import":
+        "Для выполнения импорта архива выберите --use-model или --batch-mode",
+    "archive {0} {1}/{2} using {3} ({4})": "обработать архив {0} {1}/{2} через {3} ({4})",
+    "Archive model request did not run": "Запрос к модели для обработки архива не выполнялся",
+    "Archive {0} batch {1} did not pass validation. {2}": "Пакет {1} архива {0} не прошёл проверку. {2}",
+    "Archive import pending: {0} completed={1} pending={2}. Use the private requests and responses directories under {3}, then repeat --batch-mode --apply":
+        "Ожидается завершение импорта архива {0} (completed={1} pending={2}). Используйте закрытые каталоги requests и responses внутри {3}, затем повторите --batch-mode --apply",
+    "Invalid private archive index or source digest":
+        "Некорректный закрытый индекс архива или контрольная сумма источника",
+    "Malformed private archive index": "Нарушен формат закрытого индекса архива",
+    "Private archive index belongs to another migration": "Закрытый индекс архива относится к другой миграции",
+    "Invalid or repeated archive source": "Некорректный или повторяющийся источник архива",
+    "Invalid archive draft": "Некорректный архивный черновик",
+    "Invalid archive evidence reference": "Некорректная ссылка на подтверждение из архива",
+    "Inconsistent archive document coverage": "Несогласованные данные об охвате документов архива",
+    "Invalid archive group membership": "Некорректный состав группы архива",
+    "Invalid archive group": "Некорректная группа архива",
+    "Inconsistent private archive totals": "Расходятся итоговые показатели закрытого архива",
+    "Private import index exceeds the safe size limit": "Закрытый индекс импорта превышает безопасный размер",
+    "Migration changed during import. Verified batch results are retained":
+        "Состояние миграции изменилось при импорте. Проверенные результаты пакетов сохранены",
+    "Private review file changed. Preserve it before retrying":
+        "Закрытый файл проверки изменился. Сохраните его перед повторной попыткой",
+    "Private memory index failed verification": "Закрытый индекс памяти не прошёл проверку",
+    "--import-archive operates on the latest migration only. Omit project and layout options":
+        "--import-archive работает только с последней миграцией. Опустите параметры проекта и структуры каталогов",
+    "Use --model-home only with --use-model. Use --batch-mode separately":
+        "Используйте --model-home только с --use-model. Указывайте --batch-mode отдельно",
+    "Archive import already complete. No model calls or changes":
+        "Импорт архива уже завершён. Запросов к модели и изменений нет",
+    "Choose --use-model for Codex CLI or --batch-mode for local JSON exchange":
+        "Выберите --use-model для Codex CLI или --batch-mode для локального обмена JSON",
+    "Archive import is private and review-only. Native memory and shared folders are untouched":
+        "Архив импортируется в закрытый каталог только для проверки. Встроенная память и общие папки сохраняются без изменений",
+    "Keep filtered JSON requests and responses private. Batch mode does not call a model":
+        "Храните отфильтрованные запросы и ответы JSON в закрытом каталоге. В пакетном режиме вызовов модели нет",
+    "On --use-model --apply, Luna receives filtered passages across projects and Terra receives draft facts for each context. Codex CLI uses its default provider":
+        "С --use-model --apply Luna получает отфильтрованные фрагменты из разных проектов, а Terra — черновики фактов для каждого контекста. Codex CLI использует провайдера по умолчанию",
+    "No eligible archive excerpts. No requests were made":
+        "Подходящих фрагментов архива нет. Запросы не отправлялись",
+    "Verified private review: {0}. Use memories search --archive":
+        "Проверенные материалы для закрытой проверки сохранены в {0}. Используйте memories search --archive",
+    "Choose one verified summary basename including .md, without a path":
+        "Выберите имя одного проверенного файла сводки с расширением .md, без пути",
+    "Private archive import is incomplete. Run memories migrate --import-archive":
+        "Закрытый импорт архива не завершён. Выполните memories migrate --import-archive",
+    "Use a complete original archive fact ID": "Укажите полный исходный идентификатор архивного факта",
+    "Use at least one search term of three or more characters":
+        "Укажите хотя бы один поисковый термин длиной не менее трёх символов",
+    "Use review --from-archive ID --project NAME for one unapproved draft":
+        "Используйте review --from-archive ID --project NAME для одного неодобренного черновика",
+    "No eligible verified draft. Check the source and use an original safe fact ID":
+        "Подходящий проверенный черновик не найден. Проверьте источник и укажите безопасный исходный идентификатор факта",
+    "This source has competing evidence. Review the conflict before preparing a separate note":
+        "В этом источнике есть противоречащие друг другу подтверждения. Разберите конфликт перед подготовкой отдельной заметки",
+    "Enable a local project before queueing an archive draft":
+        "Включите локальный проект, прежде чем ставить архивный черновик в очередь",
+    "queue one archive draft in {0} for manual review only":
+        "поставить один архивный черновик в очередь {0} только для ручной проверки",
+    "Queued for review={0}. No publication": "На проверку добавлено предложений — {0}. Публикации не было",
+    "memory index exceeds the inspection limit": "индекс памяти превышает лимит проверки",
+    "memory index changed during inspection": "индекс памяти изменился во время проверки",
+    "memory index is not valid UTF-8": "индекс памяти не в корректной кодировке UTF-8",
+    "too many rollout references in memory index": "в индексе памяти слишком много ссылок на журналы сеансов",
+    "rollout summary directory is not a regular directory":
+        "каталог сводок сеансов не является обычным каталогом",
+    "Legacy memory references: cited={0} present={1} missing={2} available_in_archive={3}":
+        "Ссылки в памяти прежнего формата (cited={0} present={1} missing={2} available_in_archive={3})",
+    "Use memories search --archive --summary FILENAME.md for the archived references":
+        "Используйте memories search --archive --summary FILENAME.md для просмотра архивных материалов по ссылкам",
+    "Some linked rollout summaries exist in the verified migration archive. Preview memories migrate --import-archive to import knowledge privately.":
+        "Некоторые сводки сеансов по ссылкам есть в проверенном архиве миграции. Для закрытого импорта знаний выполните предварительный просмотр через memories migrate --import-archive.",
+    "Some rollout summaries cited by MEMORY.md are absent locally and from the migration archive.":
+        "Некоторые сводки сеансов, на которые ссылается MEMORY.md, отсутствуют как локально, так и в архиве миграции.",
+    "Could not inspect archived rollout summaries: {0}": "Не удалось проверить архивные сводки сеансов — {0}",
+    "Use a nonempty --project name": "Укажите непустое имя для --project",
+    "Project setup and --use-model require --project NAME":
+        "Для настройки проекта и --use-model требуется --project NAME",
+    "--model-home requires --use-model": "Для --model-home требуется --use-model",
+    "--rollback cannot be combined with migration choices": "--rollback нельзя сочетать с параметрами миграции",
+    "--source must be active, current, or a verified snapshot ID from the preview":
+        "Для --source укажите active, current или идентификатор проверенного снимка из предварительного просмотра",
+    "Unsafe source-note path: {0}": "Небезопасный путь к исходной заметке — {0}",
+    "Conflicting source-note path: {0}": "Конфликт пути к исходной заметке — {0}",
+    "Different versions of a local source note: {0}. Reconcile them first":
+        "Обнаружены разные версии локальной исходной заметки {0}. Сначала устраните расхождение",
+    "Source note conflicts with a directory: {0}": "Путь исходной заметки совпадает с путём каталога — {0}",
+    "Missing source tree for migration note additions":
+        "Нет дерева источников для добавляемых при миграции заметок",
+    "Snapshot or preserved source notes failed verification":
+        "Снимок или сохранённые исходные заметки не прошли проверку",
+    "Active memory changed during migration. Repeat the preview when all writers are idle":
+        "Активная память изменилась во время миграции. Повторите предварительный просмотр, когда запись завершится",
+    "Selected memory changed since preparation": "Выбранная память изменилась после подготовки",
+    "Independent backup verification failed": "Независимая резервная копия не прошла проверку",
+    "Local exchange database failed integrity checks":
+        "Локальная база данных обмена не прошла проверку целостности",
+    "Installed local memory failed verification": "Установленная локальная память не прошла проверку",
+    "Installation failed. Restoring the previous layout and permissions":
+        "Сбой установки. Восстанавливаются прежняя структура каталогов и разрешения",
+    "Recovery incomplete. Keep {0} and run memories migrate --rollback --apply. {1}":
+        "Восстановление не завершено. Сохраните {0} и выполните memories migrate --rollback --apply. {1}",
+    "No previous migration to roll back for this profile": "Для этого профиля нет предыдущей миграции для отката",
+    "Migration state changed during rollback preparation": "Состояние миграции изменилось при подготовке отката",
+    "Interrupted migration. Run memories migrate --rollback --apply to recover":
+        "Миграция прервана. Для восстановления выполните memories migrate --rollback --apply",
+    "Legacy memory layout={0} role={1} files={2}": "Память прежнего формата layout={0} role={1} files={2}",
+    "Active memory source: {0}": "Источник активной памяти — {0}",
+    "Migrated layout changed externally. Inspect the previous backup before proceeding":
+        "Структура каталогов после миграции была изменена извне. Перед продолжением проверьте предыдущую резервную копию",
+    "Migration already complete. No changes or model calls. Previous run: {0}":
+        "Миграция уже завершена. Изменений и запросов к модели нет. Предыдущий запуск — {0}",
+    "Active memory is missing. Select a verified --source or initialize local memory first":
+        "Активная память отсутствует. Выберите проверенный --source или сначала инициализируйте локальную память",
+    "Snapshot {0} is missing or invalid. No source was substituted":
+        "Снимок {0} отсутствует или некорректен. Источник не подменялся",
+    "Resolve active memory conflicts or locks before switching to a snapshot":
+        "Перед переключением на снимок устраните конфликты и блокировки активной памяти",
+    "keep a verified local backup under {0}": "сохранить проверенную локальную резервную копию в {0}",
+    "archive the selected memory tree before switching":
+        "заархивировать выбранное дерево памяти перед переключением",
+    "keep local generated memory and Git; install only independent source notes from the snapshot":
+        "сохранить локальную сгенерированную память и Git, установить из снимка только независимые исходные заметки",
+    "initialize local source-note exchange without modifying Syncthing or native Codex settings":
+        "настроить локальный обмен исходными заметками без изменения Syncthing и встроенных настроек Codex",
+    "Luna may receive excerpts from global summary files, including other projects. --project selects the local review queue only. The default Codex provider is used":
+        "Luna может получить фрагменты глобальных сводок, включая сводки по другим проектам. --project определяет только локальную очередь проверки. Используется провайдер Codex по умолчанию",
+    "Stop native memory writers, legacy snapshot jobs and the daemon before applying migration":
+        "Перед применением миграции остановите запись во встроенную память, задания по созданию снимков прежнего формата и фоновый процесс",
+    "local review candidates up to {0} before queue deduplication":
+        "до {0} кандидатов на локальную проверку без учёта удаления дублей",
+    "Migration state changed. Run the preview again":
+        "Состояние миграции изменилось. Повторите предварительный просмотр",
+    "Migration workspace: {0}": "Рабочий каталог миграции — {0}",
+    "Verified independent memory backup: {0}": "Независимая резервная копия памяти проверена — {0}",
+    "Active memory disappeared before archive creation": "Активная память исчезла до создания архива",
+    "Verified migration archive: {0}": "Архив миграции проверен — {0}",
+    "Migration verified. Local memory: {0}. No proposals were published":
+        "Миграция проверена. Локальная память в {0}. Предложения не опубликованы",
+    "Queued for review={0}. Run memories review and memories sync":
+        "На проверку добавлено предложений — {0}. Выполните memories review и memories sync",
+    "For future capture install and trust memories hooks, then start memories daemon --apply":
+        "Для последующего сбора установите хуки через memories hooks и отметьте их как доверенные, затем запустите memories daemon --apply",
+    "Private drafts: {0}. Use migrate --project NAME --root PATH to queue for review":
+        "Число закрытых черновиков — {0}. Используйте migrate --project NAME --root PATH для постановки в очередь проверки",
+    "Preview a rollback with memories migrate --rollback before newer activity":
+        "Запустите предварительный просмотр отката через memories migrate --rollback до новых операций",
+    "Already linked: {0} -> {1}": "Ссылка уже создана ({0} -> {1})",
+    "Skill already published and linked: {0} -> {1}": "Скилл уже опубликован и подключён ссылкой ({0} -> {1})",
+    "Local skill directory is missing: {0}": "Локальный каталог скилла отсутствует — {0}",
+    "Publish requires a real local skill directory, not a link: {0}":
+        "Для публикации нужен обычный локальный каталог скилла. Получена ссылка — {0}",
+    "Skill name mismatch: directory is '{0}' but SKILL.md declares '{1}'.":
+        "Имя скилла не совпадает. Каталог называется '{0}', а в SKILL.md указано '{1}'.",
+    "Shared skill path is not a replaceable real directory: {0}":
+        "Общий путь скилла не указывает на обычный каталог, который можно заменить — {0}",
+    "Shared skill already exists: {0}. Re-run with --force to replace it.":
+        "Скилл Shared уже существует ({0}). Чтобы заменить его, повторите команду с --force.",
+    "Published skill link verification failed: {0} does not resolve to {1}":
+        "Не удалось проверить ссылку на опубликованный скилл. {0} не указывает на {1}",
+    "Unsupported installation path: {0}": "Путь установки не поддерживается ({0})",
+    "Expected a directory: {0}": "Ожидался каталог ({0})",
+    "Install the program outside synchronized folders":
+        "Установите программу за пределами синхронизируемых папок",
+    "Program and launcher directories must not overlap Codex or shared data":
+        "Каталоги программы и команд запуска не должны пересекаться с каталогами Codex или общих данных",
+    "Use a separate bin directory or the bin subdirectory of the installation":
+        "Используйте отдельный каталог bin или подкаталог bin в каталоге установки",
+    "Unexpected file size: {0}": "Неожиданный размер файла ({0})",
+    "File changed while reading: {0}": "Файл изменился во время чтения ({0})",
+    "Unrecognized embedded interpreter path": "Не удалось распознать путь к встроенному интерпретатору",
+    "Unknown or damaged installation record: {0}": "Неизвестная или повреждённая запись об установке ({0})",
+    "This installation is bound to different Codex or shared directories":
+        "Эта установка привязана к другим каталогам Codex или общих данных",
+    "An update cannot move the command directory": "При обновлении нельзя перенести каталог команд",
+    "Concurrent edit detected: {0}": "Обнаружено параллельное изменение ({0})",
+    "Preserved concurrent edit during rollback: {0}": "Параллельное изменение сохранено при откате ({0})",
+    "Could not roll back {0}: {1}": "Не удалось откатить изменение {0} ({1})",
+    "Cannot verify prior launcher backup: {0}":
+        "Не удалось проверить резервную копию прежней команды запуска ({0})",
+    "Preserving independently edited launcher: {0}. Move it aside before continuing.":
+        "Команда запуска изменена отдельно от установки и будет сохранена ({0}). Переместите её в другое место, прежде чем продолжить.",
+    "Refusing to replace an unrelated launcher: {0}": "Замена сторонней команды запуска отменена ({0})",
+    "Older Codex Shared launcher at {0}. Review and use --adopt-launchers to back it up.":
+        "Найдена старая команда запуска Codex Shared ({0}). Проверьте её и используйте --adopt-launchers, чтобы сохранить резервную копию.",
+    "Prior backup already exists: {0}": "Резервная копия уже существует ({0})",
+    "Existing hook configuration was left untouched. Run doctor to check registrations.":
+        "Конфигурация хуков сохранена без изменений. Проверьте их регистрацию командой doctor.",
+    "Review and trust the updated Codex Shared hooks in Codex before collection.":
+        "Перед сбором данных проверьте обновлённые хуки Codex Shared и разрешите их в Codex.",
+    "A PATH entry cannot contain a colon on Linux": "В Linux элемент PATH не может содержать двоеточие",
+    "The PATH entry was edited or already removed. Leaving the shell profile alone.":
+        "Элемент PATH уже изменён или удалён. Профиль оболочки оставлен без изменений.",
+    "Edited Codex Shared PATH entry in .profile. Review it before repair.":
+        "Элемент PATH для Codex Shared в .profile был изменён. Проверьте его перед восстановлением.",
+    "Open a new login shell to use the updated PATH.":
+        "Откройте новый сеанс оболочки входа, чтобы использовать обновлённый PATH.",
+    "Cannot manage Windows PATH from this operating system":
+        "Из этой операционной системы нельзя изменить PATH в Windows",
+    "Unexpected registry type for the user PATH": "Неожиданный тип записи реестра для пользовательского PATH",
+    "{0} {1} in Windows user PATH": "Изменение пользовательского PATH в Windows ({0} {1})",
+    "User PATH changed during installation": "Пользовательский PATH изменился во время установки",
+    "Daemon action failed: {0}": "Не удалось выполнить действие с демоном ({0})",
+    "Shared folder or skill setup failed. Review the backup paths above.":
+        "Не удалось настроить общую папку или скилл. Проверьте указанные выше пути к резервным копиям.",
+    "initialize the private exchange index without enabling any project":
+        "инициализировать закрытый индекс обмена без подключения проектов",
+    "Run memories project enable to subscribe to a project.":
+        "Чтобы подписаться на проект, выполните memories project enable.",
+    "request Syncthing folder configuration on apply. Device pairing stays manual.":
+        "При применении изменений запросить настройку папки Syncthing. Устройства по-прежнему нужно связывать вручную.",
+    "Do not downgrade an installed version": "Понижение установленной версии запрещено",
+    "No managed installation here. Choose connect or create for first-time setup.":
+        "Установка Codex Shared не найдена. Для первой установки выберите connect или create.",
+    "--source requires an explicit --migrate": "Для --source необходимо явно указать --migrate",
+    "Use --project NAME and --root DIR together for project subscriptions or capture":
+        "Для подписки на проект или сбора данных укажите вместе --project NAME и --root DIR",
+    "Select an existing shared directory or use --mode create":
+        "Выберите существующий общий каталог или используйте --mode create",
+    "Selected directory has no skills-user. Wait for sync or use --mode create.":
+        "В выбранном каталоге нет skills-user. Дождитесь синхронизации или используйте --mode create.",
+    "Legacy memory link detected. Preview memories migrate before enabling automatic collection.":
+        "Обнаружена устаревшая ссылка на память. Перед включением автоматического сбора проверьте план миграции командой memories migrate.",
+    "Migrate the linked memory first. Setup never follows it for automatic use.":
+        "Сначала перенесите память, на которую указывает ссылка. Установщик не использует эту ссылку для автоматического доступа к памяти.",
+    "Stop memory daemons before a layout migration":
+        "Остановите демоны памяти перед миграцией структуры каталогов",
+    "Opted-in model work may consume quota. Capture is independent of the Codex chat memory setting.":
+        "Если вы разрешили работу моделей, она может расходовать квоту. Сбор данных работает независимо от настройки памяти чатов Codex.",
+    "Existing project extraction and consolidation settings can consume model quota in any mode.":
+        "При текущих настройках извлечение и консолидация памяти проекта могут расходовать квоту модели в любом режиме.",
+    "All sessions under the selected project may be processed. Use #no-share to skip a turn.":
+        "Могут обрабатываться все сеансы выбранного проекта. Чтобы пропустить ход, используйте #no-share.",
+    "Repair keeps the selected profile, projects and daemon preferences.":
+        "При восстановлении сохраняются выбранный профиль, проекты и настройки демона.",
+    "Expected a stable three-part release version": "Ожидался номер стабильной версии из трёх частей",
+    "No local user state directory": "Отсутствует каталог локальных данных пользователя",
+    "Quest requires local storage": "Quest требует локального хранилища",
+    "Invalid local state root": "Недопустимый корневой каталог локальных данных",
+    "Quest state overlaps a protected directory": "Каталог данных Quest пересекается с защищённым каталогом",
+    "Quest state must stay outside synchronized folders":
+        "Данные Quest должны храниться за пределами синхронизируемых папок",
+    "Quest registration skipped. Local state directory unavailable.":
+        "Регистрация Quest пропущена. Каталог локальных данных недоступен.",
+    "Quest directory must be private": "Каталог Quest должен быть доступен только владельцу",
+    "Invalid Quest registration": "Недопустимая регистрация Quest",
+    "Quest folder changed": "Папка Quest изменилась",
+    "Quest file changed while publishing": "Файл Quest изменился во время публикации",
+    "Quest publisher busy. Retry after the other operation finishes.":
+        "Публикация данных Quest уже выполняется. Повторите попытку после её завершения.",
+    "Unowned Quest registration": "У регистрации Quest нет подтверждённого владельца",
+    "Different or damaged Quest registration": "Регистрация Quest повреждена или принадлежит другой установке",
+    "Unrecognized Quest status": "Статус Quest не распознан",
+    "Different Quest provider": "Обнаружен другой поставщик данных Quest",
+    "Missing Quest provider": "Поставщик данных Quest отсутствует",
+    "Stale Quest writer": "Устаревший процесс записи данных Quest",
+    "Quest revision exhausted": "Достигнут предел номера ревизии Quest",
+    "Missing or future Quest sample": "Данные Quest отсутствуют или имеют будущую отметку времени",
+    "Oversized Quest snapshot": "Снимок состояния Quest превышает допустимый размер",
+    "Preserved unrecognized Quest registration.": "Нераспознанная регистрация Quest сохранена.",
+    "Could not restore Quest registration. Retry setup or uninstall.":
+        "Не удалось восстановить регистрацию Quest. Повторите установку или удаление.",
+    "Quest registration unavailable. Check local state ownership and permissions.":
+        "Регистрация Quest недоступна. Проверьте владельца и права доступа к локальным данным.",
+    "Cannot verify the installer source": "Не удалось проверить источник установщика",
+    "Run the Windows setup backend with its installed runtime":
+        "Запустите компонент установки Windows в установленной вместе с ним среде выполнения",
+    "Windows installer runtime unavailable": "Среда выполнения установщика Windows недоступна",
+    "This prefix belongs to a different installation type":
+        "Каталог установки используется установкой другого типа",
+    "Use the Windows installer to change the bundled application and runtime together":
+        "Чтобы изменить приложение и его среду выполнения одновременно, используйте установщик Windows",
+    "Run setup from outside the Codex and shared data directories":
+        "Запустите setup за пределами каталогов Codex и общих данных",
+    "An unmanaged application already exists here. Choose an empty installation directory.":
+        "Здесь уже есть приложение, установленное другим способом. Выберите пустой каталог установки.",
+    "Installed CLI was modified. Run setup --mode repair from a trusted copy.":
+        "Установленный CLI был изменён. Выполните setup --mode repair из доверенной копии.",
+    "No managed installation or legacy launchers here. Choose connect or create.":
+        "Установка Codex Shared не найдена. Старых команд запуска тоже нет. Выберите connect или create.",
+    "Resolve the preview errors before installing": "Устраните ошибки предварительной проверки перед установкой",
+    "stop and restart the managed daemon around activation":
+        "остановить управляемый демон перед активацией и запустить снова после неё",
+    "enable login startup in {0} mode. No immediate start on new installations.":
+        "Включить автозапуск при входе в систему в режиме {0}. При первой установке демон сразу не запускается.",
+    "Preview only. No settings changed. Repeat with --apply to install.":
+        "Только предварительный просмотр. Настройки не изменены. Для установки повторите команду с --apply.",
+    "Could not restore PATH: {0}": "Не удалось восстановить PATH ({0})",
+    "Installed Codex Shared {0} in {1}. Commands: {2}":
+        "Codex Shared {0} установлен в {1}. Команды доступны в {2}",
+    "Check that {0} is on PATH or use setup --add-to-path.":
+        "Убедитесь, что {0} входит в PATH, или используйте setup --add-to-path.",
+    "Installed {0}, but the worker did not restart: {1}. Run daemon status and daemon start --apply.":
+        "Версия {0} установлена, но демон не перезапустился ({1}). Выполните daemon status и daemon start --apply.",
+    "Local post-install diagnostics": "Локальная диагностика после установки",
+    "Installation completed. Could not run doctor: {0}": "Установка завершена. Не удалось запустить doctor ({0})",
+    "Installation completed, but doctor reported errors. Run codex-shared doctor to inspect them.":
+        "Установка завершена, но doctor обнаружил ошибки. Подробности доступны по команде codex-shared doctor.",
+    "Installed script changed. Repair it before uninstalling.":
+        "Установленный скрипт изменён. Восстановите его перед удалением.",
+    "Keep .codex, skills, project data, migration archives and Syncthing folders.":
+        "Сохранить .codex, скиллы, данные проектов, архивы миграции и папки Syncthing.",
+    "stop the managed worker and remove its login entry":
+        "остановить управляемый демон и удалить его запись автозапуска",
+    "Windows uninstaller missing. Repair from the Windows setup executable.":
+        "Программа удаления Windows отсутствует. Восстановите установку с помощью установщика Windows.",
+    "start the per-user Windows uninstaller to remove the private runtime":
+        "запустить программу удаления Windows для текущего пользователя, чтобы удалить отдельную среду выполнения",
+    "Windows removal started. The uninstaller completes after this command exits.":
+        "Удаление в Windows запущено. Программа удаления завершит работу после выхода из этой команды.",
+    "Resolve the daemon cleanup errors before uninstalling.":
+        "Устраните ошибки очистки данных демона перед удалением.",
+    "Removed managed Codex Shared program files.": "Файлы управляемой установки Codex Shared удалены.",
+    "--mode applies only when starting, restarting or enabling the daemon":
+        "Параметр --mode применим только при запуске, перезапуске или включении автозапуска демона",
+    "Change the login mode with daemon disable and daemon enable --mode before starting":
+        "Перед запуском измените режим автозапуска с помощью daemon disable и daemon enable --mode",
+    "No managed installation. Run setup first or specify --prefix.":
+        "Установка Codex Shared не найдена. Сначала выполните setup или укажите --prefix.",
+    "Unrecognized setup lock in an unmanaged directory: {0}":
+        "В неуправляемом каталоге обнаружена неизвестная блокировка установки ({0})",
+    "Installation profile changed during startup": "Профиль установки изменился во время запуска",
+    "Installation was removed before the operation started": "Установка была удалена до начала операции",
+    "Daemon control file is too large: {0}": "Файл управления демоном превышает допустимый размер ({0})",
+    "Invalid daemon control file: {0}": "Недопустимый файл управления демоном ({0})",
+    "Daemon state is not a directory: {0}": "Путь к данным демона не является каталогом ({0})",
+    "Refusing daemon state without a valid ownership record: {0}":
+        "Использование данных демона отменено из-за недействительной или отсутствующей записи о владельце ({0})",
+    "Daemon paths cannot contain control characters": "Пути демона не могут содержать управляющие символы",
+    "Invalid daemon runtime record: {0}": "Недопустимая запись о среде выполнения демона ({0})",
+    "Invalid daemon process record: {0}": "Недопустимая запись о процессе демона ({0})",
+    "Managed daemon is already running ({0}, PID {1}).": "Управляемый демон уже запущен ({0}, PID {1}).",
+    "Managed daemon is active or stopping. Check daemon status before starting it":
+        "Управляемый демон работает или останавливается. Перед запуском проверьте его состояние командой daemon status",
+    "Start managed daemon ({0})": "Запустить управляемый демон ({0})",
+    "Managed daemon is running ({0}, PID {1}).": "Управляемый демон запущен ({0}, PID {1}).",
+    "Managed daemon exited during start ({0}). See {1}":
+        "Управляемый демон завершился при запуске ({0}). Подробности в {1}",
+    "Managed daemon did not acknowledge startup. See {0}":
+        "Управляемый демон не подтвердил запуск. Подробности в {0}",
+    "Request managed daemon to stop": "Запросить остановку управляемого демона",
+    "Stop requested. The managed daemon is finishing its current cycle. Check daemon status, retry once stopped, and run daemon start --apply to resume if needed":
+        "Запрошена остановка. Управляемый демон завершает текущий цикл. Проверьте daemon status, повторите операцию после остановки и при необходимости запустите демон командой daemon start --apply",
+    "Managed daemon is stopped.": "Управляемый демон остановлен.",
+    "The installation lock is unavailable": "Блокировка установки недоступна",
+    "An installation operation is active": "Другая операция с установкой уже выполняется",
+    "The installation lock is invalid": "Недопустимая блокировка установки",
+    "The installation changed before the daemon could start": "Установка изменилась до запуска демона",
+    "No matching launch request for the installed daemon":
+        "Для установленного демона нет соответствующего запроса на запуск",
+    "Cannot locate the Windows user Startup folder (0x{0:08x})":
+        "Не удалось найти папку автозагрузки пользователя Windows (0x{0:08x})",
+    "Windows could not create the Codex Shared Startup shortcut":
+        "Не удалось создать ярлык Codex Shared в автозагрузке Windows",
+    "No autostart entry is supported for shell {0!r} without a systemd user session":
+        "Для оболочки {0!r} автозапуск без пользовательского сеанса systemd не поддерживается",
+    "XDG autostart cannot represent an executable path containing '='":
+        "В записи автозапуска XDG путь к исполняемому файлу не может содержать '='",
+    "Invalid daemon autostart record: {0}": "Недопустимая запись автозапуска демона ({0})",
+    "Unexpected daemon autostart path: {0}": "Неожиданный путь к записи автозапуска демона ({0})",
+    "Invalid daemon autostart content": "Недопустимое содержимое записи автозапуска демона",
+    "Refusing to change an unrelated systemd enablement: {0}":
+        "Изменение сторонней записи автозапуска systemd отменено ({0})",
+    "Managed shell autostart block was edited: {0}": "Управляемый блок автозапуска в оболочке был изменён ({0})",
+    "Refusing to change an unrelated or edited autostart entry: {0}":
+        "Изменение сторонней или отредактированной записи автозапуска отменено ({0})",
+    "Shell startup file changed during daemon setup: {0}":
+        "Файл запуска оболочки изменился во время настройки демона ({0})",
+    "Shell startup file disappeared: {0}": "Файл запуска оболочки исчез ({0})",
+    "Shell startup file belongs to another user: {0}":
+        "Файл запуска оболочки принадлежит другому пользователю ({0})",
+    "Daemon autostart must be outside Codex and synchronized folders: {0}":
+        "Запись автозапуска демона должна находиться за пределами каталогов Codex и синхронизируемых папок ({0})",
+    "Refusing to overwrite an existing autostart entry: {0}":
+        "Перезапись существующей записи автозапуска отменена ({0})",
+    "Daemon autostart has another mode or profile. Disable it before enabling the new configuration":
+        "Автозапуск демона настроен для другого режима или профиля. Отключите его перед включением новой конфигурации",
+    "Managed daemon autostart is already enabled ({0}, {1}).":
+        "Автозапуск управляемого демона уже включён ({0}, {1}).",
+    "Enable managed daemon autostart ({0}, {1}) at {2}":
+        "Включить автозапуск управляемого демона ({0}, {1}) в {2}",
+    "Autostart will take effect the next time the systemd user manager starts.":
+        "Автозапуск сработает при следующем запуске пользовательского менеджера systemd.",
+    "Managed daemon autostart is disabled.": "Автозапуск управляемого демона отключён.",
+    "Disable managed daemon autostart ({0}) at {1}": "Отключить автозапуск управляемого демона ({0}) в {1}",
+    "Managed shell autostart block changed: {0}": "Управляемый блок автозапуска в оболочке изменился ({0})",
+    "The systemd user manager did not reload. The autostart files have been removed.":
+        "Пользовательский менеджер systemd не перечитал конфигурацию. Файлы автозапуска удалены.",
+    "Unknown daemon mode: {0}": "Неизвестный режим демона ({0})",
+    "The installed worker requires --apply": "Для запуска установленного демона требуется --apply",
+    "Unknown daemon action: {0}": "Неизвестное действие с демоном ({0})",
+    "{0} managed daemon{1}": "Действие с управляемым демоном ({0}){1}",
+    "Daemon operation refused: {0}": "Операция с демоном отклонена ({0})",
+    "The managed daemon is active. Stop it before uninstalling":
+        "Управляемый демон работает. Остановите его перед удалением",
+    "Remove managed daemon state at {0}": "Удалить данные управляемого демона из {0}",
+    "Leaving unrecognized contents in {0}": "Нераспознанные данные сохранены в {0}",
+    "Daemon cleanup refused: {0}": "Очистка данных демона отклонена ({0})",
+    "Refusing an unexpected GitHub release URL": "Неожиданный URL выпуска на GitHub. Загрузка отменена",
+    "Empty or oversized release response": "Пустой или слишком большой ответ о выпуске",
+    "Expected a published stable GitHub release": "Ожидался опубликованный стабильный выпуск на GitHub",
+    "Ambiguous or unexpected download for {0}":
+        "Не удалось однозначно определить ожидаемый файл для загрузки ({0})",
+    "Invalid SHA256SUMS file": "Недопустимый файл SHA256SUMS",
+    "Expected exactly one SHA256SUMS entry for {0}": "В SHA256SUMS должна быть ровно одна запись для {0}",
+    "Decompressed update is too large": "Обновление после распаковки превышает допустимый размер",
+    "Unexpected, linked or duplicate file in update":
+        "В обновлении обнаружен неожиданный файл, ссылка или дубликат",
+    "Damaged release archive": "Архив выпуска повреждён",
+    "Update source does not match the requested release":
+        "Источник обновления не соответствует запрошенному выпуску",
+    "Select a local temporary directory outside Codex, sync and installation data":
+        "Выберите временный локальный каталог за пределами каталогов Codex, синхронизации и установки",
+    "Missing Windows executable header": "Отсутствует заголовок исполняемого файла Windows",
+    "Installation changed during download. Check for updates again.":
+        "Установка изменилась во время загрузки. Проверьте наличие обновлений ещё раз.",
+    "Windows installer log: {0}": "Журнал установщика Windows находится в {0}",
+    "Update process exited with code {0}. Run doctor before retrying.":
+        "Процесс обновления завершился с кодом {0}. Выполните doctor перед повторной попыткой.",
+    "Could not confirm the installed version after the update":
+        "Не удалось подтвердить установленную версию после обновления",
+    "Updated Codex Shared to {0}.": "Codex Shared обновлён до версии {0}.",
+    "The previous worker is no longer running. Check daemon status and run daemon start --apply.":
+        "Прежний демон больше не работает. Выполните daemon status и daemon start --apply.",
+    "Choose either --check or --apply": "Выберите один параметр, --check или --apply",
+    "--sha256 requires --from and one lowercase SHA-256 digest":
+        "Для --sha256 укажите --from и одну контрольную сумму SHA-256 в нижнем регистре",
+    "Expected {0}": "Ожидалось {0}",
+    "Provide --sha256 or the SHA256SUMS from this release":
+        "Укажите --sha256 или предоставьте файл SHA256SUMS из этого выпуска",
+    "Missing file or SHA-256 mismatch for {0}":
+        "Файл {0} отсутствует или его контрольная сумма SHA-256 не совпадает",
+    "Verified SHA-256 for {0}": "Контрольная сумма SHA-256 для {0} проверена",
+    "No published stable GitHub release is accessible. No changes made.":
+        "Опубликованный стабильный выпуск на GitHub недоступен. Изменения не внесены.",
+    "No newer version. Downgrades are disabled.": "Более новой версии нет. Понижение версии запрещено.",
+    "Release v{0} is incomplete. Expected {1} and SHA256SUMS": "Выпуск v{0} неполон. Ожидались {1} и SHA256SUMS",
+    "update {0} to {1} using {2}": "обновить {0} до {1} с помощью {2}",
+    "Use update --apply to install this release. Keep --from and --sha256 for offline updates.":
+        "Чтобы установить этот выпуск, выполните update --apply. Для обновлений без сети используйте --from и --sha256.",
+    "GitHub asset digest mismatch for {0}": "Контрольная сумма файла {0} не совпадает с указанной на GitHub",
+    "SHA-256 mismatch for {0}": "Контрольная сумма SHA-256 для {0} не совпадает",
+    "Could not inspect Syncthing config {0}: {1}": "Не удалось проверить конфигурацию Syncthing в {0} ({1})",
+    "Could not read Syncthing config {0}: {1}": "Не удалось прочитать конфигурацию Syncthing из {0} ({1})",
+    "Could not parse Syncthing config {0}: {1}": "Не удалось разобрать конфигурацию Syncthing из {0} ({1})",
+    "Syncthing binary is missing from PATH; trying the REST API anyway.":
+        "Исполняемый файл Syncthing не найден в PATH. Будет выполнена попытка подключения через REST API.",
+    "Syncthing API key is missing. Pass --syncthing-api-key or configure Syncthing first.":
+        "Ключ API Syncthing отсутствует. Укажите --syncthing-api-key или сначала настройте Syncthing.",
+    "Could not contact Syncthing API at {0}: {1}": "Не удалось подключиться к API Syncthing по адресу {0} ({1})",
+    "Syncthing API returned HTTP {0} for GET /rest/config/folders.":
+        "API Syncthing вернул HTTP {0} на запрос GET /rest/config/folders.",
+    "Syncthing API returned invalid JSON for GET /rest/config/folders: {0}":
+        "API Syncthing вернул некорректный JSON на запрос GET /rest/config/folders ({0})",
+    "Syncthing folders JSON has unexpected shape.": "Неожиданная структура списка папок Syncthing в JSON.",
+    "Syncthing folder already configured: {0} -> {1}": "Папка Syncthing уже настроена ({0} -> {1})",
+    "Syncthing folder id '{0}' already exists with a different path: {1}":
+        "Папка Syncthing с ID '{0}' уже существует и использует другой путь ({1})",
+    "add Syncthing folder {0} -> {1}": "добавить папку Syncthing {0} -> {1}",
+    "Could not add Syncthing folder through API at {0}: {1}":
+        "Не удалось добавить папку Syncthing через API по адресу {0} ({1})",
+    "Syncthing API returned HTTP {0} for POST /rest/config/folders.":
+        "API Syncthing вернул HTTP {0} на запрос POST /rest/config/folders.",
+    "Syncthing config updated. Remote devices still require UI approval.":
+        "Конфигурация Syncthing обновлена. Подтвердите удалённые устройства вручную в интерфейсе.",
+    "Failed to mark launcher executable {0}: {1}": "Не удалось сделать файл запуска {0} исполняемым ({1})",
+    "Could not notify Windows about PATH update: {0}": "Не удалось уведомить Windows об обновлении PATH ({0})",
+    "Could not update Windows PATH because winreg is unavailable: {0}":
+        "Не удалось обновить PATH в Windows из-за недоступности winreg ({0})",
+    "Windows user PATH registry value has unexpected type: {0}":
+        "Неожиданный тип значения пользовательского PATH в реестре Windows ({0})",
+    "Windows user PATH already contains: {0}": "В пользовательском PATH в Windows уже есть {0}",
+    "add {0} to Windows user PATH": "добавить {0} в пользовательский PATH в Windows",
+    "Windows user PATH updated. Open a new terminal before running the command.":
+        "Пользовательский PATH в Windows обновлён. Перед выполнением команды откройте новый терминал.",
+    "Failed to update Windows user PATH: {0}": "Не удалось обновить пользовательский PATH в Windows ({0})",
+    "Cannot find source script: {0}": "Не найден исходный скрипт ({0})",
+    "Launcher path exists as a directory: {0}": "По пути файла запуска уже существует каталог ({0})",
+    "Failed to read existing launcher {0}: {1}": "Не удалось прочитать существующий файл запуска {0} ({1})",
+    "CLI launcher already installed: {0}": "Команда запуска CLI уже установлена ({0})",
+    "Launcher already exists with different content: {0}. Re-run with --force to overwrite it.":
+        "Файл запуска с другим содержимым уже существует ({0}). Для перезаписи повторите команду с --force.",
+    "write CLI launcher {0} -> {1}": "записать файл запуска CLI {0} -> {1}",
+    "Failed to write CLI launcher {0}: {1}": "Не удалось записать файл запуска CLI {0} ({1})",
+    "Make sure {0} is on PATH before running {1} or {2}.":
+        "Перед запуском {1} или {2} убедитесь, что {0} входит в PATH.",
+    "Local memories path is missing: {0}": "Не найден путь к локальному каталогу memories ({0})",
+    "Legacy memories link is deprecated; prefer memories publish/consume.":
+        "Ссылка на общий каталог memories устарела. Используйте memories publish/consume.",
+    "WSL/Linux whole-directory memory symlink preserves Codex internals but may trigger sandbox issues.":
+        "Символическая ссылка на весь каталог памяти в WSL/Linux сохраняет внутренние данные Codex, но может вызвать проблемы с песочницей.",
+    "Local memories is link-like but does not resolve to legacy shared memories.":
+        "Ссылка на локальный каталог memories не указывает на прежний общий каталог памяти.",
+    "Local memories are not linked to legacy shared memories: {0}":
+        "Локальный каталог памяти не связан с прежним общим каталогом ({0})",
+    "Local memories path exists but is not a directory: {0}":
+        "Путь к локальной памяти существует, но не является каталогом ({0})",
+    "Published memories manifest issue: {0}": "Проблема с манифестом опубликованной памяти ({0})",
+    "Codex directory is missing: {0}": "Каталог Codex отсутствует ({0})",
+    "Expected codex directory but found file: {0}": "Вместо каталога Codex обнаружен файл ({0})",
+    "Shared directory is missing: {0}": "Общий каталог отсутствует ({0})",
+    "Expected shared directory but found file: {0}": "Вместо общего каталога обнаружен файл ({0})",
+    "Missing shared file: {0}": "Общий файл отсутствует ({0})",
+    "Conflict-like file found: {0}": "Обнаружен файл с признаками конфликта ({0})",
+    "Cannot inspect managed service: {0}": "Не удалось проверить управляемую службу ({0})",
+    "Cannot inspect local memory hooks: {0}": "Не удалось проверить хуки локальной памяти ({0})",
+    "Cannot inspect memory daemons: {0}": "Не удалось проверить демоны памяти ({0})",
+    "Native notes are pending. No wake-capable daemon detected for this profile. Preview with memories daemon --native --once. Running with --apply can use model quota.":
+        "Есть ожидающие обработки нативные заметки. Для этого профиля не обнаружен демон, способный запустить обработку. Просмотрите план командой memories daemon --native --once. Запуск с --apply может расходовать квоту модели.",
+    "Local skill exists but is different: {0} (shared: {1})":
+        "Локальный скилл существует и отличается от общего ({0}, общий {1})",
+    "Shared skill is not linked locally: {0} -> {1}": "Нет локальной ссылки на общий скилл ({0} -> {1})",
+    "Failed to run {0} in {1}: {2}": "Не удалось выполнить {0} в {1} ({2})",
+    "Git binary is missing from PATH; skipping local snapshot.":
+        "Исполняемый файл Git не найден в PATH. Локальный снимок пропущен.",
+    "initialize Git repo in {0}": "инициализировать репозиторий Git в {0}",
+    "Failed to initialize Git repo in {0}: {1}": "Не удалось инициализировать репозиторий Git в {0} ({1})",
+    "stage shared Codex files in {0}": "добавить общие файлы Codex в индекс Git в {0}",
+    "Failed to stage shared Codex files in {0}: {1}":
+        "Не удалось добавить общие файлы Codex в индекс Git в {0} ({1})",
+    "Failed to inspect Git status in {0}: {1}": "Не удалось проверить состояние Git в {0} ({1})",
+    "No snapshot changes to commit.": "В снимке нет изменений для коммита.",
+    "Failed to commit shared Codex snapshot in {0}: {1}":
+        "Не удалось закоммитить снимок общих данных Codex в {0} ({1})",
+    "Could not load installation profile: {0}": "Не удалось загрузить профиль установки. {0}",
+    "Memory operation refused: {0}": "Операция с памятью отклонена. {0}",
+    "Unknown command: {0}": "Неизвестная команда {0}",
+    "  Next     No native daemon detected. Preview with 'memories daemon --native --once'.":
+        "  Далее    Не найден процесс встроенной памяти. Для проверки запустите 'memories daemon --native --once'.",
+    "  Next     Inspect queued suggestions with 'memories review'.":
+        "  Далее    Проверьте предложения командой 'memories review'.",
+    "  Details  See 'doctor' for individual findings.":
+        "  Подробно Запустите 'doctor' для подробной диагностики.",
+}
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -32,7 +33,8 @@ def isolated_env(root: Path) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("CODEX_")}
     env.update(HOME=str(home), CODEX_HOME=str(root / "profile with spaces"),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
-               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(root / "local state"))
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(root / "local state"),
+               LC_ALL="C", LC_MESSAGES="", LANG="C", LANGUAGE="")
     return env
 
 
@@ -157,6 +159,57 @@ def wizard_smoke(entry: list[str], root: Path) -> None:
     assert not provider_file.exists() and not status_file.exists(), "Uninstall left the registered pair."
 
 
+def wizard_locale_smoke(launcher: Path, root: Path) -> None:
+    env = isolated_env(root)
+    empty_path = root / "empty path"
+    empty_path.mkdir()
+    sh = shutil.which("sh")
+    assert sh is not None
+    entry = [sh, str(launcher)]
+    profile = Path(env["CODEX_HOME"])
+    shared = root / "wizard shared"
+    prefix = root / "wizard prefix"
+    bin_dir = root / "wizard bin"
+    provider_file, status_file = quest_registration(Path(env["XDG_STATE_HOME"]), profile)
+    answers = "\n".join(["bad-mode", "create", str(prefix), str(bin_dir), *(["n"] * 7), ""])
+    cases = (
+        ({"LC_ALL": "en_US.UTF-8", "LC_MESSAGES": "ru_RU.UTF-8", "LANG": "ru_RU.UTF-8"}, False),
+        ({"LC_ALL": "", "LC_MESSAGES": "ru_RU.UTF-8", "LANG": "en_US.UTF-8"}, True),
+        ({"LC_ALL": "", "LANG": "ru-RU"}, True),
+        ({"LC_ALL": "", "LANG": "en_US.UTF-8", "LANGUAGE": ":ru:en"}, True),
+        ({"LC_ALL": "", "LANG": "ru_RU.UTF-8", "LANGUAGE": "fr:ru"}, False),
+        ({"LC_ALL": "fr_FR.UTF-8"}, False),
+        ({"LC_ALL": "C.UTF-8", "LANGUAGE": "ru"}, False),
+        ({"LC_ALL": "POSIX", "LANGUAGE": "ru"}, False),
+        ({"LC_ALL": "", "LANG": ""}, False),
+        ({"LC_ALL": "en_US.UTF-8", "CODEX_SHARED_UI_LANGUAGE": "ru"}, True),
+        ({"LC_ALL": "ru_RU.UTF-8", "CODEX_SHARED_UI_LANGUAGE": "en"}, False),
+        ({"LC_ALL": "ru_RU.UTF-8", "CODEX_SHARED_UI_LANGUAGE": "fr"}, False),
+    )
+    for locale_env, russian in cases:
+        case_env = {**env, **locale_env}
+        output = run([*entry, "--wizard", "--codex-dir", str(profile), "--shared-dir", str(shared)],
+                     env=case_env, cwd=root, input_text=answers, expect=130)
+        expected = (
+            ("Мастер настройки Codex Shared", "Введите connect", "Предпросмотр:",
+             "Применить план установки?", "Настройка Codex Shared отменена.") if russian else
+            ("Codex Shared setup wizard", "Enter connect", "Preview:",
+             "Apply this setup plan?", "Codex Shared setup cancelled.")
+        )
+        assert all(message in output for message in expected), (locale_env, output)
+        preview = next(line for line in output.splitlines() if line.startswith(expected[2]))
+        assert "--mode create" in preview and "--apply" not in preview, preview
+        error = run([*entry, "--codex-dir"], env=case_env, cwd=root, expect=2)
+        expected_error = "Для --codex-dir нужно указать путь." if russian else "--codex-dir requires a path."
+        assert expected_error in error, (locale_env, error)
+        error = run([*entry, "--help"], env={**case_env, "PATH": str(empty_path)}, cwd=root, expect=1)
+        expected_error = ("Для Codex Shared нужен Python 3.10" if russian else "Codex Shared requires Python 3.10")
+        assert expected_error in error, (locale_env, error)
+    assert not any(path.exists() for path in (profile, shared, prefix, bin_dir, provider_file, status_file)), (
+        "Cancelled setup created local state."
+    )
+
+
 def release_smoke(release_dir: Path, root: Path) -> None:
     version = run([*PACKAGER, "--version-only"]).strip()
     linux_name = f"codex-shared-{version}-linux.tar.gz"
@@ -197,13 +250,17 @@ def release_smoke(release_dir: Path, root: Path) -> None:
                                                        encoding="utf-8")
     install_smoke(["sh", str(shell)], root / "standalone smoke")
     wizard_smoke(["sh", str(shell)], root / "wizard smoke")
+    wizard_locale_smoke(shell, root / "wizard locale smoke")
 
     marker = b"\n# CODEX_SHARED_PAYLOAD_SHA256="
     header, found, trailing = payload.rpartition(marker)
     assert found
     shell.write_bytes(header + marker + b"0" * 64 + b"\n" + trailing.partition(b"\n")[2])
-    diagnostics = run(["sh", str(shell), "--help"], expect=2)
+    diagnostics_env = isolated_env(root / "payload diagnostics")
+    diagnostics = run(["sh", str(shell), "--help"], env=diagnostics_env, expect=2)
     assert "payload checksum does not match" in diagnostics
+    diagnostics = run(["sh", str(shell), "--help"], env={**diagnostics_env, "LC_ALL": "ru_RU.UTF-8"}, expect=2)
+    assert "Контрольная сумма встроенного пакета Codex Shared не совпадает." in diagnostics
 
 
 def main() -> None:
@@ -216,6 +273,7 @@ def main() -> None:
             release_smoke(args.release_dir.resolve(), root)
         else:
             install_smoke(["sh", str(ROOT / "install.sh")], root / "source smoke")
+            wizard_locale_smoke(ROOT / "install.sh", root / "wizard locale smoke")
     print("Linux installer smoke test passed.")
 
 

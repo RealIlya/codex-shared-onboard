@@ -2,13 +2,24 @@
 
 [Русская версия](README.ru.md)
 
+The installers and CLI use English by default. A Russian Windows display
+language or Russian Linux message locale selects Russian automatically.
+Unsupported or unknown languages fall back to English. Linux checks
+`LC_ALL`, `LC_MESSAGES` and `LANG` in that order. Outside C/POSIX, the first
+nonempty `LANGUAGE` preference takes priority. To choose for one process,
+set `CODEX_SHARED_UI_LANGUAGE=en` or `ru`. Windows Setup honors
+`/LANG=english` or `/LANG=russian` and uses that choice for its child CLI.
+Commands, options, JSON, hook data, original notes and the English
+`daemon status` protocol stay unchanged. For scripts parsing other human
+diagnostics, set `CODEX_SHARED_UI_LANGUAGE=en`.
+
 `codex_shared_onboard.py` helps onboard a machine into a safe shared Codex layer:
 
 - `.codex-shared` is synced between machines with Syncthing.
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-093).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-096).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -22,7 +33,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.4
+## Install Codex Shared 0.9.6
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -42,9 +53,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.4.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.6.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.4.exe
+.\CodexShared-Setup-0.9.6.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -60,7 +71,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.4-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.6-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -121,7 +132,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-093).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-096).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -173,13 +184,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.4.exe
-python installer/package_release.py --version 0.9.4 --windows-installer dist/CodexShared-Setup-0.9.4.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.6.exe
+python installer/package_release.py --version 0.9.6 --windows-installer dist/CodexShared-Setup-0.9.6.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.4`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.6`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -612,7 +623,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.4
+## Upgrading from 0.4.0 to 0.9.6
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -814,12 +825,185 @@ Each `codex exec` call explicitly selects the model and reasoning effort.
 These settings are independent of the main chat and native Codex memory.
 If the model is unavailable the worker retries later. There is no automatic fallback.
 
+### Register a local project from Quest or the CLI
+
+Register the project **separately on each computer**. Use the same project
+ID on both and choose the existing absolute folder on each machine. Use
+an ID of 1–64 characters. Lowercase ASCII letters and digits are allowed,
+with single hyphens between groups. Keep private information out of IDs.
+The local root stays on this device.
+
+```sh
+codex-shared memories project list --json
+codex-shared memories project create shop --root "/home/me/shop" --json
+codex-shared memories project create shop --root "/home/me/shop" --json --apply
+```
+
+Without `--apply`, creation is a preview. The default is receive-only,
+including lookup. To collect **new eligible turns in all chats** under
+this root, including existing chats, add `--capture` when creating the
+registration. With trusted hooks, a running worker can send those turns
+to the default Codex provider **before** review. Use `#no-share` to skip a
+turn. Each proposal needs manual approval for publication. Both modes
+start without automatic topics or semantic consolidation.
+
+Creation only changes the local Shared index. It leaves hooks, trust,
+workers, autostart, native memory and Syncthing settings alone. Existing
+workers continue under their configured delivery policies. A duplicate
+ID or overlapping folder is refused, including a parent, child or local
+Windows short-name alias. The existing policy stays intact. Use a direct
+local folder outside the Codex profile and exchange folder. Links,
+junctions, drive roots and the home directory are ineligible.
+
+On Windows a chat can use a short (8.3) path to a registered long path.
+New registrations store the expanded path. If a **stored** legacy path
+contains a short component that differs from the current long name beyond
+case, Shared skips automatic capture and recall. Windows can reuse the
+alias after deletion. The original registration, policy and manual search
+remain available. Shared also skips ambiguous registrations. On Linux,
+including WSL, use the registered spelling in chats. Case aliases on
+case-insensitive mounts cannot be registered as separate projects.
+On WSL Windows drives (DrvFS), choose the long path. A component shaped
+like a generated DOS name such as `PROJEC~1` is ambiguous there, even as
+a literal name. Shared refuses to register it and skips automatic routing
+for such legacy roots. Ordinary tildes and native ext4 names are unaffected.
+
+To reconnect, inspect `memories project list`, verify the original folder
+independently and review pending work with `memories review`. Back up
+local data first. **`memories project disable shop --apply` deletes the
+local queue, proposals, index and summaries** for that ID. Only after
+accepting this loss, disable the old registration and register the verified
+long path again. Use `project enable` below for a selected-session policy.
+
+JSON v1 writes one object to stdout. A successful list can look like this.
+
+```json
+{"schema":1,"ok":true,"hooks":3,"projects":[{"project":"shop","root":"/home/me/shop","capture":"receive","review_only":true,"consolidation":false}]}
+```
+
+A successful create returns one `project` object in place of `projects`
+and a `created` boolean, false for preview. Existing capture policies can
+be `receive`, `selected` or `all`. A false `review_only` means some topics
+allow automatic publication. `hooks` counts matching event registrations
+(0–3, or `null` if unknown). Check hook installation separately and verify
+trust in Codex even if the count is three. A count cannot confirm activity.
+
+Exit 0 indicates success. Exit 1 returns `{"schema":1,"ok":false,"error":"duplicate_project"}`
+or another code (`root_overlap`, `invalid_project`, `invalid_root`,
+`unavailable`). Syntax errors can exit 2 without JSON. If a response is lost,
+list again before deciding whether to retry. Pass arguments directly to
+the verified runtime and script when integrating on Windows. Keep folder
+names out of shell command strings.
+
+### Local management in Quest and the CLI
+
+Use the verified local installation. These requests never start a daemon,
+model job or transfer. Existing workers can process approved items on their
+next cycle. The UI should show private text only after a user selects an
+item and should render it as untrusted plain text. Keep responses out of logs.
+
+```sh
+codex-shared manage hooks list --json
+codex-shared manage hooks install --if-match REV --json
+codex-shared manage project show shop --json
+codex-shared manage project update shop --capture receive --discard-turns --review-only --if-match REV --json
+codex-shared manage review list --project shop --json
+codex-shared manage review detail ID --json
+codex-shared manage review approve ID --topic returns --if-match DETAIL_REV --json
+codex-shared manage review approve ID --topic returns --if-match PREVIEW_REV --json --apply
+```
+
+Read the current revision first. Writes without `--apply` only preview.
+For approval, check the target topic, current note and count of competing
+approvals, then use the **preview** revision with the same arguments.
+Rejection uses the detail revision. IDs and revisions are 32 lowercase
+hex digits. Never pass note bodies as arguments. The list returns 50
+pending items per page. Use `--offset` with `next_offset` until it is null.
+
+- `hooks install` and `hooks remove` manage only the matching Shared hooks.
+  Check trust separately in Codex. Registration cannot confirm execution.
+  After `stale`, reload and review the current handlers. A successful
+  replacement retains the displaced file as `hooks.json.bak-local-*`.
+  A save through an already open file handle can land in that backup.
+  If `conflict` persists after an interruption or concurrent edits, stop
+  editing and compare `hooks.json`, its backups and any files in the
+  profile's `shared-memory-notes/automation/setup/hook-staging/` folder.
+  Never delete unreviewed copies. Move them to private storage after review,
+  reconcile your handlers locally and reload before trying again.
+- `project update` keeps unrelated policies. Use `--capture all` only to
+  include all chats. Changing scope with automatic topics requires
+  `--review-only`, which revokes automatic approval. Stopping with
+  `--capture receive` requires `--discard-turns` if raw turns remain.
+  This discards pending chat text, invalidates late extraction results
+  and keeps proposals, manual approvals and indexed notes. Already submitted
+  data cannot be recalled. `--consolidation on` permits additional model
+  calls. `off` clears derived summaries.
+- `project disable shop --confirm-delete` deletes this device's queue,
+  proposals, index and summaries. Local topic suppressions, published
+  history and native memory survive. Inspect counts before confirming.
+- A pending `unknown` topic needs an explicit valid slug. A withdrawal
+  requires separate action. Approval only queues a note for a later sync.
+
+JSON v1 returns one object with `schema` and `ok`. A rejected request
+returns exit 1 with an `error` code such as `stale`, `blocked`, `conflict`,
+`not_found`, `invalid_request` or `unavailable`. Syntax errors exit 2.
+Reload on a stale or uncertain result and review again before resubmitting.
+
+### Exchange selected instructions
+
+```sh
+codex-shared manage rules list --json
+codex-shared manage rules preview --file AGENTS.md --json
+codex-shared manage rules publish --file AGENTS.md --if-match REV --json --apply
+codex-shared manage rules preview --file agents/deep_reviewer.toml --peer DEVICE --json
+codex-shared manage rules resolve --file agents/deep_reviewer.toml --peer DEVICE --choose peer --if-match REV --json --apply
+```
+
+Choose one file and preview its full text before each action. Published
+snapshots are plaintext in `rules-v1` inside the configured exchange folder.
+Anyone with that folder can read prior versions. Check for secrets yourself.
+Automatic checks catch only some sensitive patterns. There is no automatic
+publication, application, deletion or last-writer preference.
+
+The list contains identifiers only. A null `local` means this device has
+not published yet. `peers: []` means no peer snapshots are visible. The
+first publication creates the device ID. Preview without `--peer` to publish.
+Preview with a peer to inspect local, peer and known ancestor text. Use
+`--choose merge` only if the preview offers a conflict-free result. With no
+verified common ancestor or overlapping edits, choose the peer explicitly,
+keep your file, or defer by taking no action. Applying never republishes.
+
+Private staging and the destination must be on the same filesystem. Keep
+the Codex profile and the exchange folder on the same volume to publish.
+Shared refuses a cross-volume write. Each device retains up to 128 versions
+per file within an 8 MiB snapshot file. Publishing the same text with the
+same source again succeeds without adding a version. At the limit, Shared
+keeps existing history and blocks further changes to that publication.
+
+Only global `AGENTS.md` and the `developer_instructions` string in an existing
+`agents/<role>.toml` are supported. Role names allow lowercase ASCII letters,
+digits, underscores and hyphens, starting with a letter or digit (1–64).
+Each text is limited to 32 KiB in UTF-8. Role handling requires Python 3.11+
+with `tomllib`. Missing or ambiguous roles cannot be created or replaced.
+Local model and sandbox settings stay intact. `config.toml`, hooks, trust,
+credentials, chat logs and `AGENTS.override.md` are outside the exchange.
+A nonempty global override may take precedence over `AGENTS.md`.
+
+Before replacing a local file, Shared saves its complete original privately
+under `shared-memory-notes/rules-v1/backups/` in the Codex profile. These
+copies can contain private settings. Keep them outside synchronized folders.
+If a write fails, Shared attempts to restore the displaced file and retains
+concurrent edits. After an interruption, list and preview verify the pending
+operation without writing. The next confirmed operation settles its receipt.
+If the bytes no longer match, stop and compare the current file, the saved
+`original.bak` and any displaced copy before restoring anything manually.
+
 ### Set up two devices
 
 On device A, select a chat and its local project root. Replace `SESSION_ID`
 with a Codex session ID. Repeat `--session` to allow more chats, or use
 `--all-sessions` to allow all chats in the project. By default, every
-proposal waits for your approval. New projects with capture also enable
+proposal waits for your approval. New capture projects using `project enable` also enable
 consolidation. Add `--no-consolidation` to the command below to keep only
 extraction and exchange.
 

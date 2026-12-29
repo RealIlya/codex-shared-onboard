@@ -20,6 +20,8 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=no
 UsePreviousAppDir=not IsTestProfile
 UsePreviousLanguage=no
+LanguageDetectionMethod=uilanguage
+ShowLanguageDialog=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -114,6 +116,7 @@ english.FinishSummary=Codex Shared was installed. Setup details and local diagno
 english.OutputUnavailable=Some process output could not be captured.
 english.ProcessExit=Process exit code
 english.ProcessStart=Could not start
+english.BackendLanguageUnavailable=Could not set the language of the setup backend.
 english.ApplyLabel=Installation changes
 english.RemovalMissing=The uninstaller's Python runtime or removal script is missing. Run Setup in Repair mode before uninstalling.
 english.RemovalChanged=The removal script differs from the version owned by this installer. Run Setup in Repair mode before uninstalling.
@@ -187,6 +190,7 @@ russian.FinishSummary=Codex Shared установлен. Ниже приведе
 russian.OutputUnavailable=Не удалось получить часть вывода процесса.
 russian.ProcessExit=Код завершения процесса
 russian.ProcessStart=Не удалось запустить
+russian.BackendLanguageUnavailable=Не удалось задать язык для команд установщика.
 russian.ApplyLabel=Изменения при установке
 russian.RemovalMissing=Отсутствует встроенный Python или скрипт удаления. Перед удалением запустите установщик в режиме восстановления.
 russian.RemovalChanged=Скрипт удаления отличается от версии установщика. Перед удалением запустите установщик в режиме восстановления.
@@ -243,6 +247,21 @@ function OpenRuntimeFile(const FileName: String; Access, ShareMode: LongWord;
 
 function CloseRuntimeFile(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function SetProcessEnvironmentVariable(const Name, Value: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+procedure SetBackendLanguage;
+var
+  LanguageCode: String;
+begin
+  if ActiveLanguage = 'russian' then
+    LanguageCode := 'ru'
+  else
+    LanguageCode := 'en';
+  if not SetProcessEnvironmentVariable('CODEX_SHARED_UI_LANGUAGE', LanguageCode) then
+    Log(CustomMessage('BackendLanguageUnavailable'));
+end;
 
 function IsTestProfile: Boolean;
 begin
@@ -669,7 +688,9 @@ function InitializeSetup: Boolean;
 begin
   Result := not IsTestProfile or ((Trim(ExpandConstant('{param:DIR|}')) <> '') and
     (CodexOverride <> '') and (Trim(ExpandConstant('{param:SHAREDDIR|}')) <> ''));
-  if not Result then
+  if Result then
+    SetBackendLanguage
+  else
     Log(CustomMessage('MissingTestPaths'));
 end;
 
@@ -1037,7 +1058,9 @@ begin
     end;
   end;
   Result := Problem = '';
-  if not Result then
+  if Result then
+    SetBackendLanguage
+  else
     ShowFailure(Problem, Prefix, UninstallSilent);
 end;
 

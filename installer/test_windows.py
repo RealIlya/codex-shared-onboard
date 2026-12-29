@@ -69,7 +69,7 @@ def fixture_env(root: Path) -> tuple[dict[str, str], Path, Path]:
     env.pop("CODEX_SQLITE_HOME", None)
     env.update(
         HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming),
-        TMP=str(temporary), TEMP=str(temporary), CODEX_HOME=str(codex),
+        TMP=str(temporary), TEMP=str(temporary), CODEX_HOME=str(codex), CODEX_SHARED_UI_LANGUAGE="en",
     )
     return env, codex, shared
 
@@ -105,6 +105,15 @@ def short_alias(directory: Path) -> Path:
     return alias
 
 
+def expected_setup_language() -> str:
+    import ctypes
+
+    get_ui_language = ctypes.windll.kernel32.GetUserDefaultUILanguage
+    get_ui_language.restype = ctypes.c_ushort
+    # Windows LANGID stores the primary language in the low ten bits.
+    return "russian" if get_ui_language() & 0x03FF == 0x19 else "english"
+
+
 def exercise(installer: Path, root: Path, version: str) -> None:
     env, codex, shared = fixture_env(root)
     prefix = root / "Codex Shared Ё"
@@ -112,9 +121,12 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     quest = Path(env["LOCALAPPDATA"]) / "CodexShared" / "integrations" / "quest" / key
     provider_file, status_file = quest / "provider.json", quest / "status.json"
 
-    def setup_command(parent: Path) -> list[str]:
-        return [str(installer), *SILENT, "/LANG=english", f"/DIR={parent / prefix.name}",
-                f"/CODEXDIR={parent / codex.relative_to(root)}", f"/SHAREDDIR={parent / shared.relative_to(root)}"]
+    def setup_command(parent: Path, language: str | None = "english") -> list[str]:
+        command = [str(installer), *SILENT, f"/DIR={parent / prefix.name}",
+                   f"/CODEXDIR={parent / codex.relative_to(root)}", f"/SHAREDDIR={parent / shared.relative_to(root)}"]
+        if language is not None:
+            command.append(f"/LANG={language}")
+        return command
 
     setup = setup_command(root)
     uninstaller = prefix / "unins000.exe"
@@ -127,14 +139,25 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     for path, data in existing.items():
         path.write_bytes(data)
 
-    def installed(command: list[str], name: str, *, failure: bool = False) -> str:
+    def installed(command: list[str], name: str, *, failure: bool = False, inherited_language: str = "en") -> str:
         log = root / f"{name}.log"
-        run([*command, f"/LOG={log}"], env=env, cwd=root, failure=failure, log=log)
+        process_env = dict(env, CODEX_SHARED_UI_LANGUAGE=inherited_language)
+        run([*command, f"/LOG={log}"], env=process_env, cwd=root, failure=failure, log=log)
         return log.read_text(encoding="utf-8-sig")
 
-    installed([*setup, "/UPDATEONLY=1"], "missing-update-target", failure=True)
-    assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
-    assert not provider_file.exists() and not status_file.exists(), "Refused setup registered with Quest."
+    localized_refusal = {
+        "english": ("Review the installation plan", "No managed installation here."),
+        "russian": ("План установки", "Установка Codex Shared не найдена"),
+    }
+    for language in (None, "english", "russian"):
+        expected_language = language or expected_setup_language()
+        log = installed([*setup_command(root, language), "/UPDATEONLY=1"],
+                        f"missing-update-target-{language or 'automatic'}", failure=True,
+                        inherited_language="en" if expected_language == "russian" else "ru")
+        heading, backend_error = localized_refusal[expected_language]
+        assert heading in log and backend_error in log, log
+        assert not marker.exists() and not uninstaller.exists(), "An update recreated a removed installation."
+        assert not provider_file.exists() and not status_file.exists(), "Refused setup registered with Quest."
     # The prefix does not exist yet. Only its parent can have an 8.3 name.
     short_root = short_alias(root)
     setup_started_ms = time.time_ns() // 1_000_000
@@ -154,6 +177,7 @@ def exercise(installer: Path, root: Path, version: str) -> None:
     cmd = env.get("COMSPEC") or str(Path(env["SYSTEMROOT"]) / "System32" / "cmd.exe")
     output = run([cmd, "/d", "/c", "call", str(launcher), "--version"], env=env, cwd=root)
     assert output.strip() == f"codex-shared {version}", output
+    exercise_rules(python, script, root / "rules", env)
     assert set(codex.iterdir()) == {codex / "codex-data.txt"}
     assert set(shared.iterdir()) == {shared / "shared-data.txt"}
 
@@ -278,6 +302,64 @@ def exercise(installer: Path, root: Path, version: str) -> None:
                   Path(env["TEMP"]))
     for path, data in existing.items():
         assert path.read_bytes() == data, f"Existing file changed: {path}"
+
+
+def exercise_rules(python: Path, script: Path, root: Path, env: dict[str, str]) -> None:
+    """Check the packaged TOML reader and a real protected file outside the managed profile."""
+    import ctypes
+    from ctypes import wintypes
+
+    first, second, exchange = (root / part for part in ("source", "destination", "exchange"))
+    exchange.mkdir(parents=True)
+    role = "agents/deep_reviewer.toml"
+    for folder, mode, text in ((first, "workspace-write", "Review."), (second, "read-only", "Old.")):
+        (folder / "agents").mkdir(parents=True)
+        (folder / role).write_bytes(f'sandbox_mode="{mode}"\ndeveloper_instructions="{text}"\n'.encode())
+
+    def invoke(folder: Path, *args: str) -> dict:
+        result = json.loads(run([str(python), "-I", "-B", "-X", "utf8", str(script),
+                                 "--codex-dir", str(folder), "--shared-dir", str(exchange),
+                                 "manage", "rules", *args, "--json"], env=env, cwd=root))
+        assert result["ok"] and result["schema"] == 1
+        return result
+
+    api = ctypes.windll.advapi32
+    target = str(second / role)
+    acl = ctypes.c_void_p()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(acl), None):
+        raise ctypes.WinError()
+    try:
+        if not api.SetFileSecurityW(target, 0x80000004, acl):
+            raise ctypes.WinError()
+    finally:
+        ctypes.windll.kernel32.LocalFree(acl)
+
+    def permissions() -> str:
+        data, length = ctypes.create_string_buffer(4096), wintypes.DWORD()
+        if not api.GetFileSecurityW(target, 4, data, len(data), ctypes.byref(length)):
+            raise ctypes.WinError()
+        value = ctypes.c_wchar_p()
+        if not api.ConvertSecurityDescriptorToStringSecurityDescriptorW(data, 1, 4, ctypes.byref(value), None):
+            raise ctypes.WinError()
+        try:
+            # ReplaceFileW may mark the protected ACL auto-inherited. Require
+            # the same protection flag and exactly the same access entries.
+            return value.value.replace("D:PAI(", "D:P(")
+        finally:
+            ctypes.windll.kernel32.LocalFree(value)
+
+    original = permissions()
+    assert original == "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+    revision = invoke(first, "preview", "--file", role)["revision"]
+    invoke(first, "publish", "--file", role, "--if-match", revision, "--apply")
+    peer, = invoke(second, "list")["peers"]
+    preview = invoke(second, "preview", "--file", role, "--peer", peer)
+    assert preview["remote"] == "Review."
+    invoke(second, "resolve", "--file", role, "--peer", peer, "--if-match", preview["revision"],
+           "--choose", "peer", "--apply")
+    assert (second / role).read_bytes() == b'sandbox_mode="read-only"\ndeveloper_instructions="Review."\n'
+    assert permissions() == original, "Instruction replacement changed the local DACL"
 
 
 def main() -> None:
