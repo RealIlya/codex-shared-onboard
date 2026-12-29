@@ -19,7 +19,7 @@ diagnostics, set `CODEX_SHARED_UI_LANGUAGE=en`.
 - `.codex` is not synced as a whole.
 - User skills are linked from `.codex-shared/skills-user` into local `.codex/skills`.
 - Codex memories can be published into `.codex-shared/memories-published/current` and consumed as local copies.
-- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-097).
+- For a 0.4.0 upgrade, start with the [migration preview](#upgrading-from-040-to-098).
 - Optionally [extract and exchange knowledge automatically](#automatic-extraction-and-exchange) for selected projects. Capture is off by default.
 - Prepared source notes can be exchanged independently through `memories notes`, without replacing generated memory.
 - Codex runtime state stays local: `config.toml`, `auth.json`, `rules/`, `sessions/`, `history.jsonl`, `state_*.sqlite*`, `logs_*.sqlite*`, `cache/`, `tmp/`, `.tmp/`, `.system/`.
@@ -33,7 +33,7 @@ The script is dry-run by default. Real filesystem changes require `--apply`.
 - Syncthing, if you want cross-machine sync.
 - On Windows, the script uses junctions for directories when regular symlinks are unavailable.
 
-## Install Codex Shared 0.9.7
+## Install Codex Shared 0.9.8
 
 Choose the package for the environment where Codex runs. Install once per
 user, separately in Windows and in each WSL distribution. The installed
@@ -53,9 +53,9 @@ Run these commands from the download folder in PowerShell. Check that the
 hash matches the line for the EXE, then run the last command.
 
 ```powershell
-Get-FileHash .\CodexShared-Setup-0.9.7.exe -Algorithm SHA256
+Get-FileHash .\CodexShared-Setup-0.9.8.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS
-.\CodexShared-Setup-0.9.7.exe
+.\CodexShared-Setup-0.9.8.exe
 ```
 
 The English/Russian wizard includes a private Python runtime. It installs
@@ -71,7 +71,7 @@ saved options. Use the wizard for interactive choices and legacy adoption.
 
 The standalone release `install.sh` contains the application and needs only
 a POSIX shell and Python 3.10+ as `python3`. The source tree and extracted
-`codex-shared-0.9.7-linux.tar.gz` also support `sh install.sh`. Keep their
+`codex-shared-0.9.8-linux.tar.gz` also support `sh install.sh`. Keep their
 adjacent Python file. Save the script before running it.
 
 ```sh
@@ -132,7 +132,7 @@ program or its launchers in a shared folder or the Codex profile.
   launchers are preserved. If upgrading from `install-cli`, choose the adoption
   option or `--adopt-launchers` to back up recognized wrappers and rebind
   their exact hooks. Stop any manually started worker first.
-- For 0.4.0, review the [migration plan](#upgrading-from-040-to-097).
+- For 0.4.0, review the [migration plan](#upgrading-from-040-to-098).
   Migration is separate and opt-in. For example, preview
   `setup --mode connect --migrate --source active` before applying it.
   Use an available snapshot ID instead of `active` when needed. Migration
@@ -184,13 +184,13 @@ builder checks pinned Python and Inno Setup downloads. Use `--cache-dir DIR`
 to reuse verified files. Then run the following commands from the repository.
 
 ```sh
-python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.7.exe
-python installer/package_release.py --version 0.9.7 --windows-installer dist/CodexShared-Setup-0.9.7.exe --output-dir release-dist
+python installer/test_windows.py --installer dist/CodexShared-Setup-0.9.8.exe
+python installer/package_release.py --version 0.9.8 --windows-installer dist/CodexShared-Setup-0.9.8.exe --output-dir release-dist
 ```
 
 On Linux or WSL, run `python3 installer/test_linux.py --release-dir release-dist`.
 The CI workflow tests both systems on pull requests and manual runs. Pushing
-a stable tag matching `APP_VERSION`, such as `v0.9.7`, runs the build and
+a stable tag matching `APP_VERSION`, such as `v0.9.8`, runs the build and
 publishes the tested assets after the checks pass.
 
 ## Optional Quest dashboard
@@ -623,7 +623,7 @@ No scheduled task or background service is installed.
   A failed or skipped run leaves the pending files available for another cycle.
   Use `memories search` for immediate lookup of indexed sources during the wait.
 
-## Upgrading from 0.4.0 to 0.9.7
+## Upgrading from 0.4.0 to 0.9.8
 
 Already migrated with 0.7.x? Update the application and run
 `codex-shared memories status` and `codex-shared memories notes consume`
@@ -1009,12 +1009,14 @@ operation without writing. The next confirmed operation settles its receipt.
 If the bytes no longer match, stop and compare the current file, the saved
 `original.bak` and any displaced copy before restoring anything manually.
 
-### Create missing roles on another device
+### Create or update roles from one publication
 
 Use **Rules → Roles** in a compatible Quest client or `manage roles` on
 Python 3.11+. Both devices need the same configured exchange folder.
 Either can send or receive, including two devices on the same OS.
-Use `manage rules` above to update the instructions of an existing role.
+A single portable template works for both operations, including templates
+already sent by 0.9.7. Review the name, description and full instructions
+before publishing from either screen. No second publication is needed.
 
 ```sh
 # Sender
@@ -1024,18 +1026,44 @@ codex-shared manage roles publish --file agents/worker.toml --file agents/pr-exp
 
 # Receiver, after the folder has synchronized
 codex-shared manage roles list --json
-codex-shared manage roles list --peer DEVICE --json
+codex-shared manage roles list --peer DEVICE --compare --json
+# Missing role
 codex-shared manage roles preview --file agents/pr-explorer.toml --peer DEVICE --no-shell --json
 codex-shared manage roles create --file agents/pr-explorer.toml --peer DEVICE --no-shell --if-match REV --apply --json
+# Existing role, only after reading both texts returned by compare
+codex-shared manage roles compare --file agents/worker.toml --peer DEVICE --json
+codex-shared manage roles update --file agents/worker.toml --peer DEVICE --if-match REV --apply --json
 ```
 
 Use the sender's portable device ID from `peers` as `DEVICE`. Review all
 items and use that preview's `revision` as `REV`. Keep the exact file order,
 peer and options. A changed input requires another preview. Choose 1–16
-distinct files. The list contains filenames only. Skip `present` (occupied
+distinct files for creation or publication. Lists omit all role text.
+For creation, skip `present` (occupied
 path or role name) and `invalid` (unsupported or ambiguous). File stems
 and role names may differ. Both use `[a-z0-9][a-z0-9_-]{0,63}`. Avoid
 reserved Windows filenames and filenames containing `sync-conflict`.
+
+Without `--compare`, the list keeps its 0.9.7 format. With it, `present`
+splits into `same`, `different` and `collision`. The first two compare only
+instructions for the exact same filename and unique declared name on each
+device. For a collision, check both names and filenames, duplicates and
+unreadable files locally before trying again. Shared never picks a winner.
+
+Use the `revision` from **that comparison** as `REV` for one different role.
+Check the untrusted `remote` text against `local`. A confirmed update changes
+only the value of `developer_instructions`. It preserves all other TOML bytes,
+including comments, description, model and permissions. The resulting file
+must fit in 256 KiB. A change to either input requires a fresh comparison.
+The separate `manage rules` history remains available for legacy snapshots
+and `AGENTS.md`. Choose the intended source explicitly if both exist.
+
+Local originals are in `shared-memory-notes/roles-v1/backups/role-<stem>.json/<id>/original.bak`
+under the receiving profile. After interruption, reload first. If a pending swap
+cannot be verified, stop using that role and inspect the current file, original
+and displaced copy before restoring the exact original. Preserve any later
+edits separately. Never delete the journal to force acceptance. The next
+confirmed portable operation checks the recovered file.
 
 Each explicit publication sends the filename, `name`, `description` (up to
 2 KiB) and `developer_instructions` (up to 32 KiB) with device and integrity
